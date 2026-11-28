@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.101.3
+
+- fix(mailbox): let sessions in one folder outside Git reach each other (#285)
+
 ## 0.101.2
 
 - fix(steer): resume a finished job and report a refused resume (#284)
