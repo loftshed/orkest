@@ -1102,7 +1102,7 @@ def plain_directory(record: dict[str, Any], identity: dict[str, Any]) -> str | N
     if identity.get("repo") or identity.get("remotes"):
         return None
     cwd = record.get("cwd")
-    return os.path.normpath(cwd) if isinstance(cwd, str) and os.path.isabs(cwd) else None
+    return os.path.realpath(cwd) if isinstance(cwd, str) and os.path.isabs(cwd) else None
 
 
 def same_project(left: dict[str, Any], right: dict[str, Any]) -> bool:

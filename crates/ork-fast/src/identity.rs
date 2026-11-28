@@ -657,10 +657,19 @@ fn plain_directory(record: &Value, identity: &Value) -> Option<String> {
         return None;
     }
     let cwd = record.get("cwd").and_then(Value::as_str)?;
-    cwd.starts_with('/').then(|| normalize_path(cwd))
+    if !cwd.starts_with('/') {
+        return None;
+    }
+    // Symlinked spellings of one folder (macOS /var -> /private/var) are the same place.
+    Some(
+        std::fs::canonicalize(cwd)
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .unwrap_or_else(|| normalize_path(cwd)),
+    )
 }
 
-/// `os.path.normpath` for absolute POSIX paths.
+/// `os.path.normpath` for absolute POSIX paths, for a folder that no longer exists.
 fn normalize_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
@@ -2442,6 +2451,18 @@ mod tests {
         // A bare project identity carries no directory, so it still needs Git.
         let bare = json!({"repo": null, "remotes": []});
         assert!(!same_project(&bare, &bare));
+        let root = std::env::temp_dir().join(format!("ork-plain-{}", std::process::id()));
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let linked = same_project(
+            &plain(real.to_str().unwrap()),
+            &plain(link.to_str().unwrap()),
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(linked);
     }
 
     #[test]

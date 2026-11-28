@@ -1184,6 +1184,9 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual([m["text"] for m in MAILBOX.take(self.base, agy["session"])], ["Same folder"])
         listed = mailbox_cli(self.base, "peers", "--format", "json", cwd=outside, check=True)
         self.assertEqual({p["session"] for p in json.loads(listed.stdout)}, {"plain-claude", "plain-gemini"})
+        linked = Path(self.temporary.name) / "notes-link"
+        linked.symlink_to(outside)
+        self.assertTrue(MAILBOX.same_project(me, {"cwd": str(linked), "repo": "", "remotes": []}))
         notice = self.hook("plain-opencode", "opencode", outside, "SessionStart")["hookSpecificOutput"][
             "additionalContext"
         ]
