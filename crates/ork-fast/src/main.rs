@@ -1,5 +1,6 @@
 //! Fast native accelerator binary for Orkest hooks, gate, lease, and statusline.
 
+mod agy_selection;
 mod gate;
 mod herdr_status;
 mod identity;

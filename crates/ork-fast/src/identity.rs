@@ -1734,6 +1734,7 @@ pub struct RegisterArgs<'a> {
     pub model: Option<&'a str>,
     pub model_source: &'a str,
     pub session_model: Option<&'a str>,
+    pub agy_selection: Option<(&'a Value, &'a Value)>,
     pub step_model: Option<&'a str>,
     pub account: Option<&'a str>,
     pub effort: Option<&'a str>,
@@ -1750,6 +1751,16 @@ pub fn register_peer(base: &Path, args: RegisterArgs<'_>) -> Option<Value> {
         }
         Err(_) => json!({}),
     };
+    if let Some((previous_selection, selection)) = args.agy_selection
+        && (!paths::valid_peer(&peer)
+            || peer["harness"] != "gemini"
+            || peer["pid"] != selection["pid"]
+            || &peer["agySelection"] != previous_selection
+            || paths::is_truthy_json(&peer["isSubagent"])
+            || paths::is_truthy_json(&peer["delegatedRun"]))
+    {
+        return None;
+    }
     let had_verified = !verified_native_ids(base, &peer).is_empty();
     let prev_identity = had_verified.then(|| identity_message(&peer));
     let obj = peer.as_object_mut()?;
@@ -1814,7 +1825,23 @@ pub fn register_peer(base: &Path, args: RegisterArgs<'_>) -> Option<Value> {
         .to_string();
     obj.insert("state".to_string(), Value::String(eff_state));
 
-    let sticky_model = args.session_model.or(args.model);
+    if args.pid.is_some() && args.pid != prev_pid {
+        obj.remove("agySelection");
+    }
+    if let Some((_, selection)) = args.agy_selection {
+        obj.insert("agySelection".to_string(), selection.clone());
+    }
+    // The status line reports the selected session model. A turn hook can
+    // still record which model actually executed a particular step.
+    let selected = obj
+        .get("agySelection")
+        .filter(|_| eff_harness == "gemini")
+        .cloned();
+    let sticky_model = selected
+        .as_ref()
+        .and_then(|s| s["model"].as_str())
+        .or(args.session_model)
+        .or(args.model);
     if let Some(m) = sticky_model {
         let cleaned = paths::clean_text(m, 200);
         if !cleaned.is_empty() {
@@ -1822,7 +1849,14 @@ pub fn register_peer(base: &Path, args: RegisterArgs<'_>) -> Option<Value> {
             obj.insert("sessionModel".to_string(), Value::String(cleaned));
             obj.insert(
                 "modelSource".to_string(),
-                Value::String(args.model_source.to_string()),
+                Value::String(
+                    if selected.is_some() {
+                        "native-status"
+                    } else {
+                        args.model_source
+                    }
+                    .to_string(),
+                ),
             );
         }
     } else if let Some(m) = obj.get("model").cloned()
@@ -1840,7 +1874,8 @@ pub fn register_peer(base: &Path, args: RegisterArgs<'_>) -> Option<Value> {
                 Value::String(args.model_source.to_string()),
             );
         }
-    } else if sticky_model.is_some()
+    } else if selected.is_none()
+        && sticky_model.is_some()
         && !obj.contains_key("executionModel")
         && let Some(sm) = obj.get("sessionModel").cloned()
     {
@@ -1879,7 +1914,13 @@ pub fn register_peer(base: &Path, args: RegisterArgs<'_>) -> Option<Value> {
             Value::String(name_source.unwrap_or_else(|| "derived".to_string())),
         );
     }
-    if let Some(ef) = args.effort
+    if let Some(selection) = &selected {
+        if let Some(effort) = selection["effort"].as_str() {
+            obj.insert("effort".to_string(), json!(effort));
+        } else {
+            obj.remove("effort");
+        }
+    } else if let Some(ef) = args.effort
         && !ef.is_empty()
     {
         obj.insert("effort".to_string(), Value::String(ef.to_string()));

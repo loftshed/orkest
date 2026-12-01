@@ -647,14 +647,19 @@ def register(
             lastSeenAt=moment,
             state=state or peer.get("state") or "idle",
         )
+        if pid is not None and pid != previous_pid:
+            peer.pop("agySelection", None)
+        selected = peer.get("agySelection") if harness == "gemini" else None
         sticky_model = session_model if session_model is not None else model
-        if sticky_model is not None:
+        if selected:
+            peer.update(model_fields(selected["model"], "native-status"))
+        elif sticky_model is not None:
             peer.update(model_fields(sticky_model, model_source))
         elif peer.get("model") and not peer.get("sessionModel"):
             peer["sessionModel"] = peer["model"]
         if step_model is not None:
             peer.update(step_model_fields(step_model, model_source))
-        elif sticky_model is not None and not peer.get("executionModel"):
+        elif not selected and sticky_model is not None and not peer.get("executionModel"):
             peer["stepModel"] = peer["sessionModel"]
         if cwd_source:
             peer["cwdSource"] = cwd_source
@@ -671,7 +676,12 @@ def register(
         if native_name:
             peer["nativeName"] = native_name
             peer["nativeNameSource"] = name_source or "derived"
-        if effort:
+        if selected:
+            if selected.get("effort"):
+                peer["effort"] = selected["effort"]
+            else:
+                peer.pop("effort", None)
+        elif effort:
             peer["effort"] = effort
         previous_name = peer.get("name")
         if is_run_peer(peer):
