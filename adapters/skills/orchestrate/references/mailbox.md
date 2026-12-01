@@ -190,9 +190,7 @@ different declared `focus`, or an unshared active workboard/progress assignment 
 the mailbox automatically delivers it quietly (`unrelatedTask: true`, `wake: false`, and `wake.status:
 "queued"` with `phase: "not-sent"`): no idle wake is sent and the message does not block or extend the
 recipient's turn at `Stop` or mid-turn `PreInvocation`, waiting instead for its next turn boundary.
-Keep peer messages relaxed, friendly, and natural—no stiff formality needed; fold any appreciation or
-context into substantive messages and replies—and use `wake: false` for FYI and progress updates. Do
-not send acknowledgement-only replies. Requests and completions that unblock shared work still wake
+Use `wake: false` for FYI and progress updates. Do not send acknowledgement-only replies. Requests and completions that unblock shared work still wake
 the recipient. The CLI equivalent is `mailbox send --no-wake`.
 Mail is saved before activation is attempted, and the result includes a
 `wake` status: `scheduled` (queue accepted it), `queued` (busy Codex), `unsupported`, or

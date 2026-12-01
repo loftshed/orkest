@@ -510,7 +510,7 @@ def describe_colleagues(rows: list[dict[str, Any]], me: dict[str, Any], elsewher
         "Other agent sessions are working in this project right now. Check their `focus`, `board` scope, and "
         "`git status` silently first—do not message or wake a peer working on an unrelated task just to check in "
         "or claim files; only if you actually need to edit the same files or branch in the same checkout, reach out "
-        f"in a friendly, relaxed way to agree on a split first ({RULE}). Say what you are working on with the peer "
+        f"to agree on a split first ({RULE}). Say what you are working on with the peer "
         f"mailbox `focus` tool so they can see it too. {NAME_RULE} (for example `{rows[0]['name']}`)."
     ]
     for peer in rows:
@@ -2115,9 +2115,7 @@ def render_all(found: list[dict[str, Any]], recipient: str | None = None) -> str
     blocks = "\n\n".join(render(message, recipient) for message in found)
     hint = (
         "Reply only when an answer or action is needed, using send(to=sender, replyTo=id). "
-        "Keep a relaxed, friendly, natural teammate tone—no stiff formality needed, and feel free to credit "
-        "helpful context or findings inside your substantive response—while using wake=false for FYI or progress "
-        "updates; do not send standalone acknowledgement-only replies. "
+        "Use wake=false for FYI or progress updates. Do not send standalone acknowledgement-only replies. "
         "A completion that unblocks work may need a wake. Use your native way of messaging within your harness "
         "and account."
     )
@@ -2280,9 +2278,7 @@ def run_instructions(run_id: str, *, transport: str = "executor") -> str:
 
 This run uses dedicated mailbox sessions. Runner-launched workers also receive `AGENT_MAILBOX_SESSION` and
 `AGENT_MAILBOX_PEER`; these commands name the sessions explicitly so they also work for native dispatch.
-The mailbox is cooperative, friendly messaging within the original task scope—talk like relaxed, supportive
-teammates (no stiff formality needed) when asking questions or sharing discoveries, while folding any appreciation
-into substantive messages rather than sending standalone acknowledgements.
+Use the mailbox for questions and discoveries within the original task scope. Avoid acknowledgement-only replies.
 
 - Ask and wait for the matching answer:
   `{command} ask --session {session} --to {counterpart} --id question-1 --text 'Need version?' --timeout 300`

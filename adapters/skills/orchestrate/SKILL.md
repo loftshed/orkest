@@ -498,11 +498,8 @@ model metadata stays unknown; a declared model is not provider attestation.
 
 Read inbox once at a turn boundary, then block with `wait` (MCP `wait(replyTo=...)`) for a needed
 answer rather than repeatedly calling inbox/peers or waking the model on short timers. Waiting is
-local; a timeout is not an answer and does not justify endless retries. Keep peer communication relaxed,
-friendly, and natural—talk like chill, supportive teammates without stiff formality, credit helpful
-findings, and keep review notes constructive—while folding appreciation into substantive replies rather
-than sending standalone "thanks / got it" messages. Use `--no-wake` / `wake:false`
-for FYI and progress. Do not send acknowledgement-only replies. Delivery acceptance is not proof that
+local; a timeout is not an answer and does not justify endless retries. Credit peers for findings you
+use. Use `--no-wake` / `wake:false` for FYI and progress. Do not send acknowledgement-only replies. Delivery acceptance is not proof that
 an agent read or considered a message. These reduce avoidable interactions; no token savings are measured.
 
 ### Name your task for peers

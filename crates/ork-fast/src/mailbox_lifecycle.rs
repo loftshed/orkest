@@ -469,7 +469,7 @@ pub fn describe_colleagues(
         "Other agent sessions are working in this project right now. Check their `focus`, `board` scope, and \
          `git status` silently first—do not message or wake a peer working on an unrelated task just to check in \
          or claim files; only if you actually need to edit the same files or branch in the same checkout, reach out \
-         in a friendly, relaxed way to agree on a split first ({RULE}). Say what you are working on with the peer \
+         to agree on a split first ({RULE}). Say what you are working on with the peer \
          mailbox `focus` tool so they can see it too. {NAME_RULE} (for example `{first_name}`)."
     )];
 
@@ -1093,9 +1093,7 @@ pub fn render_all(found: &[Value], recipient: Option<&str>) -> String {
     let blocks: Vec<String> = found.iter().map(|m| render_message(m, recipient)).collect();
     let mut hint = String::from(
         "Reply only when an answer or action is needed, using send(to=sender, replyTo=id). \
-         Keep a relaxed, friendly, natural teammate tone—no stiff formality needed, and feel free to credit \
-         helpful context or findings inside your substantive response—while using wake=false for FYI or progress \
-         updates; do not send standalone acknowledgement-only replies. \
+         Use wake=false for FYI or progress updates. Do not send standalone acknowledgement-only replies. \
          A completion that unblocks work may need a wake. Use your native way of messaging within your harness \
          and account.",
     );
