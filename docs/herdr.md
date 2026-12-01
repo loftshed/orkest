@@ -17,7 +17,7 @@ new shortcut. The Claude plugin cache alone does not include the repository's He
 While composing a prompt, press `Ctrl+Alt+A` and type any part of a live agent’s name.
 Use the arrow keys to choose a match. Enter inserts the full name at the cursor and leaves the
 draft open. Escape cancels the picker. It includes peers in the current project across worktrees
-and clones. The same shortcut works in Orkest’s private tmux sessions.
+and clones. Press Tab to include other projects or switch back. The same shortcut works in Orkest’s private tmux sessions.
 
 Use `ork swarm open`, `ork swarm close`, or the toggle shortcut from the coordinator. Orkest opens
 Herdr's `orkest.swarms` plugin pane with the room ID. Open reuses the existing display, including

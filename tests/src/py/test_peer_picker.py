@@ -15,11 +15,13 @@ class PeerPickerTest(unittest.TestCase):
         screen.getmaxyx.return_value = (8, 48)
         screen.get_wch.side_effect = ["Z", curses.KEY_BACKSPACE, "M", curses.KEY_DOWN, "\n"]
         names = {"one": "first-model", "two": "second-model", "three": "third-agent"}
-        self.assertEqual(picker.pick(screen, names), "two")
+        self.assertEqual(picker.pick(screen, names, names), ("two", False))
         screen.get_wch.side_effect = ["x", "\n", "\x1b"]
-        self.assertIsNone(picker.pick(screen, names))
+        self.assertIsNone(picker.pick(screen, names, names))
         screen.get_wch.side_effect = ["\n", "\x1b"]
-        self.assertIsNone(picker.pick(screen, {}))
+        self.assertIsNone(picker.pick(screen, {}, {}))
+        screen.get_wch.side_effect = ["p", "\t", "\n"]
+        self.assertEqual(picker.pick(screen, {}, {"outside": "peer"}), ("outside", True))
 
     def test_uses_live_project_routing_names_excluding_current_session(self):
         base = Path("/mail")
@@ -32,7 +34,9 @@ class PeerPickerTest(unittest.TestCase):
         ]
         target = picker.Target("w1:p1", "term-A", "mine", "/repo")
         with mock.patch.object(picker.mailbox, "peers", return_value=rows) as peers:
-            self.assertEqual(picker.choices(base, target), {"other": "peer-full"})
+            local, all_peers = picker.choices(base, target)
+            self.assertEqual(local, {"other": "peer-full"})
+            self.assertEqual(all_peers, {"other": "peer-full", "elsewhere": "me"})
             peers.assert_called_once_with(base, prune_dead=False)
 
     def test_selected_session_uses_current_name_and_inserts_only_literal_text(self):
@@ -46,8 +50,10 @@ class PeerPickerTest(unittest.TestCase):
                 self.subTest(socket=socket),
                 mock.patch.dict(picker.os.environ, {"HERDR_BIN_PATH": "herdr"}),
                 mock.patch.object(picker, "read_target", return_value=state),
-                mock.patch.object(picker, "choices", side_effect=[{"other": "old-name"}, {"other": "full-new-name"}]),
-                mock.patch.object(picker.curses, "wrapper", return_value="other"),
+                mock.patch.object(
+                    picker, "choices", side_effect=[({"other": "old-name"}, {}), ({"other": "full-new-name"}, {})]
+                ),
+                mock.patch.object(picker.curses, "wrapper", return_value=("other", False)),
                 mock.patch.object(picker.subprocess, "run") as send,
             ):
                 self.assertEqual(picker.insert(socket, pane), 0)
@@ -60,8 +66,8 @@ class PeerPickerTest(unittest.TestCase):
             with (
                 self.subTest(selected=selected, target=target),
                 mock.patch.object(picker, "read_target", side_effect=[before, target]),
-                mock.patch.object(picker, "choices", side_effect=[{"other": "peer"}, {}]),
-                mock.patch.object(picker.curses, "wrapper", return_value=selected),
+                mock.patch.object(picker, "choices", side_effect=[({"other": "peer"}, {}), ({}, {})]),
+                mock.patch.object(picker.curses, "wrapper", return_value=(selected, False) if selected else None),
                 mock.patch.object(picker.subprocess, "run") as send,
             ):
                 if selected:
