@@ -1444,7 +1444,7 @@ class MailboxTests(unittest.TestCase):
         self.assertEqual(text.count("</peer-message>"), 1)
         self.assertIn('harness="codex"', text)
         self.assertIn("not from the user", text)
-        self.assertIn("relaxed, friendly, natural teammate tone", text)
+        self.assertIn("wake=false for FYI or progress updates", text)
         self.assertIn("native way of messaging", text)
 
     def test_hooks_register_deliver_and_block_stop_only_with_new_mail(self):

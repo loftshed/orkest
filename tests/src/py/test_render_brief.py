@@ -52,7 +52,7 @@ class BriefRendererTests(unittest.TestCase):
         self.assertIn("# Objective\n\nAdd the bounded implementation.", rendered)
         self.assertNotIn("senior-specialist", rendered)
         self.assertIn("Use independent judgment within the approved scope", rendered)
-        self.assertIn("relaxed, friendly, and natural", rendered)
+        self.assertIn("Continue independent work when possible", rendered)
         self.assertIn("do not run full test or visual suites between every individual move", rendered)
         self.assertNotIn("trusted senior specialist", RUNNER.REPORT_CONTRACT)
         self.assertIn("evidence-backed BLOCKED status", RUNNER.REPORT_CONTRACT)
