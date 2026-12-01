@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.102.0
+
+- feat: let the agent picker search across projects
+- feat: insert full peer names with a searchable prompt shortcut
+- fix(mailbox): let agents choose their own tone
+
 ## 0.101.4
 
 - fix(antigravity): track live Orchestrator planner and effort changes per session (#286)
