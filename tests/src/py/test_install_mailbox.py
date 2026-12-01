@@ -957,7 +957,15 @@ class InstallMailboxTests(unittest.TestCase):
             installer.subprocess, "run", side_effect=[self.herdr_reply([entry]), self.herdr_reply([])]
         ):
             installer.install_herdr_integration(self.base, cli)
-        self.assertEqual(config.read_text(), original)
+        self.assertEqual(config.read_text(), original + installer.HERDR_MENTION_BLOCK)
+
+    def test_herdr_picker_respects_custom_action_and_builtin_key(self):
+        for original in (
+            "[keys]\nnew_tab = 'alt+ctrl+a'\n",
+            "[[keys.command]]\nkey = 'alt+m'\ncommand = 'ork mention'\n",
+        ):
+            with self.subTest(config=original):
+                self.assertFalse(installer._herdr_shortcut_available(original, "ctrl+alt+a", "ork mention"))
 
     def test_herdr_dry_run_and_foreign_registration_do_not_mutate(self):
         root, cli = self.herdr_source()
@@ -982,7 +990,7 @@ class InstallMailboxTests(unittest.TestCase):
         config = self.base / ".config/herdr/config.toml"
         config.parent.mkdir(parents=True)
         original = "onboarding = false\n"
-        config.write_text(original + installer.HERDR_SHORTCUT_BLOCK)
+        config.write_text(original + installer.HERDR_SHORTCUT_BLOCK + installer.HERDR_MENTION_BLOCK)
         state = self.base / ".config/herdr/plugin-state"
         state.write_text("keep")
         entry = {"plugin_id": "orkest.swarms", "plugin_root": str(root), "source": {"kind": "local"}}

@@ -10,10 +10,14 @@ Herdr the same launch commands use a private tmux session for the footer and rea
 
 Run `./plugins/orchestrate/install.sh` from the checkout. With Herdr 0.9.5 or newer, the installer
 links the plugin, installs the `herdr` skill across local agent harnesses (`.agents/skills/herdr`,
-Claude Code, Codex, Antigravity, and OpenCode), and registers `Ctrl+Alt+S` when the shortcut is
-available. `ork update` refreshes the same registration and respects custom shortcuts, disabled
+Claude Code, Codex, Antigravity, and OpenCode), and registers available shortcuts. `Ctrl+Alt+S` toggles the swarm view. `ork update` refreshes the same registration and respects custom shortcuts, disabled
 plugins, and installations owned by another checkout. A running client may need a config reload for a
 new shortcut. The Claude plugin cache alone does not include the repository's Herdr manifest.
+
+While composing a prompt, press `Ctrl+Alt+A` and type any part of a live agent’s name.
+Use the arrow keys to choose a match. Enter inserts the full name at the cursor and leaves the
+draft open. Escape cancels the picker. It includes peers in the current project across worktrees
+and clones. The same shortcut works in Orkest’s private tmux sessions.
 
 Use `ork swarm open`, `ork swarm close`, or the toggle shortcut from the coordinator. Orkest opens
 Herdr's `orkest.swarms` plugin pane with the room ID. Open reuses the existing display, including

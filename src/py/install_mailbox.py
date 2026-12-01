@@ -449,6 +449,17 @@ HERDR_SHORTCUT_BLOCK = (
 )
 
 
+HERDR_MENTION_BLOCK = (
+    "\n[[keys.command]]\n"
+    'key = "ctrl+alt+a"\n'
+    'type = "popup"\n'
+    'command = "ork mention"\n'
+    'description = "Insert a full Orkest agent name"\n'
+    'width = "80%"\n'
+    'height = "45%"\n'
+)
+
+
 def _herdr_source_root(ork_cli: Path | None) -> Path | None:
     cli = ork_cli or _default_ork_cli()
     return next((directory for directory in cli.resolve().parents if (directory / "herdr-plugin.toml").is_file()), None)
@@ -500,16 +511,20 @@ def _owned_herdr_registration(registration: dict, source_root: Path) -> bool:
     )
 
 
-def _herdr_shortcut_available(config: str) -> bool:
+def _herdr_shortcut_available(config: str, key: str, action: str) -> bool:
     try:
-        commands = tomllib.loads(config).get("keys", {}).get("command", [])
+        keys = tomllib.loads(config).get("keys", {})
+        commands = keys.get("command", [])
     except (tomllib.TOMLDecodeError, AttributeError):
         return False
     if not isinstance(commands, list):
         return False
-    return not any(
-        isinstance(command, dict)
-        and (str(command.get("key", "")).lower() == "ctrl+alt+s" or command.get("command") == "orkest.swarms.toggle")
+
+    def matches(binding: object) -> bool:
+        return isinstance(binding, str) and sorted(binding.casefold().split("+")) == sorted(key.split("+"))
+
+    return not any(matches(value) for value in keys.values()) and not any(
+        isinstance(command, dict) and (matches(command.get("key")) or command.get("command") == action)
         for command in commands
     )
 
@@ -588,14 +603,21 @@ def install_herdr_integration(home: Path, ork_cli: Path | None = None, *, dry_ru
     print(f"✓ Herdr {HERDR_PLUGIN_ID} registration refreshed ({'enabled' if enabled else 'disabled'})")
     config_file = _herdr_config_file(home)
     existing_cfg = config_file.read_text(encoding="utf-8") if config_file.is_file() else ""
-    if enabled and _herdr_shortcut_available(existing_cfg):
+    shortcuts = [
+        ("ctrl+alt+s", "orkest.swarms.toggle", HERDR_SHORTCUT_BLOCK),
+        ("ctrl+alt+a", "ork mention", HERDR_MENTION_BLOCK),
+    ]
+    additions = [
+        block for key, action, block in shortcuts if enabled and _herdr_shortcut_available(existing_cfg, key, action)
+    ]
+    if additions:
         config_file.parent.mkdir(parents=True, exist_ok=True)
         if config_file.exists():
             backup(config_file)
         config_file.write_text(
-            existing_cfg.rstrip() + ("\n" if existing_cfg.strip() else "") + HERDR_SHORTCUT_BLOCK, encoding="utf-8"
+            existing_cfg.rstrip() + ("\n" if existing_cfg.strip() else "") + "".join(additions), encoding="utf-8"
         )
-        print(f"✓ Herdr ctrl+alt+s shortcut: {config_file}")
+        print(f"✓ Herdr shortcuts: {config_file}")
     if enabled:
         _offer_herdr_ui(config_file)
     cli = ork_cli or _default_ork_cli()
@@ -631,7 +653,7 @@ def uninstall_herdr_integration(home: Path, ork_cli: Path | None = None, *, dry_
         return False
     config_file = _herdr_config_file(home)
     existing_cfg = config_file.read_text(encoding="utf-8") if config_file.is_file() else ""
-    updated_cfg = existing_cfg.replace(HERDR_SHORTCUT_BLOCK, "")
+    updated_cfg = existing_cfg.replace(HERDR_SHORTCUT_BLOCK, "").replace(HERDR_MENTION_BLOCK, "")
     changed = registration is not None or updated_cfg != existing_cfg
     if dry_run:
         if changed:
