@@ -57,23 +57,28 @@ def read_target(tmux: str | None, pane: str) -> Target:
     )
 
 
-def choices(base: Path, target: Target) -> dict[str, str]:
+def choices(base: Path, target: Target) -> tuple[dict[str, str], dict[str, str]]:
     peers = mailbox.peers(base, prune_dead=False)
     me = next(
         (peer for peer in peers if target.session and target.session in mailbox.native_session_ids(peer, base)), None
     )
     project = me or {"cwd": target.cwd, **mailbox.workspace(target.cwd)}
-    return {
-        peer["session"]: peer["name"]
-        for peer in peers
-        if peer is not me and mailbox.same_project(project, peer) and re.fullmatch(r"[\w.:@-]+", peer["name"])
-    }
+    local = {}
+    all_peers = {}
+    for peer in peers:
+        if peer is me or not re.fullmatch(r"[\w.:@-]+", peer["name"]):
+            continue
+        all_peers[peer["session"]] = peer["name"]
+        if mailbox.same_project(project, peer):
+            local[peer["session"]] = peer["name"]
+    return local, all_peers
 
 
-def pick(screen, names: dict[str, str]) -> str | None:
+def pick(screen, local: dict[str, str], all_peers: dict[str, str]) -> tuple[str, bool] | None:
     screen.keypad(True)
     query = ""
     selected = 0
+    across_projects = False
 
     def line(y, value, style=0):
         height, width = screen.getmaxyx()
@@ -82,24 +87,30 @@ def pick(screen, names: dict[str, str]) -> str | None:
 
     while True:
         height, width = screen.getmaxyx()
+        names = all_peers if across_projects else local
+        prompt = "Find agent in all projects  " if across_projects else "Find agent in this project  "
         rows = [(session, name) for session, name in names.items() if query.casefold() in name.casefold()]
         capacity = max(0, height - 2)
         first = max(0, selected - capacity + 1)
         screen.erase()
 
-        line(0, "Find agent  " + query)
+        line(0, prompt + query)
         for offset, (_, name) in enumerate(rows[first : first + capacity]):
             line(1 + offset, name, curses.A_REVERSE if selected == first + offset else 0)
         if not rows and capacity:
-            line(1, "No matching agents" if names else "No other live agents in this project")
-        line(height - 1, "↑↓ select   Enter insert   Esc cancel", curses.A_DIM)
-        screen.move(0, min(len("Find agent  " + query), width - 1))
+            line(1, "No matching agents" if names else "No other live agents")
+        scope_hint = "Tab this project" if across_projects else "Tab all projects"
+        line(height - 1, f"{scope_hint}   ↑↓ select   Enter insert   Esc cancel", curses.A_DIM)
+        screen.move(0, min(len(prompt + query), width - 1))
         key = screen.get_wch()
         if key in ("\x1b", "\x03"):
             return None
         if key in ("\n", "\r", curses.KEY_ENTER) and rows:
-            return rows[selected][0]
-        if key == curses.KEY_UP:
+            return rows[selected][0], across_projects
+        if key == "\t":
+            across_projects = not across_projects
+            selected = 0
+        elif key == curses.KEY_UP:
             selected = max(0, selected - 1)
         elif key == curses.KEY_DOWN:
             selected = max(0, min(len(rows) - 1, selected + 1))
@@ -114,15 +125,17 @@ def insert(tmux: str | None, pane: str) -> int:
     if not target.terminal or not os.path.isabs(target.cwd):
         raise ValueError("Could not identify the originating terminal and project")
     base = mailbox.root()
-    session = curses.wrapper(pick, choices(base, target))
-    if session is None:
+    selection = curses.wrapper(pick, *choices(base, target))
+    if selection is None:
         return 0
     current = read_target(tmux, pane)
     if (current.terminal, current.session) != (target.terminal, target.session):
         raise ValueError("The original prompt has changed")
-    name = choices(base, current).get(session)
+    session, across_projects = selection
+    local, all_peers = choices(base, current)
+    name = (all_peers if across_projects else local).get(session)
     if not name:
-        raise ValueError("The selected agent has left this project")
+        raise ValueError("The selected agent is no longer available")
     command = (
         ["tmux", "-L", tmux, "send-keys", "-t", current.pane, "-l", "--"]
         if tmux
