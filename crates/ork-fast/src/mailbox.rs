@@ -782,6 +782,7 @@ fn run_on_base(
             step_model: step_model.as_deref(),
             account: account_home_dir.as_deref(),
             effort: runtime_effort_val.as_deref(),
+            ..Default::default()
         },
     ) {
         Some(p) => p,

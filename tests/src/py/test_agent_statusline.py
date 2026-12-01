@@ -139,6 +139,114 @@ class AgentStatuslineTests(unittest.TestCase):
             ("snoobix", "snoobix-gemini-4-argon-medium-project-56", "gemini-4-argon", "medium"),
         )
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses Linux process file descriptors")
+    def test_orchestrator_picker_changes_only_the_owning_session(self):
+        account = self.home / "account"
+        profile = account / "antigravity-cli"
+        (profile / "presence").mkdir(parents=True)
+        preset = "Orchestrator (Carbon)"
+        settings = profile / "settings.json"
+
+        def choose(planner, executor, timestamp):
+            settings.write_text(
+                json.dumps({"model": preset, "orchestrator": {"planner": planner, "executor": executor}})
+            )
+            os.utime(settings, ns=(timestamp, timestamp))
+
+        def launch(sid):
+            log = self.home / f"{sid}.log"
+            with (profile / "presence" / f"{sid}.lock").open("w") as presence, log.open("w") as stderr:
+                process = subprocess.Popen(
+                    [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                    pass_fds=(presence.fileno(),),
+                    stderr=stderr,
+                    stdin=subprocess.PIPE,
+                )
+            self.addCleanup(process.communicate)
+            self.peer(sid, f"old-{sid}", "gemini", pid=process.pid, accountHome=str(account), stepModel="hydrogen")
+            return log
+
+        def redraw(sid, model=None):
+            payload = {"product": "antigravity", "session_id": sid, "model": model or {"id": preset}}
+            return json.loads(
+                self.run_status("--harness", "gemini", "--native-status", "--json", "--width", "200", payload=payload)
+            )
+
+        def picker_commit(log, timestamp):
+            seconds, nanos = divmod(timestamp, 10**9)
+            stamp = time.strftime("I%m%d %H:%M:%S", time.localtime(seconds))
+            with log.open("a") as handle:
+                handle.write(f"{stamp}.{nanos // 1000:06d} 42 model_resolver.go:107] Resolving model {preset}\n")
+
+        clock = time.time_ns()
+        choose("Gemini 4 Carbon (High)", "Gemini 4 Hydrogen (High)", clock - 10**9)
+        writer = launch("picker-a")
+        launch("picker-b")
+        for sid in ("picker-a", "picker-b"):
+            self.assertEqual(redraw(sid)["model"], "Orchestrator (Carbon)")
+
+        # Both tabs report the identical Carbon native preset throughout.
+        for index, effort in enumerate(("High", "Medium"), start=1):
+            stamp = clock + index * 10**9
+            choose(f"Gemini 4 Neon ({effort})", "Gemini 4 Hydrogen (Low)", stamp)
+            picker_commit(writer, stamp)
+            other = redraw("picker-b")
+            self.assertEqual((other["model"], other["effort"]), ("Orchestrator (Carbon)", "high"))
+            data = redraw("picker-a")
+            self.assertEqual((data["model"], data["effort"]), ("Orchestrator (Neon)", effort.lower()))
+            self.assertIn(f"Neon (Orchestrator) / {effort.lower()} → Hydrogen / low", data["details"])
+            self.assertIn(f"orchestrator-neon-{effort.lower()}", data["fullName"])
+
+        # A runtime executor can update its step without renaming the session.
+        peer = mailbox.register(
+            self.base,
+            session="picker-a",
+            harness="gemini",
+            cwd=str(self.home),
+            model="gemini-4-hydrogen-low",
+            step_model="gemini-4-hydrogen-low",
+            effort="low",
+        )
+        self.assertEqual(
+            (peer["sessionModel"], peer["effort"], peer["stepModel"]),
+            ("Orchestrator (Neon)", "medium", "gemini-4-hydrogen-low"),
+        )
+        self.assertEqual(self.fields("picker-a")["model"], "Orchestrator (Neon)")
+        fast.run_mailbox_hook(
+            {"session_id": "picker-a", "cwd": str(self.home), "stepModel": "gemini-4-hydrogen-high"},
+            harness="gemini",
+            event="PreInvocation",
+            base=self.base,
+            pid=peer["pid"],
+            env={**self.environment, "GEMINI_CLI_HOME": str(account)},
+        )
+        peer = mailbox.load(mailbox.peer_path(self.base, "picker-a"))
+        self.assertEqual(
+            (peer["sessionModel"], peer["effort"], peer["stepModel"]),
+            ("Orchestrator (Neon)", "medium", "gemini-4-hydrogen-high"),
+        )
+        plain = redraw("picker-a", {"id": "gemini-4-hydrogen", "effort": "low"})
+        self.assertEqual((plain["model"], plain["effort"]), ("gemini-4-hydrogen", "low"))
+        self.assertNotIn("executor", plain)
+        self.assertEqual(redraw("picker-a", {"id": "auto"})["effort"], "—")
+
+    def test_orchestrator_without_session_roles_uses_generic_label(self):
+        item = json.loads(
+            self.run_status(
+                "--harness",
+                "gemini",
+                "--native-status",
+                "--json",
+                payload={
+                    "product": "antigravity",
+                    "session_id": "gemini-456",
+                    "model": {"id": "Orchestrator (Carbon)"},
+                },
+            )
+        )
+        self.assertEqual((item["model"], item["effort"]), ("Orchestrator", "—"))
+        self.assertNotIn("executor", item)
+
     def test_color_is_stable_and_no_color_is_respected(self):
         colored = self.run_status("--width", "200", payload={"session_id": "claude-123"})
         self.assertRegex(

@@ -116,6 +116,12 @@ line stays visible above the label:
 }
 ```
 
+On Linux, choosing a planner and effort with `/model` updates the Orkest name
+and footer for that Antigravity session. A wide footer also shows the executor
+and its effort. Antigravity 1.5 sends the original preset name after a planner
+change. Orkest matches the saved roles to the session that made the choice.
+If it cannot confirm a planner, a new session label reads `Orchestrator`.
+
 ### OpenCode
 
 For OpenCode v2, link the TUI plugin from the repository root and restart the TUI:

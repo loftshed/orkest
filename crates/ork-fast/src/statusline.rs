@@ -88,7 +88,7 @@ fn short_display_name(name: &str, person: Option<&str>, repo: Option<&str>) -> S
     strip_trailing_hex(&cleaned_name)
 }
 
-fn normalize_model_and_effort(model: &str, effort: &str) -> (String, String) {
+pub(crate) fn normalize_model_and_effort(model: &str, effort: &str) -> (String, String) {
     let mut cleaned_model = clean_text(model);
     let mut cleaned_effort = clean_text(effort);
 
@@ -258,7 +258,33 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
         )
     };
 
-    let values: Vec<String> = keys.iter().map(|&k| get_str(k)).collect();
+    let mut values: Vec<String> = keys.iter().map(|&k| get_str(k)).collect();
+    let mut executor_detail = String::new();
+    if line != 2
+        && let (Some(planner), Some(executor)) =
+            (item["planner"].as_str(), item["executor"].as_str())
+    {
+        let (planner, _) = normalize_model_and_effort(planner, "");
+        values[1] = format!(
+            "{} (Orchestrator)",
+            crate::agy_selection::short_role(&planner)
+        );
+        let (executor, effort) = normalize_model_and_effort(executor, "");
+        let executor = crate::agy_selection::short_role(&executor);
+        let detail = if effort == "—" {
+            format!(" → {executor}")
+        } else {
+            format!(" → {executor} / {effort}")
+        };
+        if display_width(&detail)
+            + fixed_len
+            + values.iter().map(|v| display_width(v)).sum::<usize>()
+            <= width
+        {
+            executor_detail = detail;
+        }
+    }
+    let fixed_len = fixed_len + display_width(&executor_detail);
     let mut sizes: Vec<usize> = values.iter().map(|v| display_width(v)).collect();
     let minima: Vec<usize> = sizes
         .iter()
@@ -306,6 +332,9 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
         parts.push(("model".to_string(), model));
         parts.push(("separator".to_string(), " / ".to_string()));
         parts.push(("effort".to_string(), effort));
+        if !executor_detail.is_empty() {
+            parts.push(("separator".to_string(), executor_detail));
+        }
         if line == 1 {
             parts.push(("separator".to_string(), " | ".to_string()));
             parts.push(("label".to_string(), "repo : ".to_string()));
@@ -677,7 +706,12 @@ pub(crate) fn peer_identity_item(
         }
     });
 
-    let raw_model = if !model.is_empty() {
+    let selected = peer
+        .get("agySelection")
+        .filter(|_| peer["harness"] == "gemini");
+    let raw_model = if let Some(name) = selected.and_then(|s| s["model"].as_str()) {
+        clean_text(name)
+    } else if !model.is_empty() {
         model
     } else if !recorded_model.is_empty() {
         recorded_model
@@ -707,7 +741,9 @@ pub(crate) fn peer_identity_item(
             .unwrap_or_else(|| "—".to_string())
     };
 
-    let raw_effort = if !effort.is_empty() {
+    let raw_effort = if let Some(selection) = selected {
+        clean_text(selection["effort"].as_str().unwrap_or("—"))
+    } else if !effort.is_empty() {
         effort
     } else if !recorded_effort.is_empty() {
         recorded_effort
@@ -746,6 +782,10 @@ pub(crate) fn peer_identity_item(
         "statusHealth": health,
         "reportedAt": reported_at,
     });
+    if let Some(selection) = selected.filter(|s| s["planner"].is_string()) {
+        obj["planner"] = selection["planner"].clone();
+        obj["executor"] = selection["executor"].clone();
+    }
     if let Some(r) = role
         && let Some(m) = obj.as_object_mut()
     {
@@ -982,6 +1022,13 @@ pub fn run(args: &[String], fallback_script: Option<&Path>) -> io::Result<()> {
             .filter(|s| !s.is_empty())
             .map(String::from);
         payload = v;
+    }
+
+    if native_status_opt
+        && harness_opt.as_deref() == Some("gemini")
+        && let Some(ref session_id) = session
+    {
+        crate::agy_selection::observe(&base, session_id, &mut payload);
     }
 
     if native_status_opt
