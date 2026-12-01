@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -168,6 +169,59 @@ class AntigravityWakeTests(unittest.TestCase):
         sends = server.sends()
         self.assertEqual(len(sends), 1)
         self.assertEqual(sends[0][2]["cascadeConfig"], non_plan_config)
+
+    def test_empty_orchestrator_workspace_keeps_the_cli_project_through_idle_wake(self):
+        project = self.base.parent / "project"
+        hooks = self.base.parent / "global-hooks"
+        project.mkdir()
+        hooks.mkdir()
+        program = self.base.parent / "agy"
+        shutil.copy2(shutil.which("sleep") or "/bin/sleep", program)
+        process = subprocess.Popen([str(program), "30"], cwd=project)
+        try:
+
+            def hook(event, **fields):
+                return run_mailbox_hook(
+                    {
+                        "conversationId": "cold-orchestrator",
+                        "modelName": "Orchestrator (Neon)",
+                        "cwd": "",
+                        "workspacePaths": [],
+                        **fields,
+                    },
+                    harness="gemini",
+                    event=event,
+                    base=self.base,
+                    cwd=hooks,
+                    pid=process.pid,
+                )
+
+            hook("SessionStart")
+            hook("Stop", fullyIdle=True)
+            peer = peer_mailbox.load(peer_mailbox.peer_path(self.base, "cold-orchestrator"))
+            self.assertEqual(Path(peer["cwd"]).resolve(), project.resolve())
+            sender = peer_mailbox.register(
+                self.base, session="same-project-sender", harness="codex", cwd=str(project.resolve())
+            )
+            peer_mailbox.send(self.base, sender=sender, to=peer["name"], text="workspace delivery")
+            output = hook("PreInvocation", cwd=str(project.resolve()), invocationNum=1)
+            self.assertIn("workspace delivery", json.dumps(output))
+            self.assertEqual(peer_mailbox.incoming(self.base, peer["session"]), [])
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+
+    def test_queued_wake_never_confirms_a_workspace_trust_dialog(self):
+        menu = "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n  enter Confirm\n"
+        for text, gated in [(menu, True), ("READY\n> ", False), (menu + "a\nb\nc\nd\n>", False)]:
+            with (
+                self.subTest(text=text),
+                patch.object(
+                    mailbox_wake.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, text)
+                ) as run,
+            ):
+                self.assertEqual(bool(mailbox_wake.agy_terminal_gate(["inspect"])), gated)
+                self.assertEqual(run.call_args.args[0], ["inspect"])
 
     def test_busy_session_keeps_mail_for_the_stop_hook(self):
         with AgyServer("CASCADE_RUN_STATUS_RUNNING") as server:

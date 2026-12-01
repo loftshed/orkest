@@ -13,6 +13,43 @@ use crate::{
     rooms_work, sqlite, terminal,
 };
 
+/// A global Antigravity hook can start before the CLI has attached its workspace.
+/// The hook process runs in the hook configuration directory. Only the CLI owns
+/// the launch directory that can stand in for the missing workspace.
+fn agy_cli_cwd() -> Option<String> {
+    let pid = identity::harness_pid("gemini")?;
+    #[cfg(target_os = "linux")]
+    {
+        let process = Path::new("/proc").join(pid.to_string());
+        let exe = fs::read_link(process.join("exe")).ok()?;
+        if exe.file_name()?.to_str()? != "agy" {
+            return None;
+        }
+        fs::read_link(process.join("cwd"))
+            .ok()?
+            .to_str()
+            .map(str::to_owned)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-F0cn"])
+            .output()
+            .ok()?;
+        let info = std::str::from_utf8(&output.stdout).ok()?;
+        if !output.status.success() || !info.split('\0').any(|field| field == "cagy") {
+            return None;
+        }
+        info.split('\0')
+            .find_map(|field| field.strip_prefix("n/").map(|path| format!("/{path}")))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 fn is_valid_terminal_server(s: &str) -> bool {
     let Some(hex) = s.strip_prefix("orkest-label-") else {
         return false;
@@ -419,25 +456,41 @@ fn run_on_base(
     let mut session = native_session.clone();
     let gemini = harness == "gemini";
 
-    let cwd = payload
+    let reported_cwd = payload
         .get("cwd")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
         .or_else(|| {
             payload
                 .get("workspacePaths")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| {
-            env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| ".".to_string())
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|path| !path.is_empty())
         });
+    let cwd = if let Some(path) = reported_cwd {
+        path.to_owned()
+    } else if gemini {
+        let prior = mailbox_records::read_peer(base, &native_session);
+        // A previous hook with a workspace takes precedence during a later workspace-less invocation.
+        let prior_cwd = prior
+            .as_ref()
+            .filter(|p| p["harness"] == "gemini" && p["cwdSource"] == "hook")
+            .and_then(|p| p["cwd"].as_str())
+            .filter(|s| {
+                Path::new(s).is_absolute()
+                    && env::current_dir().ok().as_deref() != Some(Path::new(s))
+            });
+        let Some(path) = prior_cwd.map(str::to_owned).or_else(agy_cli_cwd) else {
+            writeln!(out_stream, "{{}}")?;
+            return Ok(());
+        };
+        path
+    } else {
+        env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_string())
+    };
 
     let base = base.to_path_buf();
     let mut resolved_canonical: Option<Value> = None;
