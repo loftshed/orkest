@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.102.1
+
+- fix(antigravity): keep idle Orchestrators reachable in their launch project (#288)
+
 ## 0.102.0
 
 - feat: let the agent picker search across projects
