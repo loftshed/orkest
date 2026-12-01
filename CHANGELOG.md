@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.101.4
+
+- fix(antigravity): track live Orchestrator planner and effort changes per session (#286)
+
 ## 0.101.3
 
 - fix(mailbox): let sessions in one folder outside Git reach each other (#285)
