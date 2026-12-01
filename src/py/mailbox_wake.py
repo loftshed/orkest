@@ -452,6 +452,19 @@ def reconcile_runtime_state(base: Path | None, peer: dict[str, Any]) -> dict[str
     return peer
 
 
+def agy_terminal_gate(command: list[str], env: dict[str, str] | None = None) -> dict | None:
+    """An idle backend can be behind the CLI's workspace trust dialog."""
+    screen = subprocess.run(command, capture_output=True, text=True, env=env, timeout=3, check=False)
+    if screen.returncode:
+        return {"status": "unavailable", "reason": "Antigravity terminal could not be inspected", "phase": "not-sent"}
+    lines = [line.strip() for line in screen.stdout.splitlines() if line.strip()]
+    if any("Yes, I trust this folder" in line for line in lines[-4:]) and any(
+        "No, exit" in line for line in lines[-4:]
+    ):
+        return {"status": "queued", "reason": "Antigravity is waiting for workspace trust", "phase": "not-sent"}
+    return None
+
+
 def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, Any]) -> dict[str, Any] | None:
     """Terminal-level PTY wake fallback (Herdr pane or Orkest tmux pane) when native harness control is unavailable."""
     if target.get("isSubagent") or target.get("delegatedRun"):
@@ -491,6 +504,23 @@ def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, An
         if agent and agent.get("agent_status") in {"idle", "done"}:
             herdr_pane_id = agent["pane_id"]
             try:
+                if target.get("harness") == "gemini" and (
+                    gate := agy_terminal_gate(
+                        [
+                            herdr_binary,
+                            "pane",
+                            "read",
+                            herdr_pane_id,
+                            "--source",
+                            "visible",
+                            "--format",
+                            "text",
+                            "--raw",
+                        ],
+                        herdr_env,
+                    )
+                ):
+                    return gate
                 sent = subprocess.run(
                     [herdr_binary, "agent", "prompt", herdr_pane_id, prompt_text],
                     env=herdr_env,
@@ -561,6 +591,10 @@ def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, An
                             pane_in_mode = (getattr(mode_check, "stdout", "") or "").strip() or "0"
                             if pane_in_mode != "0":
                                 return None
+                            if target.get("harness") == "gemini" and (
+                                gate := agy_terminal_gate(["tmux", "-L", server, "capture-pane", "-p", "-t", pane_id])
+                            ):
+                                return gate
                             send_text = subprocess.run(
                                 ["tmux", "-L", server, "send-keys", "-t", pane_id, "-l", prompt_text],
                                 capture_output=True,
@@ -568,6 +602,12 @@ def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, An
                                 timeout=3,
                                 check=False,
                             )
+                            if send_text.returncode:
+                                return {
+                                    "status": "unavailable",
+                                    "reason": "tmux did not confirm wake text",
+                                    "phase": "unknown",
+                                }
                             send_enter = subprocess.run(
                                 ["tmux", "-L", server, "send-keys", "-t", pane_id, "Enter"],
                                 capture_output=True,
@@ -575,7 +615,7 @@ def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, An
                                 timeout=3,
                                 check=False,
                             )
-                            if getattr(send_text, "returncode", 0) == 0 and getattr(send_enter, "returncode", 0) == 0:
+                            if send_enter.returncode == 0:
                                 return {"status": "scheduled", "transport": "tmux-pane", "pane": pane_id}
     return None
 
