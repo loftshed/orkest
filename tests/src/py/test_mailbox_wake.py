@@ -176,7 +176,8 @@ class AntigravityWakeTests(unittest.TestCase):
         project.mkdir()
         hooks.mkdir()
         program = self.base.parent / "agy"
-        shutil.copy2(shutil.which("sleep") or "/bin/sleep", program)
+        shutil.copyfile(shutil.which("sleep") or "/bin/sleep", program)
+        program.chmod(0o700)
         process = subprocess.Popen([str(program), "30"], cwd=project)
         try:
 
