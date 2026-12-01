@@ -69,6 +69,7 @@ ork setup [--dry-run] [--trust-codex-hooks] [--trust-orkest-commands|--untrust-o
 ork setup --trust-worktree [--cwd <repo>] [--json]   (review and approve the repository's .orkest/worktree.json setup command)
 ork label [--lines 1|2] -- codex|claude|agy|opencode [arguments]   (direct in Herdr; tmux footer elsewhere)
 ork progress --session ID --goal TEXT --task TEXT --stage working [--role ROLE]
+ork mention                         (agent name picker, opened by Ctrl+Alt+A)
 ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
 ork routes [--archetype <name>] [--json] [--width 120]
 ork quota [--line [--width N]|--json] [--refresh]
@@ -819,6 +820,10 @@ export async function main(
     return chiefCommand(argv.slice(1), { stdout, main });
   }
   if (argv[0] === "rooms" || argv[0] === "hall") return roomsCommand(argv.slice(1), { stdout });
+  if (argv[0] === "mention") {
+    process.exitCode = await runTerminal("peer_picker.py", argv.slice(1));
+    return;
+  }
   if (argv[0] === "name") {
     // A readable session name for the current checkout: claude --name "$(ork name --model opus-5.5)".
     const script = fileURLToPath(new URL("../../src/py/peer_mailbox.py", import.meta.url));

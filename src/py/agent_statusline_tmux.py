@@ -1794,6 +1794,22 @@ def main(arguments: list[str]) -> int:
     toggle_cmd = shlex.join([sys.executable, str(Path(__file__).resolve()), "--toggle-swarm", "toggle", *toggle_args])
     subprocess.run([*base, "bind-key", "-n", "M-s", "run-shell", "-b", toggle_cmd], env=environment, check=False)
     subprocess.run([*base, "bind-key", "-n", "C-M-s", "run-shell", "-b", toggle_cmd], env=environment, check=False)
+    picker = shlex.join([sys.executable, str(Path(__file__).with_name("peer_picker.py").resolve()), "--tmux", socket])
+    # run-shell expands the invoking pane ID before display-popup receives the environment.
+    popup = shlex.join(
+        [
+            "display-popup",
+            "-E",
+            "-w",
+            "80%",
+            "-h",
+            "45%",
+            "-e",
+            "ORKEST_MENTION_PANE=#{pane_id}",
+            picker.replace("#", "##"),
+        ]
+    )
+    subprocess.run([*base, "bind-key", "-n", "C-M-a", "run-shell", "-C", popup], env=environment, check=False)
     subprocess.run(
         [
             *base,
