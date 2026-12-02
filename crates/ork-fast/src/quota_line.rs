@@ -235,7 +235,7 @@ fn local_tm(ms: i64) -> Option<libc::tm> {
     }
 }
 
-/// "3:10pm" today, "Thu 9:00am" within a week, "Nov 30" after that (`resetClock` in render.mjs).
+/// Match `resetClock` in render.mjs, including a date and time for a later Monday viewed on Monday.
 fn reset_clock(ms: i64, now: i64) -> String {
     let (Some(at), Some(today)) = (local_tm(ms), local_tm(now)) else {
         return String::new();
@@ -251,10 +251,13 @@ fn reset_clock(ms: i64, now: i64) -> String {
         return time;
     }
     let weekday = usize::try_from(at.tm_wday).unwrap_or(0) % 7;
+    let month = usize::try_from(at.tm_mon).unwrap_or(0) % 12;
+    if ms > now && at.tm_wday == today.tm_wday {
+        return format!("{} {} {time}", MONTHS[month], at.tm_mday);
+    }
     if ms > now && ms - now < WEEK_MS {
         return format!("{} {time}", WEEKDAYS[weekday]);
     }
-    let month = usize::try_from(at.tm_mon).unwrap_or(0) % 12;
     format!("{} {}", MONTHS[month], at.tm_mday)
 }
 
@@ -591,6 +594,18 @@ mod tests {
             )
         );
         assert!(!is_past_max_age);
+    }
+
+    #[test]
+    fn next_monday_in_less_than_168_hours_names_its_local_date() {
+        let _lock = lock_test_env();
+        let mut env = EnvGuard::new();
+        env.set("TZ", "America/Toronto");
+        // Monday Nov 30, 2026 at 4pm to Monday Dec 7 at 1:54am.
+        assert_eq!(
+            reset_clock(1_796_626_440_000, 1_796_072_400_000),
+            "Dec 7 1:54am"
+        );
     }
 
     #[test]

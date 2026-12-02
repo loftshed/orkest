@@ -1,6 +1,14 @@
 import { formatClock } from "./time.mjs";
 
 const DAY = 86_400_000;
+// A date in reset history should have the same meaning tomorrow, especially when two dates are Mondays.
+const observationClock = new Intl.DateTimeFormat("en-US", {
+  weekday: "short",
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+});
 
 /** Observations, not attribution: a changed allowance cannot identify a manual or global reset. */
 export function observeResets(data, previous, now) {
@@ -18,6 +26,8 @@ export function observeResets(data, previous, now) {
     if (!moved && !isRefilled) continue;
     // A full idle window can acquire a later deadline when use starts. That is not a refill.
     if (before.remainingPct >= 99.5 && !isRefilled && window.resetsAt > before.resetsAt) continue;
+    const previousCount = previous.resetCredits?.availableCount;
+    const currentCount = data.resetCredits?.availableCount;
     history.push({
       windowId: window.id,
       label: window.label,
@@ -27,6 +37,11 @@ export function observeResets(data, previous, now) {
       previousRemainingPct: before.remainingPct,
       remainingPct: window.remainingPct,
       scheduleChanged: Boolean(moved),
+      ...(Number.isSafeInteger(previousCount) &&
+        Number.isSafeInteger(currentCount) && {
+          previousBankedResets: previousCount,
+          bankedResets: currentCount,
+        }),
     });
   }
   return history.slice(-20);
@@ -79,26 +94,36 @@ export function resetDetails(account, now) {
     })
     .slice(-3);
   for (const event of recent) {
-    const when = formatClock(event.observedAt, now);
+    const when = observationClock.format(event.observedAt);
     if (event.scheduleChanged) {
-      details.push(`${event.label}: rollover changed, observed ${when}`);
+      const before = event.previousRemainingPct;
+      const after = event.remainingPct;
+      const balance =
+        Number.isFinite(before) && Number.isFinite(after) && before !== after
+          ? ` · remaining ${Math.round(before)}% → ${Math.round(after)}%`
+          : "";
+      details.push(`${event.label}: rollover changed, observed ${when}${balance}`);
       details.push(
-        `Previously ${formatClock(event.previousResetsAt, now)}; then reported ${formatClock(event.resetsAt, now)}`,
+        `Reported deadline moved from ${observationClock.format(event.previousResetsAt)} to ${observationClock.format(event.resetsAt)}`,
       );
     } else {
       details.push(
         `${event.label}: remaining rose ${Math.round(event.previousRemainingPct)}% to ${Math.round(event.remainingPct)}%, observed ${when}`,
       );
-      details.push(`Reported rollover stayed ${formatClock(event.resetsAt, now)}`);
+      details.push(`Reported rollover stayed ${observationClock.format(event.resetsAt)}`);
+    }
+    if (
+      Number.isSafeInteger(event.previousBankedResets) &&
+      Number.isSafeInteger(event.bankedResets)
+    ) {
+      details.push(`Banked reset count · ${event.previousBankedResets} → ${event.bankedResets}`);
     }
   }
   if (recent.some((event) => event.scheduleChanged)) {
     details.push("Previous dates are history, not confirmed extra refills.");
   }
   if (account.provider === "codex" && (bank?.availableCount > 0 || recent.length > 0)) {
-    details.push(
-      "Codex resets can replace the weekly schedule. Use the current reported rollover.",
-    );
+    details.push("Codex can refill before the scheduled date, while allowance remains.");
     details.push("A full unused window may move when use starts.");
   }
   if (account.provider === "claude" && recent.length > 0)
