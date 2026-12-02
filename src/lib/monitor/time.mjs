@@ -146,10 +146,10 @@ export function formatDuration(ms) {
 
 export function formatClock(ms, now = Date.now()) {
   const d = new Date(ms);
+  const today = new Date(now);
   const time = d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
-  const isSameDay = new Date(now).toDateString() === d.toDateString();
-  if (isSameDay) return `${time} today`;
-  if (ms - now < 7 * DAY && ms > now)
+  if (today.toDateString() === d.toDateString()) return `${time} today`;
+  if (ms > now && ms - now < 7 * DAY && d.getDay() !== today.getDay())
     return `${d.toLocaleDateString("en-US", { weekday: "short" })} ${time}`;
   return `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${time}`;
 }

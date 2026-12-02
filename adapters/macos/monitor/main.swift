@@ -723,7 +723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let pts = lane["surplusPts"] as? Int {
             if pts >= 15 { return ("spend freely" + staleSuffix, .secondaryLabelColor) }
-            if pts <= -10 { return ("conserve" + staleSuffix, .secondaryLabelColor) }
+            if pts <= -10 { return ("using faster than even pace" + staleSuffix, .secondaryLabelColor) }
             return ("on pace" + staleSuffix, .secondaryLabelColor)
         }
         return ("available" + staleSuffix, .secondaryLabelColor)
