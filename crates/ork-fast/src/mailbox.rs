@@ -1483,16 +1483,23 @@ fn run_on_base(
         return Ok(());
     }
     if !context.is_empty() {
-        let _ = writeln!(
-            out_stream,
-            "{}",
-            json!({
-                "hookSpecificOutput": {
-                    "hookEventName": event,
-                    "additionalContext": context,
-                }
-            })
-        );
+        let mut output = json!({"hookEventName": event, "additionalContext": context});
+        if harness == "claude"
+            && event == "SessionStart"
+            && matches!(
+                payload.get("source").and_then(Value::as_str),
+                Some("startup" | "resume" | "fork")
+            )
+            && payload
+                .get("session_title")
+                .and_then(Value::as_str)
+                .is_none()
+            && env::var("ORKEST_TERMINAL_HARNESS").as_deref() == Ok("claude")
+            && is_eligible_for_name_announcement(&me)
+        {
+            output["sessionTitle"] = json!(me_name);
+        }
+        let _ = writeln!(out_stream, "{}", json!({"hookSpecificOutput": output}));
     }
     Ok(())
 }

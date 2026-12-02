@@ -66,6 +66,9 @@ last byte. When model or effort change, the name follows and earlier names keep 
 and their earlier full names and short addresses still resolve. A Claude session's own name (what
 `ListAgents` shows and `SendMessage` takes) is set by Claude Code, and a hook cannot change it; to make
 it match, launch with `claude --name "$(ork name --model opus-5.5)"`.
+In a Claude terminal launched by Orkest, the startup hook uses the full peer name as the default
+conversation title. Remote Control shows this title on web and mobile. An explicit Remote Control
+name takes precedence, and a custom conversation title survives resume.
 
 **Accounts.** Each peer records `accountHome`, the config home its harness runs under. Claude's comes
 from the profile whose `sessions/` metadata lists the session; otherwise the hook's transcript path,

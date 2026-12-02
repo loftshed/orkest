@@ -99,6 +99,10 @@ describe("coordinator launch arguments", () => {
   });
   it.each([
     ["codex", ["--yolo"], ["--yolo", "the coordinator prompt"]],
+    ["claude", ["--remote-control"], ["--remote-control", "--", "the coordinator prompt"]],
+    ["claude", ["--rc"], ["--rc", "--", "the coordinator prompt"]],
+    ["claude", ["--rc", "My project"], ["--rc", "My project", "the coordinator prompt"]],
+    ["claude", ["--remote-control", "--"], ["--remote-control", "--", "the coordinator prompt"]],
     [
       "claude",
       ["--remote-control=Orkest", "--dangerously-skip-permissions"],
