@@ -1736,6 +1736,65 @@ else:
         cache_path = cache_root / "orchestrate" / "models-v1.json"
         self.assertEqual(stat.S_IMODE(cache_path.stat().st_mode), 0o600)
 
+    def test_kiro_model_catalog_reads_the_current_login(self) -> None:
+        response = self.external_path / "kiro-models.json"
+        response.write_text(
+            json.dumps(
+                {
+                    "default_model": "auto",
+                    "models": [
+                        {"model_name": "auto"},
+                        {"model_name": "claude-sonnet-5", "description": "Model served by Kiro"},
+                        {"model_name": "claude-sonnet-5"},
+                        {"name": "nova-example"},
+                        {"model_name": "invalid model ID"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        executable = self.external_path / "kiro-cli"
+        executable.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            "  --version) printf 'kiro-cli 3.8.1\\n' ;;\n"
+            '  "chat --agent-engine v3 --no-interactive --list-models --format json")\n'
+            '    if [ "$KIRO_TEST_LOGGED_OUT" = 1 ]; then\n'
+            "      printf 'Not logged in. Run kiro-cli login.\\n' >&2; exit 1\n"
+            "    fi\n"
+            '    cat "$KIRO_TEST_RESPONSE" ;;\n'
+            "  *) exit 21 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{self.external_path}{os.pathsep}{os.environ['PATH']}",
+            "KIRO_TEST_LOGGED_OUT": "0",
+            "KIRO_TEST_RESPONSE": str(response),
+        }
+        command = [sys.executable, "-B", str(SCRIPT), "models", "--engine", "kiro", "--format", "json"]
+
+        def catalog() -> dict:
+            result = subprocess.run(command, env=env, capture_output=True, text=True, check=True, timeout=10)
+            return json.loads(result.stdout)["platforms"][0]
+
+        live = catalog()
+        self.assertEqual(live["status"], "live")
+        self.assertEqual(live["executable"], str(executable))
+        self.assertEqual(
+            [(model["id"], model["default"], model["composite"]) for model in live["models"]],
+            [("auto", True, True), ("claude-sonnet-5", False, False), ("nova-example", False, False)],
+        )
+        self.assertEqual(live["models"][1]["description"], "Model served by Kiro")
+        response.write_text("unexpected output", encoding="utf-8")
+        self.assertEqual(catalog()["error"], "kiro-cli returned invalid model-list JSON")
+        env["KIRO_TEST_LOGGED_OUT"] = "1"
+        failed = catalog()
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("Not logged in. Run kiro-cli login.", failed["error"])
+
     def test_requested_model_miss_refreshes_a_cached_catalog_once(self) -> None:
         count_path = self.external_path / "miss-refresh-count.txt"
         cache_root = self.external_path / "miss-refresh-cache"

@@ -28,6 +28,8 @@ triggers a refresh. `--refresh` / `--refresh-models` force it. Codex is listed t
 listing command, so its catalog is the aliases `opus`, `sonnet`, `haiku`, `fable`; a full `claude-*`
 ID is accepted unverified. None of these prompt a model. Always filter:
 `models --engine agy --match gemini-3.8`; an unfiltered listing costs thousands of tokens.
+Use `models --engine kiro --match sonnet` to query the signed-in Kiro CLI model catalog.
+This is catalog discovery. Kiro execution is tracked in [issue #289](https://github.com/loftshed/orkest/issues/289).
 
 For example, when asked to consult a versioned Claude Opus and only `opus` is catalog-verified,
 launch with `--engine claude --model opus` on the authorized profile. Report: "Using Claude Code's

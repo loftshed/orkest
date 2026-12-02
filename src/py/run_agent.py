@@ -58,7 +58,7 @@ def skill_version(skill_file: Path) -> str:
 
 DEFAULT_ENGINE = "codex"
 EXECUTION_ENGINES = ("codex", "agy", "opencode", "claude")
-CATALOG_ENGINES = EXECUTION_ENGINES
+CATALOG_ENGINES = (*EXECUTION_ENGINES, "kiro")
 # Last-resort defaults when no route covers an engine. Family selectors (scripts/families.py) resolve to
 # the newest live ID, so none of these needs an edit when a model ships.
 PREFERRED_MODELS = {

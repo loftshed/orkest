@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover - Windows falls back to atomic replaceme
 
 DEFAULT_ENGINE = "codex"
 EXECUTION_ENGINES = ("codex", "agy", "opencode", "claude")
-CATALOG_ENGINES = EXECUTION_ENGINES
+CATALOG_ENGINES = (*EXECUTION_ENGINES, "kiro")
 PREFERRED_MODELS = {
     "codex": "gpt:luna",
     "agy": "gemini:fast",
@@ -168,7 +168,7 @@ def parse_models_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--engine",
         action="append",
         choices=CATALOG_ENGINES,
-        help="Catalog to query; repeatable (default: every platform)",
+        help="Catalog to query; repeatable (default: execution harnesses)",
     )
     parser.add_argument(
         "--format",
@@ -483,6 +483,47 @@ def simple_model_records(lines: str) -> list[dict[str, Any]]:
         }
         for model_id, display_name in _parse_tabular_catalog_rows(lines)
     ]
+
+
+def kiro_model_records(output: str) -> list[dict[str, Any]]:
+    """Normalize Kiro's model-list JSON without using its defaults to select a model."""
+    try:
+        payload = json.loads(output)
+    except json.JSONDecodeError as error:
+        raise _runner_error("kiro-cli returned invalid model-list JSON", 11) from error
+    models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        raise _runner_error("kiro-cli model-list JSON is missing a models array", 11)
+
+    default = payload.get("default_model")
+    families = _attr("families_module")().load_families()
+    records: dict[str, dict[str, Any]] = {}
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        model_id = model.get("model_name") or model.get("id") or model.get("name")
+        if not isinstance(model_id, str) or not model_id or re.search(r"\s", model_id):
+            continue
+        if model_id in records:
+            continue
+        name, description = model.get("name"), model.get("description")
+        records[model_id] = {
+            "id": model_id,
+            "display_name": name if isinstance(name, str) and name else model_id,
+            "description": description if isinstance(description, str) else "",
+            "default": model_id == default,
+            "hidden": False,
+            "reasoning_efforts": [],
+            "default_reasoning_effort": None,
+            "service_tiers": [],
+            "vendor": _infer_vendor(model_id, families),
+            "family_stem": model_id,
+            "supported_efforts": [],
+            "effort_slug": None,
+            "composite": model_id == "auto",
+            "observed_resolved_ids": [],
+        }
+    return list(records.values())
 
 
 def agy_model_records(lines: str) -> list[dict[str, Any]]:
@@ -851,7 +892,8 @@ def discover_live_engine_catalog(
     if engine not in CATALOG_ENGINES:
         raise _runner_error(f"unsupported catalog engine: {engine}", 4)
     discovered_at = _attr("utc_now")()
-    executable = executable or shutil.which(engine)
+    executable_name = "kiro-cli" if engine == "kiro" else engine
+    executable = executable or shutil.which(executable_name)
     if not executable:
         return {
             "engine": engine,
@@ -861,7 +903,7 @@ def discover_live_engine_catalog(
             "version": None,
             "discovered_at": discovered_at,
             "models": [],
-            "error": f"{engine} is not on PATH",
+            "error": f"{executable_name} is not on PATH",
         }
 
     environment = _attr("executor_environment")(engine)
@@ -889,6 +931,13 @@ def discover_live_engine_catalog(
             )
             models = _attr("agy_model_records")(output)
             source = "agy models"
+        elif engine == "kiro":
+            arguments = ["chat", "--agent-engine", "v3", "--no-interactive", "--list-models", "--format", "json"]
+            source = "kiro-cli " + " ".join(arguments)
+            output = _attr("run_checked")([executable, *arguments], timeout=60, environment=environment).stdout.decode(
+                "utf-8", errors="replace"
+            )
+            models = kiro_model_records(output)
         else:
             version = version or _attr("get_cached_cli_version")(executable, environment)
             major = _attr("opencode_major_version")(version)
@@ -1185,6 +1234,10 @@ def discover_engine_catalog(
 ) -> dict[str, Any]:
     if engine not in CATALOG_ENGINES:
         raise _runner_error(f"unsupported catalog engine: {engine}", 4)
+    # Kiro's catalog belongs to the current login or API key. A binary-version cache
+    # cannot attest that the same account is still active.
+    if engine == "kiro":
+        return _attr("discover_live_engine_catalog")(engine, refresh=refresh)
     executable = shutil.which(engine)
     if not executable:
         return _attr("discover_live_engine_catalog")(engine, refresh=refresh)
@@ -1292,7 +1345,7 @@ def print_model_table(catalogs: list[dict[str, Any]]) -> None:
 
 def models_main(argv: list[str] | None = None) -> int:
     args = _attr("parse_models_args")(argv)
-    engines = list(dict.fromkeys(args.engine or CATALOG_ENGINES))
+    engines = list(dict.fromkeys(args.engine or EXECUTION_ENGINES))
     catalogs = [
         _attr("matching_catalog")(
             _attr("filtered_catalog")(

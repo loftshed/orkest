@@ -30,6 +30,7 @@ gtimeout
 herdr
 killpg
 kimi
+kiro
 Löfstedt
 lofstpe
 lslocks
