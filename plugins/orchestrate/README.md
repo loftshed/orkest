@@ -131,7 +131,11 @@ mkdir -p ~/.config/opencode/plugins
 ln -s "$PWD/adapters/opencode/agent-statusline" ~/.config/opencode/plugins/orkest-agent-statusline
 ```
 
-The label appears once the OpenCode session registers with the peer mailbox.
+The home screen shows the project beside the Orkest label. In a session, the
+line above the composer shows the OpenCode state, model when available, and
+project. Once the session registers with the peer mailbox, the same line shows
+its full Orkest identity and progress. In Orkest's private tmux, look in the
+terminal footer.
 
 ### Codex
 
