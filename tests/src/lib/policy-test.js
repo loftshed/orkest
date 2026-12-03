@@ -118,7 +118,7 @@ describe("canonical repo policy parity & monitor adapter", () => {
       ["denied", ["OpenAI", "gemini"]],
       ["denied_harnesses", ["openrouter"]],
       ["deniedHarnesses", ["claude"]],
-      ["denied_engines", ["claude-personal", " ", 42, null]],
+      ["denied_engines", ["claude-personal", "kiro-cli", " ", 42, null]],
     ];
 
     for (const [key, values] of keys) {
@@ -146,7 +146,7 @@ describe("canonical repo policy parity & monitor adapter", () => {
             denied: ["gemini", "codex"],
             denied_harnesses: ["openrouter"],
             deniedHarnesses: ["claude"],
-            denied_engines: ["personal-claude", 123],
+            denied_engines: ["personal-claude", "kiro-cli", 123],
           },
         ],
       }),
@@ -155,7 +155,14 @@ describe("canonical repo policy parity & monitor adapter", () => {
     const jsCombined = resolveRepoPolicy(repo, { configPath: combinedCfg, homeDir: fakeHome });
     const pyCombined = runPythonPolicy(repo, { configPath: combinedCfg, homeDir: fakeHome });
     assertParity(jsCombined, pyCombined);
-    expect(jsCombined.deny).toEqual(["codex", "agy", "opencode", "claude", "claude-personal"]);
+    expect(jsCombined.deny).toEqual([
+      "codex",
+      "agy",
+      "opencode",
+      "claude",
+      "claude-personal",
+      "kiro",
+    ]);
     expect(jsCombined.allowed_harnesses).toEqual([]);
   });
 
@@ -328,7 +335,7 @@ describe("canonical repo policy parity & monitor adapter", () => {
     const malformedPy = runPythonPolicy(repo, { homeDir: fakeHome });
     assertParity(malformedJs, malformedPy);
     expect(malformedJs.deny).toEqual([]);
-    expect(malformedJs.allowed_harnesses).toEqual(["codex", "agy", "claude", "opencode"]);
+    expect(malformedJs.allowed_harnesses).toEqual(["codex", "agy", "claude", "opencode", "kiro"]);
 
     // Primary beats legacy when both exist
     fs.mkdirSync(cfgDir, { recursive: true });
@@ -349,7 +356,7 @@ describe("canonical repo policy parity & monitor adapter", () => {
       primaryFile,
     );
     const claudeAll = resolveRepoPolicy(repo, { homeDir: fakeHome, env: { HOME: fakeHome } });
-    expect(claudeAll.allowed_harnesses).toEqual(["agy", "opencode"]);
+    expect(claudeAll.allowed_harnesses).toEqual(["agy", "opencode", "kiro"]);
     expect(
       isHarnessAllowed(repo, "claude-personal", { homeDir: fakeHome, env: { HOME: fakeHome } }),
     ).toBe(false);
@@ -362,7 +369,7 @@ describe("canonical repo policy parity & monitor adapter", () => {
       env: { HOME: fakeHome },
     });
     expect(afterAllow.deny).toEqual([]);
-    expect(afterAllow.allowed_harnesses).toEqual(["codex", "agy", "claude", "opencode"]);
+    expect(afterAllow.allowed_harnesses).toEqual(["codex", "agy", "claude", "opencode", "kiro"]);
 
     const tagDeny = setRepoPolicyDeny(repo, ["claude-work", "claude-personal", "codex"], {
       mode: "add",
@@ -370,7 +377,7 @@ describe("canonical repo policy parity & monitor adapter", () => {
       homeDir: fakeHome,
       env: { HOME: fakeHome },
     });
-    expect(tagDeny.allowed_harnesses).toEqual(["agy", "claude", "opencode"]);
+    expect(tagDeny.allowed_harnesses).toEqual(["agy", "claude", "opencode", "kiro"]);
     const afterPartialAllow = setRepoPolicyDeny(repo, ["claude-work", "codex"], {
       mode: "allow",
       configPath: primaryFile,
@@ -378,7 +385,13 @@ describe("canonical repo policy parity & monitor adapter", () => {
       env: { HOME: fakeHome },
     });
     expect(afterPartialAllow.deny).toEqual(["claude-personal"]);
-    expect(afterPartialAllow.allowed_harnesses).toEqual(["codex", "agy", "claude", "opencode"]);
+    expect(afterPartialAllow.allowed_harnesses).toEqual([
+      "codex",
+      "agy",
+      "claude",
+      "opencode",
+      "kiro",
+    ]);
 
     const shown = runPolicyCli(["show", "--cwd", repo, "--json"], {
       configPath: primaryFile,
@@ -1702,7 +1715,7 @@ describe("canonical repo policy parity & monitor adapter", () => {
       const pol = {
         schema: POLICY_SCHEMA,
         deny: c.deny,
-        allowed_harnesses: ["codex", "agy", "claude", "opencode"],
+        allowed_harnesses: ["codex", "agy", "claude", "opencode", "kiro"],
       };
       for (const id of c.allowedIds) {
         const acct = configuredAccounts.find((a) => a.id === id);
@@ -1741,7 +1754,7 @@ describe("canonical repo policy parity & monitor adapter", () => {
       "utf8",
     );
     const localPol = resolveRepoPolicy(repo, policyOpts);
-    expect(localPol.allowed_harnesses).toEqual(["codex", "agy", "claude", "opencode"]);
+    expect(localPol.allowed_harnesses).toEqual(["codex", "agy", "claude", "opencode", "kiro"]);
     expect(isHarnessAllowed(repo, "claude", policyOpts)).toBe(true);
     expect(isHarnessAllowed(repo, "claude-personal", policyOpts)).toBe(false);
     expect(isHarnessAllowed(repo, "claude-alt", policyOpts)).toBe(false);
