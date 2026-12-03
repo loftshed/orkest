@@ -64,7 +64,7 @@ export function slashCommands(directory) {
 /** The sentence naming what must be installed, with the Node.js version from package.json. */
 export function requirements(manifest) {
   const node = manifest.engines.node.replace(/^>=\s*/u, "").replace(/\.0$/u, "");
-  return `Requires Git, Node.js ${node}+, Python 3.11+, \`tmux\`, and at least one installed, authenticated harness CLI (\`claude\`, \`codex\`, \`agy\`, or \`opencode\`).`;
+  return `Requires Git, Node.js ${node}+, Python 3.11+, \`tmux\`, and at least one installed, authenticated harness CLI (\`claude\`, \`codex\`, \`agy\`, \`opencode\`, or \`kiro-cli\`).`;
 }
 
 /** Every generated text block of the README, by name. */

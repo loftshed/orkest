@@ -623,6 +623,8 @@ def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, An
 def wake(target: dict, message_id: str, *, base: Path | None = None, retry: bool = False) -> dict:
     """Try once to wake an idle recipient for unread mail. `retry` marks an automatic recovery attempt, which
     holds back wherever a first attempt may still submit (a Claude session waiting for input)."""
+    if target.get("harness") == "kiro":
+        return with_phase({"status": "queued", "reason": "Kiro checks its mailbox on the next prompt"})
     if target.get("harness") not in {"codex", "opencode", "claude", "gemini"}:
         return with_phase(
             {"status": "unsupported", "reason": "this harness has no mailbox wake adapter; message remains queued"}
@@ -732,4 +734,6 @@ def wake_health(target: dict, *, base: Path | None = None) -> dict:
         return health(
             "opencode-queue", native, "native OpenCode session" if native else "no native OpenCode session id"
         )
+    if harness == "kiro":
+        return health("turn-hook", False, "Kiro checks its mailbox on the next prompt")
     return health("none", False, "this harness has no mailbox wake adapter")

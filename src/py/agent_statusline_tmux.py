@@ -1368,6 +1368,8 @@ _BUILTIN_LABEL_HARNESSES = {
     "agy": "gemini",
     "gemini": "gemini",
     "opencode": "opencode",
+    "kiro": "kiro",
+    "kiro-cli": "kiro",
 }
 _PROVIDER_TO_LABEL_HARNESS = {
     "codex": "codex",
@@ -1426,7 +1428,7 @@ def _resolve_label_harness(cmd: str) -> str | None:
 
 def main(arguments: list[str]) -> int:
     if not arguments or arguments == ["--help"]:
-        print("Usage: ork label -- codex|claude|agy|gemini|opencode|<account-alias> [arguments]")
+        print("Usage: ork label -- codex|claude|agy|gemini|opencode|kiro|<account-alias> [arguments]")
         return 0 if arguments else 2
     if arguments[:1] == ["--toggle-swarm"]:
         parser = argparse.ArgumentParser(description="Open, close, or toggle the Orkest Swarm View split pane")
@@ -1522,15 +1524,17 @@ def main(arguments: list[str]) -> int:
     if not attach:
         command = arguments[1:] if arguments[:1] == ["--"] else arguments
         if not command or command == ["--help"]:
-            print("Usage: ork label -- codex|claude|agy|gemini|opencode|<account-alias> [arguments]")
+            print("Usage: ork label -- codex|claude|agy|gemini|opencode|kiro|<account-alias> [arguments]")
             return 0 if command else 2
         harness = _resolve_label_harness(command[0])
         if not harness:
             print(
-                "ork label supports codex, claude, agy, gemini, opencode, or configured account aliases",
+                "ork label supports codex, claude, agy, gemini, opencode, kiro, or configured account aliases",
                 file=sys.stderr,
             )
             return 2
+        if command[0] == "kiro":
+            command = ["kiro-cli", "chat", "--agent-engine", "v3", *command[1:]]
         if not shutil.which(command[0]):
             print(f"{command[0]} is not installed on PATH", file=sys.stderr)
             return 2

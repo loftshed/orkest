@@ -206,6 +206,7 @@ pub fn peer_harness_name(peer: &Value) -> &str {
         Some("claude") => "Claude Code",
         Some("codex") => "Codex",
         Some("opencode") => "OpenCode",
+        Some("kiro") => "Kiro",
         Some("gemini") => "Gemini / Antigravity",
         _ => "harness unknown",
     }
@@ -313,6 +314,7 @@ pub fn native_route(
         }
         "gemini" => "send_message (subagent tree); peer-mailbox across separate top-level sessions",
         "opencode" => "native subagent/session tools if reachable; otherwise peer-mailbox",
+        "kiro" => "peer-mailbox",
         _ => "your native agent messaging, if any",
     };
     (address.to_string(), tool.to_string())

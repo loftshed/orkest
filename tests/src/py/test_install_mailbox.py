@@ -134,6 +134,99 @@ class InstallMailboxTests(unittest.TestCase):
             installer.read_json_config(path), {"url": "https://example.test/a/*b*/", "literal": ",}", "items": [1]}
         )
 
+    def test_kiro_installs_and_removes_only_owned_configuration(self):
+        with (
+            mock.patch.dict(os.environ, {"KIRO_HOME": ""}),
+            mock.patch.object(installer.shutil, "which", return_value="/test/kiro-cli"),
+        ):
+            home = self.base / "home"
+            root = home / ".kiro"
+            mcp = root / "settings/mcp.json"
+            mcp.parent.mkdir(parents=True)
+            local_config = '{"mcpServers":{"local":{"command":"local-tool"}},"keep":{"custom":true}}'
+            mcp.write_text(local_config, encoding="utf-8")
+            monitor = home / ".local/bin/monitor"
+            monitor.parent.mkdir(parents=True)
+            monitor.touch()
+            settings = {
+                "fast_bin": self.fast_bin,
+                "stdio": False,
+                "daemon_url": "http://127.0.0.1:49152/mcp",
+                "daemon_token": "test-token",
+            }
+            installer.install_kiro(home, dry_run=True, **settings)
+            self.assertEqual(mcp.read_text(encoding="utf-8"), local_config)
+            installer.install_kiro(home, dry_run=False, **settings)
+            config = json.loads(mcp.read_text(encoding="utf-8"))
+            self.assertEqual(config["mcpServers"]["peer-mailbox"]["headers"]["Authorization"], "Bearer test-token")
+            self.assertEqual(mcp.stat().st_mode & 0o777, 0o600)
+            hook = root / "hooks/orkest-mailbox.json"
+            hook_settings = json.loads(hook.read_text(encoding="utf-8"))
+            self.assertEqual(hook_settings["version"], "v1")
+            self.assertEqual([item["trigger"] for item in hook_settings["hooks"]], list(installer.KIRO_EVENTS))
+            self.assertTrue(all("--harness kiro" in item["action"]["command"] for item in hook_settings["hooks"]))
+            before = mcp.read_bytes()
+            installer.install_kiro(home, dry_run=False, **settings)
+            self.assertEqual(mcp.read_bytes(), before)
+            config["mcpServers"]["monitor"]["disabled"] = True
+            mcp.write_text(json.dumps(config), encoding="utf-8")
+            installer.uninstall_kiro(home)
+            self.assertFalse(hook.exists())
+            self.assertEqual(
+                json.loads(mcp.read_text(encoding="utf-8")),
+                {
+                    "mcpServers": {
+                        "local": {"command": "local-tool"},
+                        "monitor": {
+                            "command": str(monitor),
+                            "args": ["mcp"],
+                            "disabled": True,
+                        },
+                    },
+                    "keep": {"custom": True},
+                },
+            )
+
+    def test_kiro_without_cli_does_not_create_configuration(self):
+        with (
+            mock.patch.dict(os.environ, {"KIRO_HOME": ""}),
+            mock.patch.object(installer.shutil, "which", return_value=None),
+        ):
+            installer.install_kiro(
+                self.base,
+                fast_bin=self.fast_bin,
+                dry_run=False,
+                stdio=True,
+                daemon_url="",
+                daemon_token="",
+            )
+            self.assertFalse((self.base / ".kiro").exists())
+
+    def test_kiro_preserves_foreign_mailbox_and_hook(self):
+        with (
+            mock.patch.dict(os.environ, {"KIRO_HOME": ""}),
+            mock.patch.object(installer.shutil, "which", return_value="/test/kiro-cli"),
+        ):
+            root = self.base / ".kiro"
+            mcp = root / "settings/mcp.json"
+            mcp.parent.mkdir(parents=True)
+            config = '{"mcpServers":{"peer-mailbox":{"command":"my-local-tool"}}}'
+            mcp.write_text(config, encoding="utf-8")
+            hook = root / "hooks/orkest-mailbox.json"
+            hook.parent.mkdir()
+            hook.write_text('{"ownHook":true}', encoding="utf-8")
+            installer.install_kiro(
+                self.base,
+                fast_bin=self.fast_bin,
+                dry_run=False,
+                stdio=True,
+                daemon_url="",
+                daemon_token="",
+            )
+            installer.uninstall_kiro(self.base)
+            self.assertEqual(mcp.read_text(encoding="utf-8"), config)
+            self.assertEqual(hook.read_text(encoding="utf-8"), '{"ownHook":true}')
+
     def test_antigravity_hooks_are_flat_named_group_and_preserve_other_groups(self):
         self.path.write_text('{"vibe-island":{"Stop":[{"type":"command","command":"keep"}]}}\n')
         self.assertTrue(installer.install_agy_hooks(self.path, self.script))
@@ -873,7 +966,7 @@ class InstallMailboxTests(unittest.TestCase):
         plugin.mkdir(parents=True)
         helper = self.base / "checkout/src/py/install_mailbox.py"
         helper.parent.mkdir(parents=True)
-        helper.write_text("import sys\nassert sys.argv[1:] == ['--remove-herdr']\n")
+        helper.write_text("import sys\nassert sys.argv[1:] in (['--remove-herdr'], ['--remove-kiro'])\n")
         script.write_text((SCRIPTS.parents[1] / "plugins/orchestrate/uninstall.sh").read_text())
         for foreign in (False, True):
             with self.subTest(foreign=foreign):

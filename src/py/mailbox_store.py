@@ -820,9 +820,13 @@ def step_model_name(peer: dict[str, Any]) -> str:
 def harness_name(peer: dict[str, Any]) -> str:
     if peer.get("harnessLabel"):
         return peer["harnessLabel"]
-    return {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "gemini": "Gemini / Antigravity"}.get(
-        peer.get("harness"), "harness unknown"
-    )
+    return {
+        "claude": "Claude Code",
+        "codex": "Codex",
+        "opencode": "OpenCode",
+        "gemini": "Gemini / Antigravity",
+        "kiro": "Kiro",
+    }.get(peer.get("harness"), "harness unknown")
 
 
 def display_label(peer: dict[str, Any]) -> str:

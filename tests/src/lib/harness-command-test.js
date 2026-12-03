@@ -10,6 +10,7 @@ describe("commandInvocation", () => {
     ["gemini", "side", "/side"],
     ["agy", "side", "/side"],
     ["opencode", "update", "/update"],
+    ["kiro", "swarm", "/swarm"],
   ])("names %s's %s command as %s", (harness, name, expected) => {
     expect(commandInvocation(harness, name)).toBe(expected);
   });

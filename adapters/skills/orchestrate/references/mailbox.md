@@ -210,6 +210,9 @@ already loaded there; it never resumes a second copy of a terminal session. Busy
 working and receive mail at their next hook boundary. OpenCode v2 admits the notification with
 `delivery: queue`, which wakes an idle session and defers a busy one. Neither adapter interrupts a
 turn, changes the model, or changes permissions. Waking an idle peer can use its model quota.
+Kiro V3 registers through global turn hooks. Use the session ID provided by the hook
+for mailbox calls. Unread messages wait for Kiro's next prompt, when the hook asks
+the agent to read and acknowledge them.
 Codex and OpenCode serialize wake admission per recipient and reuse an existing pending mailbox
 notification. They recheck unread mail before admission. Queue inspection failure leaves mail queued
 without scheduling another turn. Mail consumed after admission can still leave one redundant turn.

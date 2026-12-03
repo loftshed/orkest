@@ -199,7 +199,7 @@ ork rooms --help                (alias for ork hall)
 ork herdr-status                     (focused Herdr pane agent, plain text)
 ork setup [--dry-run] [--trust-codex-hooks] [--trust-orkest-commands|--untrust-orkest-commands]   (install mailbox, hooks and shell wrapper shortcuts)
 ork setup --trust-worktree [--cwd <repo>] [--json]   (review and approve the repository's .orkest/worktree.json setup command)
-ork label [--lines 1|2] -- codex|claude|agy|opencode [arguments]   (direct in Herdr; tmux footer elsewhere)
+ork label [--lines 1|2] -- codex|claude|agy|opencode|kiro [arguments]   (direct in Herdr; tmux footer elsewhere)
 ork progress --session ID --goal TEXT --task TEXT --stage working [--role ROLE]
 ork mention                         (agent name picker, opened by Ctrl+Alt+A)
 ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
@@ -244,7 +244,7 @@ from `src/py/`. Existing installations can migrate their saved paths with `ork u
 
 <!-- generated:requirements -->
 
-Requires Git, Node.js 26.13+, Python 3.11+, `tmux`, and at least one installed, authenticated harness CLI (`claude`, `codex`, `agy`, or `opencode`).
+Requires Git, Node.js 26.13+, Python 3.11+, `tmux`, and at least one installed, authenticated harness CLI (`claude`, `codex`, `agy`, `opencode`, or `kiro-cli`).
 
 <!-- /generated:requirements -->
 
@@ -261,6 +261,8 @@ gets the same skills, commands and monitor MCP server as every other harness; th
 Code plugin. If an earlier plugin install is still present, `ork update` and `ork doctor` print the
 exact `claude plugin uninstall` and `claude plugin marketplace remove orkest` commands; they never
 run them for you.
+
+Use `okiro` in Zsh to open Kiro V3 with the Orkest footer after setup.
 
 Orkest runs from this checkout, with no build step. `ork update` (or `/update`) fast-forwards it
 and refreshes the hooks; `ork cleanup status` previews stale worktrees, locks and backups.
