@@ -57,7 +57,9 @@ class WorkspaceLeaseInheritanceTests(unittest.TestCase):
             "    sys.exit(0)\n"
             "sys.stdin.read()\n"
             "root = pathlib.Path(os.environ['LEASE_FIXTURE_ROOT'])\n"
-            "(root / 'started').write_text(json.dumps({'pid': os.getpid()}))\n"
+            "signal_path = root / 'started.tmp'\n"
+            "signal_path.write_text(json.dumps({'pid': os.getpid()}))\n"
+            "signal_path.replace(root / 'started')\n"
             "while not (root / 'release').exists(): time.sleep(0.01)\n"
             "(root / 'exited').write_text('executor exiting')\n"
             "print(json.dumps({'type':'result','subtype':'success','result':'FINDINGS: none'}))\n",
