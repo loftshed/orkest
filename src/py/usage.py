@@ -379,6 +379,17 @@ def normalize_usage(
         )
         if resumed:
             result["gaps"].append("separate_process_resume_counter_scope_unverified")
+    elif engine == "kiro":
+        result["accounting"] = "prompt_turn_credits"
+        for event in parsed:
+            data = event.get("data")
+            if (
+                event.get("type") == "metadata"
+                and isinstance(data, dict)
+                and isinstance(data.get("meteringUsage"), list)
+            ):
+                result["raw"].extend(data["meteringUsage"])
+        result["gaps"].append("kiro_token_counts_not_reported")
     else:
         result["accounting"] = "unavailable"
         result["raw"] = [event["usage"] for event in parsed if isinstance(event.get("usage"), dict)]

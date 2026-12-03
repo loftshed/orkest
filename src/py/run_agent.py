@@ -57,8 +57,8 @@ def skill_version(skill_file: Path) -> str:
 
 
 DEFAULT_ENGINE = "codex"
-EXECUTION_ENGINES = ("codex", "agy", "opencode", "claude")
-CATALOG_ENGINES = (*EXECUTION_ENGINES, "kiro")
+EXECUTION_ENGINES = ("codex", "agy", "opencode", "claude", "kiro")
+CATALOG_ENGINES = EXECUTION_ENGINES
 # Last-resort defaults when no route covers an engine. Family selectors (scripts/families.py) resolve to
 # the newest live ID, so none of these needs an edit when a model ships.
 PREFERRED_MODELS = {
@@ -748,6 +748,8 @@ structured_quota_signal = _OUTPUT_PARSERS_MOD.structured_quota_signal
 parse_codex_session_id = _OUTPUT_PARSERS_MOD.parse_codex_session_id
 parse_event_errors = _OUTPUT_PARSERS_MOD.parse_event_errors
 parse_opencode_output = _OUTPUT_PARSERS_MOD.parse_opencode_output
+parse_kiro_output = _OUTPUT_PARSERS_MOD.parse_kiro_output
+kiro_exit_error = _OUTPUT_PARSERS_MOD.kiro_exit_error
 
 
 git_optional_output = _WORKSPACE_AUDIT_MOD.git_optional_output
@@ -1048,6 +1050,89 @@ def format_duration(seconds: float) -> str:
     return f"{whole}s"
 
 
+def kiro_command(
+    executable: str,
+    model: str,
+    *,
+    effort: str | None,
+    session_id: str | None,
+    continue_last: bool = False,
+    agent: str | None = None,
+) -> list[str]:
+    command = [
+        executable,
+        "chat",
+        "--no-interactive",
+        "--agent-engine",
+        "v3",
+        "--output-format",
+        "stream-json",
+        "--model",
+        model,
+    ]
+    if agent:
+        command += ["--agent", agent, "--trust-tools="]
+    else:
+        command.append("--trust-tools=fs_read,grep,glob,fs_write,shell")
+    if effort is not None:
+        command += ["--effort", effort]
+    if session_id:
+        command += ["--resume-id", session_id]
+    elif continue_last:
+        command.append("--resume")
+    return command
+
+
+def isolate_kiro_reader(environment: dict[str, str], workspace: Path, *, reading: bool, web: bool = False) -> Path:
+    """Use our own Kiro state and agent, with no inherited MCP or permission configuration."""
+    # Kiro can run project hooks even with a separate KIRO_HOME. Start in an
+    # empty directory and grant access to the requested repository by path.
+    workspace = workspace.resolve()
+    scope = hashlib.sha256(os.fsencode(workspace)).hexdigest()
+    cache = default_agent_cache_dir() / "kiro-read-only" / scope
+    executor_cwd = cache / "workspace"
+    executor_cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
+    agent = kiro_reader_agent(reading=reading, web=web)
+    tools = (["read"] if reading else []) + (["web"] if web else [])
+    denied = ["fs_write", "shell", "mcp", "subagent", "skill", "power"]
+    if not reading:
+        denied.append("fs_read")
+    if not web:
+        denied.extend(["web_fetch", "web_search"])
+    rules = [{"capability": capability, "match": ["**"], "effect": "deny"} for capability in denied]
+    if reading:
+        workspace_pattern = re.sub(r"([*?\[\]{},])", r"[\1]", str(workspace))
+        rules.append({"capability": "fs_read", "match": [workspace_pattern], "effect": "allow"})
+    if web:
+        rules.extend(
+            {"capability": capability, "match": ["*"], "effect": "allow"} for capability in ("web_fetch", "web_search")
+        )
+    write_json_atomic(
+        cache / "agents" / f"{agent}.json",
+        {
+            "name": agent,
+            "description": "Orkest read-only execution",
+            "tools": tools,
+            "excludedTools": ["code", "introspect"],
+            "includeMcpJson": False,
+            "includePowers": False,
+            "permissions": {"rules": rules},
+        },
+    )
+    write_json_atomic(
+        cache / "settings" / "cli.json",
+        {"chat.disableInheritingDefaultResources": True, "chat.workflowLaunch": "when-asked"},
+    )
+    environment["KIRO_HOME"] = str(cache)
+    environment["PWD"] = str(executor_cwd)
+    environment.pop("KIRO_DEFAULT_SETTINGS", None)
+    return executor_cwd
+
+
+def kiro_reader_agent(*, reading: bool, web: bool) -> str:
+    return ("orkest-read" if reading else "orkest-question") + ("-web" if web else "")
+
+
 def build_executor_command(
     *,
     executable: str,
@@ -1066,7 +1151,17 @@ def build_executor_command(
     agy_stdin: bool = False,
     new_session_id: str | None = None,
     executor_version: str | None = None,
+    read_only: bool = False,
 ) -> list[str]:
+    if engine == "kiro":
+        return kiro_command(
+            executable,
+            model,
+            effort=effort,
+            session_id=session_id,
+            continue_last=continue_last,
+            agent=kiro_reader_agent(reading=True, web=False) if read_only else None,
+        )
     if engine == "agy":
         command = [executable]
         if session_id:
@@ -1220,9 +1315,9 @@ def validated_run_options(
         raise RunnerError("--heartbeat-seconds must be 0 or greater", 4)
     if args.add_dir and (args.session or args.continue_last):
         raise RunnerError("--add-dir is only valid when creating a fresh executor session", 4)
-    if args.engine == "opencode" and args.add_dir:
+    if args.engine in ("opencode", "kiro") and args.add_dir:
         raise RunnerError(
-            "--engine opencode cannot faithfully establish additional workspace roots; use codex or agy",
+            f"--engine {args.engine} cannot faithfully establish additional workspace roots; use codex or agy",
             4,
         )
     add_dirs = resolve_additional_directories(args.add_dir)
@@ -1878,7 +1973,9 @@ def detect_host() -> str | None:
 
 
 def decide_transport(args: argparse.Namespace, host: str | None) -> str:
-    if args.transport == "executor":
+    if args.engine == "kiro" and args.transport == "native":
+        raise RunnerError("Kiro native handoff is unavailable; use --transport executor", 4)
+    if args.transport == "executor" or args.engine == "kiro":
         return "executor"
     account_boundary = bool(
         getattr(args, "account", None)
@@ -2322,7 +2419,7 @@ def doctor_main(argv: list[str] | None = None) -> int:
     hosts = [host for host, keys in HOST_MARKERS.items() if any(os.environ.get(key) for key in keys)]
     clis = {}
     for engine in EXECUTION_ENGINES:
-        executable = shutil.which(engine)
+        executable = shutil.which(_MODEL_ROUTING_MOD.engine_binary(engine))
         version = None
         if executable:
             try:
@@ -2837,6 +2934,8 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
     final_output_path = out_dir / "final-output.txt"
     write_private_text(original_brief_path, brief + "\n")
     contract_text = REPORT_CONTRACT + (AGY_ONESHOT_GUARDRAIL if args.engine == "agy" else "")
+    if args.engine == "kiro" and not enforced_paths:
+        contract_text += f"\nRead repository files using absolute paths under {repo}."
     scratch_note = scratch_brief_note(scratch_dir) if scratch_dir is not None else ""
     submitted_brief = f"{brief}\n{scratch_note}\n{contract_text}\n{mailbox_module.run_instructions(mailbox_run_id)}"
     write_private_text(submitted_brief_path, submitted_brief)
@@ -2855,6 +2954,11 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             args.engine,
             resume_pinned_model(args),
             refresh=args.refresh_models,
+            **(
+                {"minimum_tier": args.kiro_minimum_tier, "requested_effort": selected_effort}
+                if args.engine == "kiro"
+                else {}
+            ),
         )
         quota_gate(
             args.engine,
@@ -2987,10 +3091,11 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         submitted_brief_path=submitted_brief_path,
         final_output_path=final_output_path,
         log_path=log_path,
-        effort=effort["bound"] if args.engine in ("codex", "claude") else None,
+        effort=effort["bound"],
         agy_stdin=agy_stdin,
         new_session_id=segment_session if args.engine == "claude" and not segment_resumed else None,
         executor_version=version,
+        read_only=not enforced_paths,
     )
 
     auto_correct_module = bundled_module("auto_correct")
@@ -3061,6 +3166,11 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         "resolved_model": None,
         "effort": effort,
         "billing_mode": args.billing_mode,
+        **(
+            {"account_tags": args.account_tags, "account_billing": args.account_billing}
+            if args.engine == "kiro"
+            else {}
+        ),
         "resumed_from": str(args.resume_result.expanduser().resolve()) if args.resume_result else None,
         "variant": variant,
         "model_preflight": MODEL_PREFLIGHT[model_selection],
@@ -3071,7 +3181,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             "cache": model_catalog.get("cache"),
             "available_model_count": len(available_models),
         },
-        "full_permissions": True,
+        "full_permissions": args.engine != "kiro" or bool(enforced_paths),
         "sandbox": False,
         "repository": str(repo),
         "task_input": "task_spec" if task_spec is not None else "brief",
@@ -3153,6 +3263,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         agy_app_data_dir=(getattr(args, "agy_app_data_dir", None) or getattr(args, "effective_agy_app_data_dir", None)),
         pinned_account=bool(getattr(args, "explicit_account", False)),
     )
+    executor_cwd = repo
+    if args.engine == "kiro" and not enforced_paths:
+        executor_cwd = isolate_kiro_reader(environment, repo, reading=True)
+        base_result["executor_cwd"] = str(executor_cwd)
     # A delegated worker owns its own mailbox identity, even when its conductor is a listener.
     environment.pop("AGENT_MAILBOX_LISTENER_SESSION", None)
     environment["AGENT_MAILBOX_SESSION"] = mailbox_info["worker"]
@@ -3247,7 +3361,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                 ).isoformat(),
             )
             stdin_handle: Any = (
-                stdin_path.open("rb") if args.engine in ("codex", "claude") or agy_stdin else subprocess.DEVNULL
+                stdin_path.open("rb") if args.engine in ("codex", "claude", "kiro") or agy_stdin else subprocess.DEVNULL
             )
             try:
                 emit_lifecycle(
@@ -3262,7 +3376,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                 ):
                     process = subprocess.Popen(
                         command,
-                        cwd=repo,
+                        cwd=executor_cwd,
                         env=environment,
                         stdin=stdin_handle,
                         stdout=stdout_handle,
@@ -3340,16 +3454,19 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                         submitted_brief_path=submitted_brief_path,
                         final_output_path=final_output_path,
                         log_path=log_path,
-                        effort=effort["bound"] if args.engine in ("codex", "claude") else None,
+                        effort=effort["bound"],
                         agy_stdin=agy_stdin,
                         new_session_id=segment_session if args.engine == "claude" and not segment_resumed else None,
                         executor_version=version,
+                        read_only=not enforced_paths,
                     )
                     base_result.update(command=command_preview(command), executor_version=version)
                     attempt_usage.clear()
                     continue
             # agy reports provider errors (e.g. 429) as a terminal status with exit 0; count those as well.
             terminal_error = provider_terminal_error(args.engine, stdout_text)
+            if args.engine == "kiro":
+                terminal_error = kiro_exit_error(process.returncode, stderr_text) or terminal_error
             quota_structured = structured_quota_signal(args.engine, stdout_text)
             transient_failure = (
                 not timed_out
@@ -3417,10 +3534,11 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                         submitted_brief_path=submitted_brief_path,
                         final_output_path=final_output_path,
                         log_path=log_path,
-                        effort=effort["bound"] if args.engine in ("codex", "claude") else None,
+                        effort=effort["bound"],
                         agy_stdin=agy_stdin,
                         new_session_id=segment_session,
                         executor_version=version,
+                        read_only=not enforced_paths,
                     )
                     base_result.update(command=command_preview(command))
                     if steering is not None:
@@ -3587,9 +3705,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                     submitted_brief_path=submitted_brief_path,
                     final_output_path=final_output_path,
                     log_path=log_path,
-                    effort=effort["bound"] if args.engine in ("codex", "claude") else None,
+                    effort=effort["bound"],
                     agy_stdin=agy_stdin,
                     executor_version=version,
+                    read_only=not enforced_paths,
                 )
                 base_result.update(
                     command=command_preview(command),
@@ -3627,15 +3746,19 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             session_id = parse_codex_session_id(stdout_text)
         elif args.engine == "opencode":
             candidate_message, session_id = parse_opencode_output(stdout_text)
+        elif args.engine == "kiro":
+            candidate_message, session_id, _ = parse_kiro_output(stdout_text)
         elif args.engine == "claude":
             candidate_message, session_id, agy_status, _claude_error = parse_claude_output(stdout_text)
         else:
             candidate_message, session_id, agy_status = parse_agy_output(stdout_text)
             session_id = session_id or parse_agy_session_id(log_path)
-        if args.engine in ("claude", "agy", "opencode"):
+        if args.engine in ("claude", "agy", "opencode", "kiro"):
             write_private_text(final_output_path, candidate_message or "")
         session_id = session_id or segment_session
         provider_error = provider_terminal_error(args.engine, stdout_text)
+        if args.engine == "kiro":
+            provider_error = kiro_exit_error(process.returncode, stderr_text) or provider_error
         if (
             args.engine == "agy"
             and not timed_out
@@ -3659,6 +3782,8 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             raw_report,
             report_extracted,
         )
+        if args.engine == "kiro" and provider_error is not None and process.returncode == 0:
+            reported_outcome = "failed"
         if agy_status is not None and agy_status != "success":
             if agy_status == "waiting_for_input":
                 reported_outcome = "blocked"
@@ -3937,9 +4062,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             submitted_brief_path=round_brief_path,
             final_output_path=final_output_path,
             log_path=log_path,
-            effort=effort["bound"] if args.engine in ("codex", "claude") else None,
+            effort=effort["bound"],
             agy_stdin=agy_stdin,
             executor_version=version,
+            read_only=not enforced_paths,
         )
         base_result.update(command=command_preview(command))
         if steering is not None:

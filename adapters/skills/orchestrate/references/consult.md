@@ -121,7 +121,12 @@ configuration it started with and would hand the consultant the user's full tool
 session's Claude tokens and profile are scrubbed from every consultant. The result records the
 policy under `tool_policy` and `writes_allowed: false`.
 
-These boundaries were checked live on each engine with a consultant asked to create a file: Codex's
+For `--engine kiro`, use Kiro CLI V3 with the personal account. The question profile
+omits filesystem tools, while `--read` enables repository reads. Both use isolated Kiro
+configuration with MCP, shell and filesystem writes disabled. Follow-ups keep the Kiro
+session and reuse its original workspace.
+
+These boundaries were checked live with a consultant asked to create a file: Codex's
 sandbox refused the write, Claude Code and OpenCode had no tool that could write, and Antigravity
 denied the command.
 
@@ -190,7 +195,7 @@ python3 <orkest-checkout>/src/py/run_agent.py consult \
 ```
 
 The follow-up resumes the session that answered (Codex `exec resume`, Claude Code `--resume`,
-Antigravity `--conversation`, OpenCode `--session`) in the directory it started in, on the same
+Antigravity `--conversation`, OpenCode `--session`, Kiro `--resume-id`) in the directory it started in, on the same
 model, effort, variant and Claude profile, with the same intent and repository. Asking to change
 any of these is refused, because a different model, intent or repository is a fresh consultation.
 New context, attachments and a fresh `--diff` may be added. Usage is reported since the previous

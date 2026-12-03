@@ -587,6 +587,8 @@ def executor_session_so_far(engine: str, stdout_path: Path, log_path: Path) -> s
         return _attr("parse_claude_output")(text)[1]
     if engine == "opencode":
         return _attr("parse_opencode_output")(text)[1]
+    if engine == "kiro":
+        return _attr("parse_kiro_output")(text)[1]
     if engine == "agy":
         for event in _bundled_module("usage").agy_events(text):
             conversation = event.get("conversation_id")

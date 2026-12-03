@@ -1,6 +1,6 @@
 {
   "schema": "agent-executor.routes.v1",
-  "note": "Defaults for each role. Override any of them in ~/.config/orchestrate/config.json (run_agent.py init writes a starter). Claude, GPT and Gemini always run in their own harness; opencode routes are for families without one (GLM, DeepSeek, Qwen, Kimi). Models are family selectors (see families.json) that resolve to the newest live ID; write an exact ID to pin one. Archetype routes keep their primary candidate in engine/model/effort and expose ordered alternates through routes.py:route_candidates.",
+  "note": "Defaults for each role. Override any of them in ~/.config/orchestrate/config.json (run_agent.py init writes a starter). Kiro uses a separate personal pool, with models selected from its live catalog. Other defaults use the native harness for each family where available. Models are family selectors (see families.json) that resolve to the newest live ID; write an exact ID to pin one. Archetype routes keep their primary candidate in engine/model/effort and expose ordered alternates through routes.py:route_candidates.",
   "routes": {
     "implementation": {
       "engine": "codex",
@@ -25,6 +25,9 @@
       "engine": "opencode",
       "model": "glm:flash",
       "variant": "high"
+    },
+    "kiro": {
+      "engine": "kiro"
     },
     "debug-invariants": {
       "engine": "codex",

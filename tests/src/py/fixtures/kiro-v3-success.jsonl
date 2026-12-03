@@ -1,0 +1,4 @@
+{"type":"runStarted","data":{"payloadSchema":"acp","acpProtocolVersion":1,"engine":"v3"}}
+{"type":"sessionUpdate","data":{"sessionId":"sess_d5eef644-f74b-403f-ae59-73c5af220d3d","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Orkest Kiro smoke."},"_meta":{"kiro":{"executionId":"7d128bc2-52c0-4b1d-b4f4-f0d0072ee437","turnId":"7d128bc2-52c0-4b1d-b4f4-f0d0072ee437","replayId":"80910260-ba30-49be-b4e9-ec18a5507c2b-say"}}}}}
+{"type":"metadata","data":{"sessionId":"sess_d5eef644-f74b-403f-ae59-73c5af220d3d","meteringUsage":[{"value":0.015288751243781092,"unit":"credit","unitPlural":"credits"}],"turnDurationMs":1802,"contextUsagePercentage":4.4148436}}
+{"type":"runFinished","data":{"sessionId":"sess_d5eef644-f74b-403f-ae59-73c5af220d3d","status":"success","stopReason":"end_turn","finalText":"Orkest Kiro smoke.","finalTextTruncated":false}}

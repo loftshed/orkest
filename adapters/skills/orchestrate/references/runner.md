@@ -5,19 +5,20 @@ billing, or when changing the runner.
 
 ## Engines
 
-| Engine     | Invocation                                                                                                                                                                                                   | Brief                                                        | Permissions                                               |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ | --------------------------------------------------------- |
-| `codex`    | `codex exec` JSONL plus `--output-last-message`                                                                                                                                                              | stdin                                                        | `--dangerously-bypass-approvals-and-sandbox`              |
-| `agy`      | `agy -p` stream-json output, terminal presentation disabled                                                                                                                                                  | stdin (one stream-json message; agy ≥ 1.1.15, else argument) | `--dangerously-skip-permissions`                          |
-| `claude`   | `claude -p --output-format json` (Claude Code), a fresh run named with `--session-id <uuid>`; the report is the last `result` message, read from one object, a verbose JSON array, JSON lines or stream-json | stdin                                                        | `--permission-mode bypassPermissions`, `--add-dir <repo>` |
-| `opencode` | `opencode run --pure --auto`, all-allow agent overrides, no sharing or auto-update                                                                                                                           | file attachment                                              | inline overrides                                          |
+| Engine     | Invocation                                                                                                                                                                                                   | Brief                                                        | Permissions                                                                                            |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| `codex`    | `codex exec` JSONL plus `--output-last-message`                                                                                                                                                              | stdin                                                        | `--dangerously-bypass-approvals-and-sandbox`                                                           |
+| `agy`      | `agy -p` stream-json output, terminal presentation disabled                                                                                                                                                  | stdin (one stream-json message; agy ≥ 1.1.15, else argument) | `--dangerously-skip-permissions`                                                                       |
+| `claude`   | `claude -p --output-format json` (Claude Code), a fresh run named with `--session-id <uuid>`; the report is the last `result` message, read from one object, a verbose JSON array, JSON lines or stream-json | stdin                                                        | `--permission-mode bypassPermissions`, `--add-dir <repo>`                                              |
+| `kiro`     | `kiro-cli chat --agent-engine v3 --output-format stream-json`                                                                                                                                                | stdin                                                        | Built-in read, edit and shell approvals for implementation. Repository reads use a restricted profile. |
+| `opencode` | `opencode run --pure --auto`, all-allow agent overrides, no sharing or auto-update                                                                                                                           | file attachment                                              | inline overrides                                                                                       |
 
 Every executor gets an environment scrubbed of the host session (`CLAUDECODE`, `CLAUDE_CODE_*`,
 `CLAUDE_CONFIG_DIR`, `AI_AGENT`), so a Claude host's tokens and profile never leak into a child.
 `--engine claude` runs Claude Code's default profile unless `--claude-config-dir` names another; the
 profile decides the billing account, so follow the user's rules.
 
-OpenCode cannot add workspace roots faithfully; use Codex, agy or claude when a task needs `--add-dir`.
+Use Codex, agy or Claude when a task needs `--add-dir`.
 
 ## Model catalogs
 
@@ -28,8 +29,12 @@ triggers a refresh. `--refresh` / `--refresh-models` force it. Codex is listed t
 listing command, so its catalog is the aliases `opus`, `sonnet`, `haiku`, `fable`; a full `claude-*`
 ID is accepted unverified. None of these prompt a model. Always filter:
 `models --engine agy --match gemini-3.8`; an unfiltered listing costs thousands of tokens.
-Use `models --engine kiro --match sonnet` to query the signed-in Kiro CLI model catalog.
-This is catalog discovery. Kiro execution is tracked in [issue #289](https://github.com/loftshed/orkest/issues/289).
+Use `models --engine kiro --match sonnet` for the signed-in catalog and its credit rates.
+Choose `--engine kiro` or `--route kiro` to use the personal Kiro pool. With no model,
+Orkest uses the lowest live credit rate among models that meet the selected role's
+capability tier. Kiro's composite model requires `--model auto`. Orkest validates
+an explicit effort against the model options returned by ACP before sending a prompt.
+Kiro reports turn credits in the result's usage record.
 
 For example, when asked to consult a versioned Claude Opus and only `opus` is catalog-verified,
 launch with `--engine claude --model opus` on the authorized profile. Report: "Using Claude Code's

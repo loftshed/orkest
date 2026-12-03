@@ -60,7 +60,7 @@ def route_candidates(role: str, routes: dict[str, dict[str, Any]] | None = None)
         route = effective_routes[role]
     except KeyError as error:
         raise ValueError(f"unknown route {role!r}") from error
-    if not isinstance(route, dict) or not route.get("engine") or not route.get("model"):
+    if not isinstance(route, dict) or not route.get("engine") or (not route.get("model") and route["engine"] != "kiro"):
         raise ValueError(f"route {role!r} needs an engine and model")
     alternates = route.get("alternates", [])
     if not isinstance(alternates, list) or any(

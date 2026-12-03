@@ -47,7 +47,7 @@ SHARED_PROCESS_BUSY_TTL = dt.timedelta(minutes=30)
 SHARED_PROCESS_SUBAGENT_TTL = dt.timedelta(seconds=300)
 # Lock acquisition retries when a pruner unlinked the lock path between open and flock.
 LOCK_ACQUIRE_ATTEMPTS = 64
-HARNESSES = ("claude", "codex", "opencode", "gemini", "unknown")
+HARNESSES = ("claude", "codex", "opencode", "gemini", "kiro", "unknown")
 # Process names a harness runs under, where they differ from its name: Antigravity's CLI process is agy.
 HARNESS_PROCESSES = {"gemini": ("agy", "antigravity", "gemini")}
 STATES = ("idle", "busy", "waiting")
@@ -69,6 +69,7 @@ NATIVE_HARNESS_TOOLS = {
     "codex": "collaboration.send_message / list_agents or codex_tui.send_message_to_thread / list_threads; peer-mailbox only if unreachable on host",
     "gemini": "send_message (subagent tree); peer-mailbox across separate top-level sessions",
     "opencode": "native subagent/session tools if reachable; otherwise peer-mailbox",
+    "kiro": "peer-mailbox",
 }
 RULE = (
     "Communicate within the same project by default, including worktrees and checkouts sharing a Git remote. "

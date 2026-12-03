@@ -161,6 +161,12 @@ def bind_effort(engine: str, model: str, requested: str | None, catalog: dict[st
         if requested not in supported:
             raise ContractError(f"Claude effort must be one of {', '.join(supported)}")
         result.update(bound=requested, binding="claude --effort")
+    elif engine == "kiro" and requested is not None:
+        supported = _record_supported_efforts(record)
+        if requested not in supported:
+            detail = f"supported: {', '.join(supported)}" if supported else "no effort levels advertised"
+            raise ContractError(f"Kiro effort {requested!r} is unavailable for {model}: {detail}")
+        result.update(bound=requested, binding="kiro --effort")
     elif engine == "opencode" and requested is not None:
         supported = _record_supported_efforts(record)
         variants = record.get("variants") if isinstance(record.get("variants"), list) else []
