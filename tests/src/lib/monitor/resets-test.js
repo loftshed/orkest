@@ -42,11 +42,48 @@ test("an early refill with a moved date keeps the old date as history, never as 
     scheduleChanged: true,
   });
   expect(view.lanes[0]).toMatchObject({ weeklyResetsInHours: 168, expiring: false, surplusPts: 0 });
+  const localDay = (date) =>
+    new Date(date).toLocaleDateString("en-US", {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+    });
+  const details = view.accounts[0].resetDetails.join("\n");
+  expect(details).toContain(
+    `remaining 20% → 100%\nReported deadline moved from ${localDay(before.windows[0].resetsAt)}`,
+  );
+  expect(details).toContain(` to ${localDay(after.windows[0].resetsAt)}`);
   expect(renderReport([after], { now: NOW })).toContain(
     "Previous dates are history, not confirmed extra refills.",
   );
   const again = { ...after, resetHistory: observeResets(after, after, NOW + 60_000) };
   expect(again.resetHistory).toHaveLength(1);
+});
+
+test("an early Codex refill preserves the observed allowance and banked counts independently", () => {
+  const before = { ...account(window(59, NOW + 6 * DAY)), resetCredits: { availableCount: 1 } };
+  const refilled = account(window(100, NOW + 7 * DAY));
+  expect(jsonView([before], NOW).lanes[0].advice).toBe("using faster than even pace");
+  for (const count of [0, 1]) {
+    const after = { ...refilled, resetCredits: { availableCount: count } };
+    after.resetHistory = observeResets(after, before, NOW);
+    const report = jsonView([after], NOW).accounts[0];
+    expect(report.resetHistory[0]).toMatchObject({
+      previousRemainingPct: 59,
+      remainingPct: 100,
+      previousBankedResets: 1,
+      bankedResets: count,
+    });
+    expect(report.resetDetails).toContain(`Banked reset count · 1 → ${count}`);
+  }
+  expect(observeResets(refilled, before, NOW)[0]).not.toHaveProperty("bankedResets");
+  expect(
+    observeResets(
+      { ...refilled, resetCredits: { availableCount: 0 } },
+      { ...before, resetCredits: null },
+      NOW,
+    )[0],
+  ).not.toHaveProperty("previousBankedResets");
 });
 
 test("Claude refill with an unchanged date preserves the short remaining spending window", () => {
@@ -293,7 +330,7 @@ test.skipIf(process.platform !== "darwin")(
             resetCredits: { availableCount: 3, credits: null },
             resetDetails: [
               "3 banked resets available; separate from the weekly rollover",
-              "Codex resets can replace the weekly schedule. Use the current reported rollover.",
+              "Codex can refill before the scheduled date, while allowance remains.",
             ],
             resetAnnouncements: [],
           },

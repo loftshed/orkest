@@ -527,6 +527,13 @@ function terminalCommand(script, argv) {
 
 export function coordinatorArguments(engine, prompt, harnessArgs = []) {
   if (!prompt) return [...harnessArgs];
+  // Claude's Remote Control flag takes an optional title before the positional prompt.
+  if (
+    engine === "claude" &&
+    ["--remote-control", "--rc"].includes(harnessArgs.at(-1)) &&
+    !harnessArgs.includes("--")
+  )
+    return [...harnessArgs, "--", prompt];
   const promptFlag = { agy: "--prompt-interactive", opencode: "--prompt" }[engine];
   return [...harnessArgs, ...(promptFlag ? [promptFlag, prompt] : [prompt])];
 }

@@ -209,15 +209,19 @@ const WEEK_MS = 7 * 24 * 3_600_000;
 
 /**
  * A reset time in local time, as short as stays unambiguous: "3:10pm" today, "Thu 9:00am" within a week,
- * "Nov 30" after that. ork-fast's turn-start quota line formats the same way.
+ * "Dec 7 1:54am" on a later occurrence of today's weekday, and "Nov 30" for other distant dates.
+ * ork-fast's turn-start quota line formats the same way.
  */
 export function resetClock(ms, now = Date.now()) {
   const d = new Date(ms);
+  const today = new Date(now);
   const hour = d.getHours();
   const time = `${hour % 12 || 12}:${String(d.getMinutes()).padStart(2, "0")}${hour < 12 ? "am" : "pm"}`;
-  if (d.toDateString() === new Date(now).toDateString()) return time;
+  if (d.toDateString() === today.toDateString()) return time;
+  const date = `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+  if (ms > now && d.getDay() === today.getDay()) return `${date} ${time}`;
   if (ms > now && ms - now < WEEK_MS) return `${WEEKDAYS[d.getDay()]} ${time}`;
-  return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+  return date;
 }
 
 /** Data age in the largest whole unit: "0m", "12m", "3h", "2d". */

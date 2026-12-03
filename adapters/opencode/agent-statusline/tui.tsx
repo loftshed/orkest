@@ -78,17 +78,40 @@ function resolveScriptsDir(): string {
 const defaultFastBin = resolveDefaultFastBin();
 const defaultScriptsDir = resolveScriptsDir();
 
-function Label(props: { sessionID?: string; plainColor: string; fastBin: string }) {
-  const [item, setItem] = createSignal<Identity | null>(null);
+// Match ork-fast's private tmux context. Other tmux clients need the in-app line.
+function hasTmuxFooter(): boolean {
+  const server = process.env.ORKEST_TERMINAL_SERVER ?? "";
+  return (
+    /^orkest-label-[0-9a-f]{12}$/.test(server) &&
+    /^%\d+$/.test(process.env.TMUX_PANE ?? "") &&
+    path.basename((process.env.TMUX ?? "").split(",")[0]) === server &&
+    process.env.ORKEST_TERMINAL_HARNESS === "opencode"
+  );
+}
+
+function projectName(directory?: string): string {
+  const cwd = directory || process.cwd();
+  return path.basename(cwd) || cwd;
+}
+
+function Label(props: {
+  sessionID: string;
+  plainColor: string;
+  fastBin: string;
+  nativeStatus: Identity;
+}) {
+  const [registered, setRegistered] = createSignal<Identity | null>(null);
   const [columns, setColumns] = createSignal(0);
-  const terminal = Boolean(process.env.ORKEST_TERMINAL_SERVER || process.env.HERDR_ENV === "1");
+  const privateTmux = hasTmuxFooter();
+  const terminal = privateTmux || process.env.HERDR_ENV === "1";
+  const item = () => (privateTmux ? null : (registered() ?? props.nativeStatus));
 
   createEffect(() => {
     const session = props.sessionID;
     // Measure the actual composer slot so the band ends before any visible sidebar.
-    const width = columns() - 6;
-    setItem(null);
-    if (!session || (!terminal && width < 32)) return;
+    const width = Math.max(columns() - 6, 32);
+    setRegistered(null);
+    if (!session) return;
     let active = true;
     let running = false;
     let child: ReturnType<typeof execFile> | undefined;
@@ -103,13 +126,13 @@ function Label(props: { sessionID?: string; plainColor: string; fastBin: string 
         "--harness",
         "opencode",
         "--width",
-        String(Math.max(width, 32)),
+        String(width),
         "--json",
       ];
       child = execFile(props.fastBin, args, { timeout: 2000 }, (error, output) => {
         running = false;
         child = undefined;
-        if (active) setItem(error ? null : parseIdentity(output));
+        if (active) setRegistered(error ? null : parseIdentity(output));
       });
     };
     refresh();
@@ -202,15 +225,47 @@ export default Plugin.define({
         },
       },
     ]);
+    const currentProject = (directory?: string) =>
+      projectName(
+        directory ?? context.location?.directory ?? context.data.location.default()?.directory,
+      );
     const unregisterSlot = context.ui.slot({
       append: "session.composer.top",
-      render: (props) => (
-        <Label sessionID={props.sessionID} plainColor={context.theme.text.base} fastBin={fastBin} />
+      render: (props) => {
+        const nativeStatus = (): Identity => {
+          const session = context.data.session.get(props.sessionID);
+          const state = session && context.data.session.status(props.sessionID);
+          const project = currentProject(session?.location?.directory);
+          return {
+            label: "Orkest",
+            details: ` · ${[state, session?.model?.id, project].filter(Boolean).join(" · ")}`,
+            color: state === "running" ? 36 : 34,
+          };
+        };
+        return (
+          <Label
+            sessionID={props.sessionID}
+            plainColor={context.theme.text.base}
+            fastBin={fastBin}
+            nativeStatus={nativeStatus()}
+          />
+        );
+      },
+    });
+    const unregisterHome = context.ui.slot({
+      append: "home.footer.status",
+      render: () => (
+        <Show when={!hasTmuxFooter()}>
+          <text fg={context.theme.text.base} wrapMode="none">
+            Orkest · {currentProject()}
+          </text>
+        </Show>
       ),
     });
     return () => {
       if (typeof unregisterCmd === "function") unregisterCmd();
       if (typeof unregisterSlot === "function") unregisterSlot();
+      if (typeof unregisterHome === "function") unregisterHome();
     };
   },
 });

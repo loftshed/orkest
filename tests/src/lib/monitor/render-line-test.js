@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, test } from "vitest";
 
 import { dataAge, renderLine, resetClock } from "../../../../src/lib/monitor/render.mjs";
+import { formatClock } from "../../../../src/lib/monitor/time.mjs";
 
 // Shared with ork-fast's turn-start quota line (crates/ork-fast/src/quota_line.rs), which must match it.
 const shared = JSON.parse(
@@ -63,4 +64,11 @@ test("reset clock and data age", () => {
   expect(dataAge(59 * 60_000)).toBe("59m");
   expect(dataAge(3 * 3_600_000)).toBe("3h");
   expect(dataAge(50 * 3_600_000)).toBe("2d");
+});
+
+test("a reset next Monday names its calendar date, even within 168 hours", () => {
+  const monday = new Date(2026, 10, 30, 16).getTime();
+  const nextMonday = new Date(2026, 11, 7, 1, 54).getTime();
+  expect(resetClock(nextMonday, monday)).toBe("Dec 7 1:54am");
+  expect(formatClock(nextMonday, monday)).toBe("Dec 7 1:54 AM");
 });

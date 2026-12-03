@@ -886,6 +886,24 @@ class MailboxTests(unittest.TestCase):
         payload = {"hook_event_name": event, "session_id": session, "cwd": str(self.repository), **extra}
         return run_mailbox_hook(payload, harness="claude", base=self.base, pid=os.getpid())
 
+    def test_claude_remote_control_titles_follow_orkest_session_names(self):
+        with mock.patch.dict(os.environ, {"ORKEST_TERMINAL_HARNESS": "claude"}):
+            titles = []
+            for session in ("claude-first-11", "claude-second-22"):
+                output = self.lifecycle(session, "SessionStart", source="startup")["hookSpecificOutput"]
+                name = MAILBOX.load(MAILBOX.peer_path(self.base, session))["name"]
+                self.assertEqual(output["sessionTitle"], name)
+                self.assertIn(name, output["additionalContext"])
+                titles.append(name)
+            self.assertNotEqual(*titles)
+            resumed = self.lifecycle(session, "SessionStart", source="resume", session_title="My project")
+            self.assertNotIn("sessionTitle", resumed["hookSpecificOutput"])
+            compacted = self.lifecycle(session, "SessionStart", source="compact")
+            self.assertNotIn("sessionTitle", compacted["hookSpecificOutput"])
+        with mock.patch.dict(os.environ, {"ORKEST_TERMINAL_HARNESS": ""}):
+            raw = self.lifecycle("claude-raw-33", "SessionStart", source="startup")
+            self.assertNotIn("sessionTitle", raw["hookSpecificOutput"])
+
     def test_a_session_that_ends_unread_tells_its_senders(self):
         sent = MAILBOX.send(self.base, sender=self.codex, to=self.claude["name"], text="Can you check the parser?")
         self.lifecycle(self.claude["session"], "SessionEnd", reason="prompt_input_exit")

@@ -95,7 +95,7 @@ function laneAdvice(lane, now) {
     );
   } else if (lane.pace) {
     if (lane.pace.surplus >= 15) parts.push("under-used, spend freely");
-    else if (lane.pace.surplus <= -10) parts.push("ahead of pace, conserve");
+    else if (lane.pace.surplus <= -10) parts.push("using faster than even pace");
     else parts.push("on pace");
   }
   const w = lane.shortWindow;

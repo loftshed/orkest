@@ -28,9 +28,9 @@ Results are cached for about 3 minutes. Pass `refresh: true` only after heavy us
   may stall mid-way.
 - `expiring` (with `expiresAt`, `burnPctPerHour`): the pool is near its weekly rollover with capacity left.
   That remainder is lost at the rollover. Pools are ranked with expiring ones first.
-- `surplusPts`: weekly % left minus what even use until reset would leave. Positive means the account
-  is under-used and that capacity is lost at reset unless spent; negative means it is being used faster
-  than it refills, so conserve it.
+- `surplusPts` compares the weekly percentage left with even use through the reported deadline.
+  A negative value means usage is ahead of that pace. Run ready work against available quota.
+  Reserve capacity when the user has specific later work to protect. Providers can refill early.
 - Percentages are relative to each account's own plan. Compare accounts by surplus, never by raw %.
 
 ## Act on it

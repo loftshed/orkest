@@ -18,7 +18,7 @@ When ChatGPT's weekly allowance is exhausted, its full pill shows the remaining 
  Where to spend next  (pts = weekly % left minus what even use would leave)
   1  Claude · personal · all models      +44 pts   under-used, spend freely       CLAUDE_CONFIG_DIR=~/.claude-personal claude
   2  Antigravity · Claude & GPT           +9 pts   on pace                        agy --model …
-  4  Codex · ChatGPT                     −19 pts   ahead of pace, conserve        codex
+  4  Codex · ChatGPT                     −19 pts   using faster than even pace    codex
   ✗  Claude · work · all models                    out until 9:00 PM today        claude
 ```
 
@@ -38,7 +38,7 @@ The default Claude profile must run with `CLAUDE_CONFIG_DIR` **unset**: Claude C
 
 ## Resets and rollover dates
 
-The dropdown, terminal report and MCP usage view show observed weekly refills and changes to the reported rollover. History starts when this version first refreshes, retains up to 20 observations for 30 days, and cannot identify whether a change was manual, promotional or a provider correction. The current window row is the latest reported date; dates in history are not additional promised refills.
+The dropdown, terminal report and MCP usage view show changes observed before a weekly deadline. When the deadline moves, history shows both calendar dates and the change in remaining allowance. For Codex, it also shows the available banked-reset count before and after the change when both readings include it. Run `monitor show` to see these dates in local time. The current window row gives the latest scheduled refill. An earlier refill can occur while allowance remains. History retains up to 20 observations for 30 days. Identifying who triggered a reset requires separate evidence.
 
 [Codex resets can replace the weekly schedule](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex). A full unused window may move when use starts. Codex also reports available banked resets, and sometimes their expiry dates. These are separate from the weekly rollover and from paid usage credits. Missing bank details mean unknown, not zero. Monitor only reads them; it never redeems or purchases a reset.
 
