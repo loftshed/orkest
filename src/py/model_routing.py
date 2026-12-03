@@ -2459,11 +2459,17 @@ def _route_agy_home(route: dict[str, Any]) -> Path | None:
     return None
 
 
+def load_execution_routes() -> dict[str, dict[str, Any]]:
+    # The opt-in Kiro shortcut resolves a model live. Static consumers such as
+    # quota recommendations and handoff only enumerate routes with pinned models.
+    return {"kiro": {"engine": "kiro"}, **_attr("routes_module")().load_routes()}
+
+
 def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
     """Fill engine, model, effort, variant, and account settings from --account, --route, or defaults."""
     module = _attr("routes_module")()
     try:
-        routes = module.load_routes()
+        routes = load_execution_routes()
     except (OSError, ValueError) as error:
         raise _runner_error(f"cannot load routes: {error}", 4) from error
 
@@ -2789,7 +2795,7 @@ def routes_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args(argv)
     module = _attr("routes_module")()
-    routes = module.load_routes()
+    routes = load_execution_routes()
     if args.format == "json":
         print(json.dumps({"config": str(module.config_path()), "routes": routes}, indent=2))
         return 0

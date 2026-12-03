@@ -551,13 +551,15 @@ def resolve_route(args: argparse.Namespace, previous: dict[str, Any] | None) -> 
                 or previous.get("agy_app_data_dir")
             ),
         }
-    routes = runner.routes_module().load_routes()
+    routes = routing.load_execution_routes()
     route_name = args.route
     if route_name is None and DEFAULT_ROUTE in routes:
         route_name = DEFAULT_ROUTE
     if route_name is not None and route_name not in routes:
         raise _error(f"unknown --route {route_name!r}; configured: {', '.join(sorted(routes))}")
     engine = args.engine
+    if engine is None and route_name == "kiro" and routes["kiro"].get("engine") == "kiro":
+        engine = "kiro"
     requested_account = getattr(args, "account", None)
     if requested_account and not engine:
         try:

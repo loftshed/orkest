@@ -2722,6 +2722,14 @@ class KiroExecutorTests(unittest.TestCase):
         self.assertEqual(RUNNER.kiro_exit_error(3, ""), "Kiro MCP servers failed to start")
         self.assertEqual(RUNNER.kiro_exit_error(4, ""), "Kiro V3 session mode is unavailable")
 
+    def test_named_kiro_shortcut_does_not_enter_the_static_route_catalog(self) -> None:
+        static_routes = RUNNER.routes_module().load_routes()
+        self.assertNotIn("kiro", static_routes)
+        args = RUNNER.parse_args(["--brief", "-", "--route", "kiro"])
+        resolved = RUNNER.resolve_route(args)
+        self.assertEqual(resolved.engine, "kiro")
+        self.assertIsNone(resolved.model)
+
     def test_kiro_personal_route_requires_opt_in(self) -> None:
         routes = RUNNER.routes_module()
         config = {"implementation": {"engine": "kiro", "model": "auto"}}
@@ -4855,7 +4863,7 @@ class ProcessAndResumeRegressionTests(unittest.TestCase):
         }
         resolved = repo_policy.resolve_repo_policy(self.repository.path, config=policy_cfg)
         self.assertEqual(resolved["deny"], ["claude-work", "opencode"])
-        self.assertEqual(resolved["allowed_harnesses"], ["codex", "agy", "claude"])
+        self.assertEqual(resolved["allowed_harnesses"], ["codex", "agy", "claude", "kiro"])
 
         # Default/work claude account is blocked
         allowed_default, reason_default, _ = repo_policy.check_execution_allowed(

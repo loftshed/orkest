@@ -26,9 +26,6 @@
       "model": "glm:flash",
       "variant": "high"
     },
-    "kiro": {
-      "engine": "kiro"
-    },
     "debug-invariants": {
       "engine": "codex",
       "model": "gpt:sol",
