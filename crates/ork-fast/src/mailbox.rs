@@ -1153,6 +1153,25 @@ fn run_on_base(
         let _ = rooms_work::renew_workboard_leases(&base, &me, false);
     }
 
+    if harness == "kiro" {
+        // Kiro truncates hook output. Keep unread mail in the inbox until the
+        // agent reads and acknowledges it through MCP.
+        let unread = event != "Stop" && mailbox_records::has_unread(&base, &session);
+        if event == "SessionStart" || (event == "UserPromptSubmit" && unread) {
+            let name = me.get("name").and_then(Value::as_str).unwrap_or_default();
+            writeln!(
+                out_stream,
+                "Your Orkest agent name is {name}. Use peer-mailbox with session {session}."
+            )?;
+            if mailbox_records::has_unread(&base, &session) {
+                writeln!(
+                    out_stream,
+                    "Read and acknowledge your unread peer-mailbox messages."
+                )?;
+            }
+        }
+        return Ok(());
+    }
     let team_notice = if lifecycle_turn {
         mailbox_lifecycle::succession_notice(&base, &me)
     } else {

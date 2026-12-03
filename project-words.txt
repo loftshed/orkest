@@ -43,6 +43,7 @@ mysqld
 nohup
 oagy
 oclaude
+okiro
 ocodex
 oopencode
 ork

@@ -160,13 +160,13 @@ if [ -n "$missing_prerequisites" ]; then
 fi
 
 has_harness=0
-for harness in claude codex agy opencode; do
+for harness in claude codex agy opencode kiro-cli; do
   if command -v "$harness" >/dev/null 2>&1; then
     has_harness=1
   fi
 done
 if [ "$has_harness" -eq 0 ]; then
-  printf 'warning: install at least one harness CLI: claude, codex, agy, or opencode\n' >&2
+  printf 'warning: install at least one harness CLI: claude, codex, agy, opencode, or kiro-cli\n' >&2
 fi
 
 bin_dir=${ORKEST_BIN_DIR:-$home_dir/.local/bin}

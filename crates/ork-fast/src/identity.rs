@@ -715,7 +715,9 @@ pub fn repository_name(peer: &Value) -> String {
 pub fn command_invocation(harness: Option<&str>, name: &str) -> String {
     match harness.map(str::trim) {
         Some("codex") => format!("${name}"),
-        Some("claude" | "gemini" | "agy" | "antigravity" | "opencode") => format!("/{name}"),
+        Some("claude" | "gemini" | "agy" | "antigravity" | "opencode" | "kiro") => {
+            format!("/{name}")
+        }
         _ => format!("ork {name}"),
     }
 }
@@ -2473,6 +2475,7 @@ mod tests {
         assert_eq!(command_invocation(Some("gemini"), "side"), "/side");
         assert_eq!(command_invocation(Some("agy"), "side"), "/side");
         assert_eq!(command_invocation(Some("opencode"), "update"), "/update");
+        assert_eq!(command_invocation(Some("kiro"), "swarm"), "/swarm");
         assert_eq!(command_invocation(None, "update"), "ork update");
         assert_eq!(command_invocation(Some("other"), "swarm"), "ork swarm");
     }

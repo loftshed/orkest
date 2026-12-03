@@ -146,6 +146,32 @@ def set_json_path(text: str, path: list[str], value: Any, *, preserved_comments:
     return edit(skip(text, 0), path)
 
 
+def remove_json_path(text: str, path: list[str]) -> str:
+    start = skip(text, 0)
+    for parent in path[:-1]:
+        entries, _, _ = members(text, start)
+        if parent not in entries:
+            return text
+        start = entries[parent][0]
+    entries, _, _ = members(text, start)
+    name = path[-1]
+    if name not in entries:
+        return text
+    previous_end = start + 1
+    for key, (_, end) in entries.items():
+        separator = skip(text, previous_end)
+        key_start = skip(text, separator + 1) if text[separator] == "," else separator
+        if key == name:
+            next_separator = skip(text, end)
+            if text[next_separator] == ",":
+                return text[:key_start] + text[next_separator + 1 :]
+            if text[separator] == ",":
+                return text[:separator] + text[end:]
+            return text[:key_start] + text[end:]
+        previous_end = end
+    return text
+
+
 def backup(path: Path) -> Path | None:
     if not path.exists():
         return None

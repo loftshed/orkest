@@ -158,6 +158,16 @@ def prune_daemon_runtimes(
     return pruned
 
 
+KIRO_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop")
+
+
+def kiro_config_home(home: Path) -> Path:
+    configured = Path(os.environ.get("KIRO_HOME", ""))
+    if configured.is_absolute() and configured.resolve() not in (home.resolve(), *home.resolve().parents):
+        return configured
+    return home / ".kiro"
+
+
 def install_orchestrate_skill_links(home: Path, *, dry_run: bool = False) -> bool:
     """Keep <harness>/skills/orchestrate linked to ~/.agents/skills/orchestrate across installed harnesses."""
     hub = home / ".agents/skills/orchestrate"
@@ -170,14 +180,24 @@ def install_orchestrate_skill_links(home: Path, *, dry_run: bool = False) -> boo
         home / ".gemini/antigravity",
         home / ".config/opencode",
     ]
+    kiro = kiro_config_home(home) if shutil.which("kiro-cli") else None
+    if kiro is not None:
+        targets.append(kiro)
     for claude_dir in [home / ".claude", *sorted(home.glob(".claude-*"))]:
         if not claude_dir.is_dir():
             continue
         targets.append(claude_dir)
     for base_dir in targets:
-        if not base_dir.is_dir():
+        if base_dir != kiro and not base_dir.is_dir():
             continue
         skill_link = base_dir / "skills/orchestrate"
+        if (
+            base_dir == kiro
+            and (skill_link.exists() or skill_link.is_symlink())
+            and not _orkest_owned_link(skill_link, hub)
+        ):
+            print(f"• Kiro orchestrate skill left unchanged: {skill_link}")
+            continue
         if skill_link.is_symlink() and skill_link.exists() and skill_link.resolve() == hub.resolve():
             continue
         if dry_run:
@@ -376,6 +396,7 @@ def _install_cross_harness_skill(
         home / ".codex/skills",
         home / ".gemini/config/skills",
         home / ".config/opencode/skills",
+        *((kiro_config_home(home) / "skills",) if shutil.which("kiro-cli") else ()),
         *(
             (
                 home / ".claude/skills",
@@ -386,7 +407,7 @@ def _install_cross_harness_skill(
         ),
     )
     for skill_parent in skill_parents:
-        if not skill_parent.parent.is_dir():
+        if not skill_parent.parent.is_dir() and skill_parent != kiro_config_home(home) / "skills":
             continue
         skill_link = skill_parent / name
         if not (skill_link.is_symlink() and skill_link.resolve() == skill_hub.resolve()):
@@ -766,11 +787,13 @@ _RESERVED_WRAPPER_NAMES = frozenset(
         "agy",
         "gemini",
         "opencode",
+        "kiro",
         "ork",
         "ocodex",
         "oclaude",
         "oagy",
         "oopencode",
+        "okiro",
         "_orkest_interactive",
         "_claude_mode_flag",
         "if",
@@ -1169,6 +1192,14 @@ else
   unset '_orkest_user_alias[opencode]'
 fi
 {chr(10).join(f"_orkest_set_footer {name} {name[1:]} '{body}'" for name, body in LEGACY_FOOTERS.items())}
+if command -v kiro-cli >/dev/null 2>&1 && [[ -L "${{KIRO_HOME:-$HOME/.kiro}}/skills/orchestrate" ]]; then
+  if (( ! ${{+aliases[okiro]}} && ! ${{+functions[okiro]}} )); then
+    alias okiro='ork label -- kiro'
+  fi
+  if (( ! ${{+aliases[kiro]}} && ! ${{+functions[kiro]}} )); then
+    kiro() {{ command kiro-cli chat --agent-engine v3 "$@"; }}
+  fi
+fi
 unset -f _orkest_set_footer _orkest_alias_uses_executable
 """
 
@@ -1418,7 +1449,17 @@ def configuration_status(
     binaries = (
         binaries
         if binaries is not None
-        else {name for name in ("claude", "codex", "agy", "opencode") if shutil.which(name)}
+        else {
+            name
+            for name, bin_name in (
+                ("claude", "claude"),
+                ("codex", "codex"),
+                ("agy", "agy"),
+                ("opencode", "opencode"),
+                ("kiro", "kiro-cli"),
+            )
+            if shutil.which(bin_name)
+        }
     )
     expected = home / ".agents/skills/orchestrate/scripts/mailbox_mcp.py"
     checks = {
@@ -1435,6 +1476,8 @@ def configuration_status(
             None,
         ),
     }
+    kiro = kiro_config_home(home)
+    checks["kiro"] = (kiro / "settings/mcp.json", "mcpServers", kiro / "hooks/orkest-mailbox.json")
     for profile in sorted(home.glob(".claude-*")):
         if profile.is_dir() and ((profile / "settings.json").is_file() or (profile / ".claude.json").is_file()):
             checks["claude:" + profile.name] = (profile / ".claude.json", "mcpServers", profile / "settings.json")
@@ -1524,6 +1567,24 @@ def configuration_status(
                         issues.append(f"{event} mailbox hook missing or stale")
             except (OSError, ValueError, AttributeError):
                 issues.append("mailbox turn hooks missing or unreadable")
+        elif hooks_path and harness == "kiro":
+            try:
+                hooks = json.loads(hooks_path.read_text()).get("hooks", [])
+                installed = {
+                    hook.get("trigger")
+                    for hook in hooks
+                    if isinstance(hook, dict)
+                    and _is_direct_hook_command(
+                        (hook.get("action") or {}).get("command"),
+                        "",
+                        "--harness kiro",
+                    )
+                }
+                for event in KIRO_EVENTS:
+                    if event not in installed:
+                        issues.append(f"{event} mailbox hook missing or stale")
+            except (OSError, ValueError, AttributeError, TypeError):
+                issues.append("Kiro mailbox turn hooks missing or unreadable")
         elif hooks_path:
             fast_bin = runtime_paths.ork_fast_bin(home=home)
             try:
@@ -1771,6 +1832,114 @@ def install_hooks(
     configuration.write_private(path, json.dumps(settings, indent=2) + "\n")
     print(f"✓ {harness} turn hooks: {path}")
     return True
+
+
+def install_kiro_hooks(home: Path, *, fast_bin: Path | str | None, dry_run: bool) -> None:
+    command = hook_command(None, "kiro", fast_bin=fast_bin)
+    content = {
+        "version": "v1",
+        "hooks": [
+            {
+                "name": f"Orkest {event}",
+                "trigger": event,
+                "action": {"type": "command", "command": command},
+                "timeout": 10,
+            }
+            for event in KIRO_EVENTS
+        ],
+    }
+    _write_owned_text(
+        home,
+        kiro_config_home(home) / "hooks/orkest-mailbox.json",
+        json.dumps(content, indent=2) + "\n",
+        "Kiro mailbox hooks",
+        "hooks",
+        "kiro",
+        dry_run=dry_run,
+    )
+
+
+def kiro_mcp_digest(entry: dict[str, Any]) -> str:
+    return _sha256(json.dumps(entry, sort_keys=True).encode("utf-8"))
+
+
+def sync_kiro_mcp(
+    home: Path, desired: dict[str, dict[str, Any]], *, remove: bool = False, dry_run: bool = False
+) -> bool:
+    path = kiro_config_home(home) / "settings/mcp.json"
+    if path.is_symlink():
+        print(f"• Kiro MCP configuration left unchanged: {path}")
+        return False
+    original = configuration.regular_file_bytes(path)
+    if remove and original is None:
+        return False
+    text = original.decode("utf-8") if original is not None else "{}\n"
+    current = json.loads(text).get("mcpServers", {})
+    if not isinstance(current, dict):
+        raise ValueError("Kiro mcpServers configuration must be an object")
+    updated = text
+    recorded = _recorded_digests(home)
+    installed = {}
+    mailbox_managed = False
+    for name, entry in desired.items():
+        key = Path(f"{path}#{name}")
+        actual = current.get(name)
+        owned = isinstance(actual, dict) and kiro_mcp_digest(actual) == recorded.get(str(key))
+        if name in current and not owned:
+            continue
+        if name == "peer-mailbox":
+            mailbox_managed = True
+        if remove and owned:
+            updated = configuration.remove_json_path(updated, ["mcpServers", name])
+        elif not remove and entry != actual:
+            updated = configuration.set_json_path(updated, ["mcpServers", name], entry)
+            installed[key] = kiro_mcp_digest(entry)
+    if updated == text:
+        return mailbox_managed
+    json.loads(updated)
+    if dry_run:
+        print(f"would {'remove' if remove else 'register'} Orkest Kiro MCP servers")
+        return mailbox_managed
+    backup(path)
+    configuration.write_private(path, updated, expected=original, create_only=original is None)
+    for key, digest in installed.items():
+        _record_digest(home, key, digest)
+    return mailbox_managed
+
+
+def install_kiro(
+    home: Path, *, fast_bin: Path | str | None, dry_run: bool, stdio: bool, daemon_url: str, daemon_token: str
+) -> None:
+    if not shutil.which("kiro-cli"):
+        return
+    if stdio:
+        entry = {"command": "python3", "args": [str(Path(__file__).resolve().with_name("mailbox_mcp.py"))]}
+    else:
+        mailbox_daemon.endpoint(daemon_url)
+        entry = {"type": "http", "url": daemon_url, "headers": {"Authorization": "Bearer " + daemon_token}}
+    servers = {"peer-mailbox": entry}
+    monitor = home / ".local/bin/monitor"
+    if monitor.is_file():
+        servers["monitor"] = {"command": str(monitor), "args": ["mcp"]}
+    if sync_kiro_mcp(home, servers, dry_run=dry_run):
+        install_kiro_hooks(home, fast_bin=fast_bin, dry_run=dry_run)
+
+
+def uninstall_kiro(home: Path, *, dry_run: bool = False) -> None:
+    root = kiro_config_home(home)
+    sync_kiro_mcp(home, {"peer-mailbox": {}, "monitor": {}}, remove=True, dry_run=dry_run)
+    hook = root / "hooks/orkest-mailbox.json"
+    body = configuration.regular_file_bytes(hook) if not hook.is_symlink() else None
+    if body is not None and _sha256(body) == _recorded_digests(home).get(str(hook)):
+        if not dry_run:
+            hook.unlink()
+        print(f"{'would remove' if dry_run else '✓ removed'} {hook}")
+    for name in ("orchestrate", *ADAPTER_SKILLS):
+        link = root / "skills" / name
+        if _orkest_owned_link(link, home / ".agents/skills" / name):
+            if not dry_run:
+                link.unlink()
+            print(f"{'would remove' if dry_run else '✓ removed'} {link}")
 
 
 def set_codex_timeout(path: Path, *, dry_run: bool = False) -> None:
@@ -3045,6 +3214,14 @@ def install(
                     "Codex automatic delivery needs hook trust: use /hooks, or rerun with --trust-codex-hooks after reviewing."
                 )
 
+    install_kiro(
+        home,
+        fast_bin=fast_bin,
+        dry_run=dry_run,
+        stdio=stdio,
+        daemon_url=daemon_url,
+        daemon_token=daemon_token,
+    )
     approve_orkest_commands(home, hub, opt_in=trust_orkest_commands, revoke=untrust_orkest_commands, dry_run=dry_run)
     migrate_legacy_paths(home, dry_run=dry_run)
     report_legacy_plugin(home)
@@ -3095,6 +3272,9 @@ def main(argv: list[str] | None = None) -> int:
         "--account-sync", action="store_true", help="federate configured account profiles and shell wrappers only"
     )
     narrow.add_argument("--shell-sync", action="store_true", help="refresh only the shell wrapper artifacts")
+    narrow.add_argument(
+        "--remove-kiro", action="store_true", help="remove only managed Kiro skill links, hooks and MCP entries"
+    )
     parser.add_argument("--json", action="store_true", help="with --account-sync/--shell-sync, print one JSON result")
     parser.add_argument(
         "--fast-bin",
@@ -3120,6 +3300,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"{len(result['errors'])} error(s)"
                 )
             return 1 if result["errors"] else 0
+        if args.remove_kiro:
+            uninstall_kiro(Path.home(), dry_run=args.dry_run)
+            return 0
         if args.remove_herdr:
             uninstall_herdr_integration(Path.home(), dry_run=args.dry_run)
             return 0
