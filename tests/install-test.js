@@ -424,6 +424,38 @@ it("leaves the installed Monitor runnable when the new copy fails its check", ()
   expect(backups.some((name) => name.startsWith("failed-"))).toBe(true);
 });
 
+it("links the Monitor skill into the installed Kiro profile and keeps foreign links", () => {
+  const fixture = monitorFixture();
+  const tools = path.join(fixture.tempRoot, "tools");
+  mkdirSync(tools);
+  writeExecutable(path.join(tools, "kiro-cli"), "#!/bin/sh\nexit 0\n");
+  const kiro = path.join(fixture.home, "custom-kiro");
+  const skill = path.join(kiro, "skills/monitor");
+  const install = () =>
+    spawnSync("sh", [path.join(fixture.checkout, "plugins/monitor/install.sh"), "--runtime-only"], {
+      env: {
+        ...process.env,
+        HOME: fixture.home,
+        KIRO_HOME: kiro,
+        PATH: tools + path.delimiter + process.env.PATH,
+      },
+      encoding: "utf8",
+    });
+
+  const first = install();
+  expect(first.status, first.stderr).toBe(0);
+  expect(readlinkSync(skill)).toBe(path.join(fixture.home, ".agents/skills/monitor"));
+  expect(existsSync(path.join(fixture.home, ".kiro"))).toBe(false);
+
+  const own = path.join(fixture.home, "custom-monitor");
+  mkdirSync(own);
+  unlinkSync(skill);
+  symlinkSync(own, skill);
+  const second = install();
+  expect(second.status, second.stderr).toBe(0);
+  expect(readlinkSync(skill)).toBe(own);
+});
+
 it("keeps links the user made and never writes through them", () => {
   const fixture = monitorFixture();
   const own = path.join(fixture.home, "my-skill");

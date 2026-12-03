@@ -201,7 +201,7 @@ else
 fi
 
 # Skill for every harness: ~/.agents/skills is the hub (Gemini CLI reads it directly); Claude Code profiles,
-# Codex, agy and OpenCode get a link to it where installed.
+# Codex, agy, OpenCode and Kiro get a link to it where installed.
 # Point $2 at $1. Replaces an old, dangling or historical link of ours (e.g. after moving the checkout), never a
 # real file or directory, and never a link the user pointed somewhere else.
 link() {
@@ -221,7 +221,25 @@ for base in "$HOME/.claude" "$HOME"/.claude-* "$HOME/.codex" "$HOME/.gemini/conf
   mkdir -p "$base/skills"
   link "$skill_hub" "$base/skills/monitor"
 done
-echo "✓ skill linked: $skill_hub (+ Claude Code, Codex, agy and OpenCode where installed)"
+if command -v kiro-cli >/dev/null 2>&1; then
+  kiro_dir="$("$node_bin" -e '
+    const { isAbsolute, relative, resolve, sep } = require("node:path");
+    const { realpathSync } = require("node:fs");
+    const home = process.argv[1];
+    const candidate = process.argv[2];
+    function canonical(file) {
+      try { return realpathSync(file); } catch { return resolve(file); }
+    }
+    const toHome = candidate && isAbsolute(candidate) ? relative(canonical(candidate), canonical(home)) : "";
+    const isAncestor = !toHome || (toHome !== ".." && !toHome.startsWith(".." + sep) && !isAbsolute(toHome));
+    console.log(isAncestor ? resolve(home, ".kiro") : candidate);
+  ' "$HOME" "${KIRO_HOME:-}")"
+  if [ ! -L "$kiro_dir" ] && [ ! -L "$kiro_dir/skills" ]; then
+    mkdir -p "$kiro_dir/skills"
+    link "$skill_hub" "$kiro_dir/skills/monitor"
+  fi
+fi
+echo "✓ skill linked: $skill_hub (+ Claude Code, Codex, agy, OpenCode and Kiro where installed)"
 [ "$runtime_only" = 0 ] || exit 0
 
 if [ "$with_app" = 1 ] && [ "$(uname)" != Darwin ]; then
