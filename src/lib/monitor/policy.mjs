@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 export const POLICY_SCHEMA = "ork.policy.v1";
-export const CANONICAL_HARNESSES = ["codex", "agy", "claude", "opencode"];
+export const CANONICAL_HARNESSES = ["codex", "agy", "claude", "opencode", "kiro"];
 const CANONICAL_HARNESS_SET = new Set(CANONICAL_HARNESSES);
 const RESERVED_ROUTE_ALIAS_NAMES = new Set([
   ...CANONICAL_HARNESS_SET,
@@ -28,6 +28,8 @@ export const TOKEN_ALIASES = {
   agy: "agy",
   gemini: "agy",
   antigravity: "agy",
+  kiro: "kiro",
+  "kiro-cli": "kiro",
   opencode: "opencode",
   openrouter: "opencode",
   claude: "claude",
@@ -880,6 +882,7 @@ function classifyFamilyFromText(text) {
   if (!text) {
     return "";
   }
+  if (text === "kiro" || text === "kiro-cli") return "kiro";
   if (text.includes("opencode") || text.includes("openrouter")) {
     return "opencode";
   }
@@ -1626,7 +1629,7 @@ function buildTargetEvaluationDescriptor(target, options = {}) {
           return buildDescriptorFromAccountObject(matched);
         }
       }
-      return { ...empty, provider: norm };
+      return { ...empty, provider: norm, tags: norm === "kiro" ? ["personal"] : [] };
     }
     if (norm === "claude-work") {
       return {

@@ -6,15 +6,18 @@ import argparse
 import contextlib
 import difflib
 import json
+import math
 import os
 import queue
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +27,7 @@ except ImportError:  # pragma: no cover - Windows falls back to atomic replaceme
     fcntl = None  # type: ignore[assignment]
 
 DEFAULT_ENGINE = "codex"
-EXECUTION_ENGINES = ("codex", "agy", "opencode", "claude")
+EXECUTION_ENGINES = ("codex", "agy", "opencode", "claude", "kiro")
 CATALOG_ENGINES = EXECUTION_ENGINES
 PREFERRED_MODELS = {
     "codex": "gpt:luna",
@@ -107,6 +110,7 @@ def parse_bare_tier_selector(
 MODEL_PREFLIGHT = {
     "exact_user_request": "live_exact_match",
     "validated_preference": "live_exact_match",
+    "lowest_kiro_rate": "live_rate_multiplier",
     "family_latest": "live_family_resolved",
     "unverified_claude_id": "unverified_claude_id",
 }
@@ -168,7 +172,7 @@ def parse_models_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--engine",
         action="append",
         choices=CATALOG_ENGINES,
-        help="Catalog to query; repeatable (default: every platform)",
+        help="Catalog to query; repeatable (default: execution harnesses)",
     )
     parser.add_argument(
         "--format",
@@ -312,18 +316,19 @@ def read_json_rpc_response(
     request_id: int,
     *,
     timeout: float,
+    label: str = "Codex model catalog",
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise _runner_error("Codex model catalog request timed out", 12)
+            raise _runner_error(f"{label} request timed out", 12)
         try:
             line = responses.get(timeout=remaining)
         except queue.Empty as exc:
-            raise _runner_error("Codex model catalog request timed out", 12) from exc
+            raise _runner_error(f"{label} request timed out", 12) from exc
         if line is None:
-            raise _runner_error("Codex app-server closed before returning its catalog", 11)
+            raise _runner_error(f"{label} closed before returning a response", 11)
         try:
             message = json.loads(line)
         except json.JSONDecodeError:
@@ -331,18 +336,25 @@ def read_json_rpc_response(
         if not isinstance(message, dict) or message.get("id") != request_id:
             continue
         if message.get("error"):
-            raise _runner_error(f"Codex model catalog failed: {json.dumps(message['error'])}", 11)
+            raise _runner_error(f"{label} failed: {json.dumps(message['error'])}", 11)
         result = message.get("result")
         if not isinstance(result, dict):
-            raise _runner_error("Codex model catalog returned an invalid response", 11)
+            raise _runner_error(f"{label} returned an invalid response", 11)
         return result
 
 
-def codex_model_records(executable: str, environment: dict[str, str]) -> list[dict[str, Any]]:
+@contextlib.contextmanager
+def catalog_rpc(
+    command: list[str],
+    environment: dict[str, str],
+    *,
+    label: str,
+    cwd: Path | None = None,
+) -> Iterator[tuple[Callable[[dict[str, Any]], None], queue.Queue[str | None], list[str]]]:
     terminate_fn = _attr("terminate_process")
-    runner_version = _attr("RUNNER_VERSION", "unknown")
     process = subprocess.Popen(
-        [executable, "app-server", "--stdio"],
+        command,
+        cwd=cwd,
         env=environment,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -354,7 +366,7 @@ def codex_model_records(executable: str, environment: dict[str, str]) -> list[di
     if process.stdin is None or process.stdout is None or process.stderr is None:
         if callable(terminate_fn):
             terminate_fn(process)
-        raise _runner_error("failed to open Codex app-server streams", 11)
+        raise _runner_error(f"failed to open {label} streams", 11)
 
     responses: queue.Queue[str | None] = queue.Queue()
     stderr_lines: list[str] = []
@@ -381,10 +393,32 @@ def codex_model_records(executable: str, environment: dict[str, str]) -> list[di
         except (BrokenPipeError, OSError) as exc:
             detail = "".join(stderr_lines).strip()
             suffix = f": {detail}" if detail else ""
-            raise _runner_error(f"Codex app-server write failed{suffix}", 11) from exc
+            raise _runner_error(f"{label} write failed{suffix}", 11) from exc
 
-    records: list[dict[str, Any]] = []
     try:
+        yield send, responses, stderr_lines
+    finally:
+        with contextlib.suppress(OSError):
+            process.stdin.close()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            if callable(terminate_fn):
+                terminate_fn(process)
+        stdout_thread.join(timeout=1)
+        stderr_thread.join(timeout=1)
+        process.stdout.close()
+        process.stderr.close()
+
+
+def codex_model_records(executable: str, environment: dict[str, str]) -> list[dict[str, Any]]:
+    runner_version = _attr("RUNNER_VERSION", "unknown")
+    records: list[dict[str, Any]] = []
+    with catalog_rpc([executable, "app-server", "--stdio"], environment, label="Codex app-server") as (
+        send,
+        responses,
+        stderr_lines,
+    ):
         send(
             {
                 "id": 1,
@@ -422,19 +456,6 @@ def codex_model_records(executable: str, environment: dict[str, str]) -> list[di
                 break
             cursor = next_cursor
             request_id += 1
-    finally:
-        with contextlib.suppress(OSError):
-            process.stdin.close()
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            if callable(terminate_fn):
-                terminate_fn(process)
-        stdout_thread.join(timeout=1)
-        stderr_thread.join(timeout=1)
-        process.stdout.close()
-        process.stderr.close()
-
     if not records:
         detail = "".join(stderr_lines).strip()
         suffix = f": {detail}" if detail else ""
@@ -483,6 +504,54 @@ def simple_model_records(lines: str) -> list[dict[str, Any]]:
         }
         for model_id, display_name in _parse_tabular_catalog_rows(lines)
     ]
+
+
+def kiro_model_records(output: str) -> list[dict[str, Any]]:
+    """Normalize Kiro's model-list JSON without using its defaults to select a model."""
+    try:
+        payload = json.loads(output)
+    except json.JSONDecodeError as error:
+        raise _runner_error("kiro-cli returned invalid model-list JSON", 11) from error
+    models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        raise _runner_error("kiro-cli model-list JSON is missing a models array", 11)
+
+    default = payload.get("default_model")
+    families = _attr("families_module")().load_families()
+    records: dict[str, dict[str, Any]] = {}
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        model_id = model.get("model_id") or model.get("model_name") or model.get("id") or model.get("name")
+        if not isinstance(model_id, str) or not model_id or re.search(r"\s", model_id):
+            continue
+        if model_id in records:
+            continue
+        rate, unit = model.get("rate_multiplier"), model.get("rate_unit")
+        if type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0:
+            raise _runner_error(f"Kiro catalog model {model_id!r} has no valid rate_multiplier", 11)
+        if not isinstance(unit, str) or not unit.strip():
+            raise _runner_error(f"Kiro catalog model {model_id!r} has no rate_unit", 11)
+        name, description = model.get("model_name") or model.get("name"), model.get("description")
+        records[model_id] = {
+            "id": model_id,
+            "display_name": name if isinstance(name, str) and name else model_id,
+            "description": description if isinstance(description, str) else "",
+            "default": model_id == default,
+            "rate_multiplier": rate,
+            "rate_unit": unit,
+            "hidden": False,
+            "reasoning_efforts": [],
+            "default_reasoning_effort": None,
+            "service_tiers": [],
+            "vendor": _infer_vendor(model_id, families),
+            "family_stem": model_id,
+            "supported_efforts": [],
+            "effort_slug": None,
+            "composite": model_id == "auto",
+            "observed_resolved_ids": [],
+        }
+    return list(records.values())
 
 
 def agy_model_records(lines: str) -> list[dict[str, Any]]:
@@ -841,6 +910,10 @@ def claude_model_records(
     return records
 
 
+def engine_binary(engine: str) -> str:
+    return "kiro-cli" if engine == "kiro" else engine
+
+
 def discover_live_engine_catalog(
     engine: str,
     *,
@@ -851,7 +924,8 @@ def discover_live_engine_catalog(
     if engine not in CATALOG_ENGINES:
         raise _runner_error(f"unsupported catalog engine: {engine}", 4)
     discovered_at = _attr("utc_now")()
-    executable = executable or shutil.which(engine)
+    executable_name = engine_binary(engine)
+    executable = executable or shutil.which(executable_name)
     if not executable:
         return {
             "engine": engine,
@@ -861,7 +935,7 @@ def discover_live_engine_catalog(
             "version": None,
             "discovered_at": discovered_at,
             "models": [],
-            "error": f"{engine} is not on PATH",
+            "error": f"{executable_name} is not on PATH",
         }
 
     environment = _attr("executor_environment")(engine)
@@ -889,6 +963,13 @@ def discover_live_engine_catalog(
             )
             models = _attr("agy_model_records")(output)
             source = "agy models"
+        elif engine == "kiro":
+            arguments = ["chat", "--agent-engine", "v3", "--no-interactive", "--list-models", "--format", "json"]
+            source = "kiro-cli " + " ".join(arguments)
+            output = _attr("run_checked")([executable, *arguments], timeout=60, environment=environment).stdout.decode(
+                "utf-8", errors="replace"
+            )
+            models = kiro_model_records(output)
         else:
             version = version or _attr("get_cached_cli_version")(executable, environment)
             major = _attr("opencode_major_version")(version)
@@ -1185,6 +1266,10 @@ def discover_engine_catalog(
 ) -> dict[str, Any]:
     if engine not in CATALOG_ENGINES:
         raise _runner_error(f"unsupported catalog engine: {engine}", 4)
+    # Kiro's catalog belongs to the current login or API key. A binary-version cache
+    # cannot attest that the same account is still active.
+    if engine == "kiro":
+        return _attr("discover_live_engine_catalog")(engine, refresh=refresh)
     executable = shutil.which(engine)
     if not executable:
         return _attr("discover_live_engine_catalog")(engine, refresh=refresh)
@@ -1292,7 +1377,7 @@ def print_model_table(catalogs: list[dict[str, Any]]) -> None:
 
 def models_main(argv: list[str] | None = None) -> int:
     args = _attr("parse_models_args")(argv)
-    engines = list(dict.fromkeys(args.engine or CATALOG_ENGINES))
+    engines = list(dict.fromkeys(args.engine or EXECUTION_ENGINES))
     catalogs = [
         _attr("matching_catalog")(
             _attr("filtered_catalog")(
@@ -1421,13 +1506,14 @@ def resume_pinned_model(args: argparse.Namespace) -> str | None:
     return args.model
 
 
-def preferred_model(engine: str) -> str:
+def preferred_model(engine: str) -> str | None:
     """The model an engine runs when none is given: its default route, else the built-in fallback."""
     try:
         route = _attr("routes_module")().engine_default(engine)
     except (OSError, ValueError):
         route = None
-    return (route or {}).get("model") or _attr("PREFERRED_MODELS", PREFERRED_MODELS)[engine]
+    preferred = (route or {}).get("model") or _attr("PREFERRED_MODELS", PREFERRED_MODELS).get(engine)
+    return None if engine == "kiro" and preferred == "auto" else preferred
 
 
 def split_opencode_model(engine: str | None, model: str | None) -> tuple[str | None, str | None]:
@@ -1442,6 +1528,9 @@ def select_live_model(
     engine: str,
     requested_model: str | None,
     catalog: dict[str, Any],
+    *,
+    minimum_tier: int | None = None,
+    requested_effort: str | None = None,
 ) -> tuple[str, str]:
     if catalog.get("status") != "live":
         detail = catalog.get("error") or catalog.get("status")
@@ -1450,6 +1539,24 @@ def select_live_model(
     requested_model, _ = split_opencode_model(engine, requested_model)
     available_models = [model["id"] for model in catalog.get("models", []) if not model.get("hidden", False)]
     model, _ = split_opencode_model(engine, requested_model or _attr("preferred_model")(engine))
+    if engine == "kiro" and not requested_model and not model:
+        candidates = [
+            record
+            for record in catalog.get("models", [])
+            if record["id"] in available_models and not record["composite"]
+        ]
+        if minimum_tier is not None:
+            families = _attr("load_model_families")()
+            tier = _attr("families_module")().capability_tier
+            candidates = [record for record in candidates if (tier(record["id"], families) or 0) >= minimum_tier]
+        if requested_effort is not None:
+            candidates = [record for record in candidates if requested_effort in record["supported_efforts"]]
+        if not candidates:
+            raise _runner_error("Kiro has no live non-composite models matching the route; select an exact ID", 14)
+        if len({record["rate_unit"] for record in candidates}) != 1:
+            raise _runner_error("Kiro models have different rate units; select an exact model ID", 14)
+        choice = min(candidates, key=lambda record: (record["rate_multiplier"], record["id"]))
+        return choice["id"], "lowest_kiro_rate"
     assert model is not None
     if engine == "claude":
         model = normalize_claude_model_id(model)
@@ -1476,24 +1583,100 @@ def select_live_model(
     )
 
 
+def kiro_effort_metadata(executable: str, catalog: dict[str, Any]) -> dict[str, Any]:
+    """Read per-model configuration from ACP session setup without sending a prompt."""
+    environment = _attr("executor_environment")("kiro")
+    environment.pop("KIRO_DEFAULT_SETTINGS", None)
+    with tempfile.TemporaryDirectory(prefix="orkest-kiro-catalog-") as scratch:
+        directory = Path(scratch)
+        workspace = directory / "workspace"
+        workspace.mkdir(mode=0o700)
+        environment["KIRO_HOME"] = str(directory / "state")
+        with catalog_rpc(
+            [executable, "acp", "--agent-engine", "v3"],
+            environment,
+            label="Kiro ACP",
+            cwd=workspace,
+        ) as (send, responses, _):
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": 1, "clientCapabilities": {}},
+                }
+            )
+            read_json_rpc_response(responses, 1, timeout=15, label="Kiro ACP")
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(workspace.resolve()), "mcpServers": []},
+                }
+            )
+            result = read_json_rpc_response(responses, 2, timeout=20, label="Kiro ACP")
+    model_options = next((option for option in result.get("configOptions", []) if option.get("id") == "model"), {})
+    options = {option["value"]: option for option in model_options.get("options", []) if "value" in option}
+    if not options:
+        raise _runner_error("Kiro ACP did not report model capabilities", 11)
+    records = []
+    for model in catalog["models"]:
+        meta = options.get(model["id"], {}).get("_meta", {}).get("kiro", {})
+        levels = [level for level in meta.get("effortLevels", []) if isinstance(level, str) and level != "default"]
+        records.append(
+            {
+                **model,
+                "supported_efforts": levels,
+                "reasoning_efforts": levels,
+                "default_reasoning_effort": meta.get("defaultEffortLevel"),
+            }
+        )
+    return {**catalog, "models": records}
+
+
+def kiro_login_preflight() -> None:
+    executable = shutil.which(engine_binary("kiro"))
+    if not executable:
+        raise _runner_error("kiro-cli is not on PATH", 13)
+    environment = _attr("executor_environment")("kiro")
+    if environment.get("KIRO_API_KEY"):
+        return  # The live catalog request validates API-key authentication.
+    try:
+        response = _attr("run_checked")([executable, "whoami"], timeout=15, environment=environment)
+    except _attr("RunnerError", ValueError) as error:
+        raise _runner_error("Kiro login could not be verified. Run kiro-cli login or set KIRO_API_KEY.", 11) from error
+    if "not logged in" in response.stdout.decode("utf-8", errors="replace").lower():
+        raise _runner_error("Kiro is not logged in. Run kiro-cli login or set KIRO_API_KEY.", 11)
+
+
 def executor_preflight(
     engine: str,
     requested_model: str | None,
     *,
     refresh: bool = False,
+    minimum_tier: int | None = None,
+    requested_effort: str | None = None,
 ) -> tuple[str, str, list[str], str, str, dict[str, Any]]:
     requested_model, _ = split_opencode_model(engine, requested_model)
     if requested_model:
         _attr("enforce_native_route")(engine, requested_model)
+    if engine == "kiro":
+        kiro_login_preflight()
     catalog = _attr("discover_engine_catalog")(engine, refresh=refresh)
     runner_error_cls = _attr("RunnerError", ValueError)
+    selection_options: dict[str, Any] = {}
+    if engine == "kiro":
+        if requested_effort is not None and catalog.get("status") == "live":
+            catalog = kiro_effort_metadata(catalog["executable"], catalog)
+        selection_options = {"minimum_tier": minimum_tier, "requested_effort": requested_effort}
     try:
-        model, selection_reason = _attr("select_live_model")(engine, requested_model, catalog)
+        model, selection_reason = _attr("select_live_model")(engine, requested_model, catalog, **selection_options)
     except runner_error_cls:
         if refresh or catalog.get("cache", {}).get("status") != "hit":
             raise
         catalog = _attr("discover_engine_catalog")(engine, refresh=True)
-        model, selection_reason = _attr("select_live_model")(engine, requested_model, catalog)
+        model, selection_reason = _attr("select_live_model")(engine, requested_model, catalog, **selection_options)
     # A selector (or a config family) can resolve to a native family's ID, so check what will run too.
     _attr("enforce_native_route")(engine, model)
     executable = catalog.get("executable")
@@ -1516,6 +1699,7 @@ _ROUTE_ENGINE_ALIASES = {
     "antigravity": "agy",
     "openai": "codex",
     "openrouter": "opencode",
+    "kiro": "kiro",
 }
 _PROVIDER_TO_ENGINE = {
     "claude": "claude",
@@ -1526,7 +1710,7 @@ _PROVIDER_TO_ENGINE = {
     "opencode": "opencode",
 }
 _SINGLE_WORD_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_RESERVED_ROUTE_ALIAS_NAMES = frozenset({"claude", "codex", "agy", "gemini", "opencode", "antigravity", "all"})
+_RESERVED_ROUTE_ALIAS_NAMES = frozenset({"claude", "codex", "agy", "gemini", "opencode", "kiro", "antigravity", "all"})
 
 
 _CLAUDE_PROFILE_MARKERS = (".claude.json", "projects")
@@ -2275,11 +2459,17 @@ def _route_agy_home(route: dict[str, Any]) -> Path | None:
     return None
 
 
+def load_execution_routes() -> dict[str, dict[str, Any]]:
+    # The opt-in Kiro shortcut resolves a model live. Static consumers such as
+    # quota recommendations and handoff only enumerate routes with pinned models.
+    return {"kiro": {"engine": "kiro"}, **_attr("routes_module")().load_routes()}
+
+
 def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
     """Fill engine, model, effort, variant, and account settings from --account, --route, or defaults."""
     module = _attr("routes_module")()
     try:
-        routes = module.load_routes()
+        routes = load_execution_routes()
     except (OSError, ValueError) as error:
         raise _runner_error(f"cannot load routes: {error}", 4) from error
 
@@ -2302,6 +2492,12 @@ def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
                 4,
             )
 
+    allow_kiro = (
+        args.engine == "kiro"
+        or (explicit_account or {}).get("engine") == "kiro"
+        or args.route == "kiro"
+        or getattr(args, "billing_mode", None) == "personal_subscription"
+    )
     route = None
     if args.route:
         if args.route not in routes:
@@ -2334,7 +2530,7 @@ def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
             and not args.model
             and explicit_account is None
             and route_exec_engine
-            and not shutil.which(route_exec_engine)
+            and ((route_exec_engine == "kiro" and not allow_kiro) or not shutil.which(engine_binary(route_exec_engine)))
         ):
             for alt in route.get("alternates") or ():
                 try:
@@ -2343,7 +2539,11 @@ def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
                     )
                 except ValueError as error:
                     raise _runner_error(str(error), 2) from error
-                if alt_exec_engine and shutil.which(alt_exec_engine):
+                if (
+                    alt_exec_engine
+                    and (alt_exec_engine != "kiro" or allow_kiro)
+                    and shutil.which(engine_binary(alt_exec_engine))
+                ):
                     route = alt
                     break
     if args.model and not args.engine and not args.route and explicit_account is None:
@@ -2368,6 +2568,8 @@ def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
         )
     except ValueError as error:
         raise _runner_error(str(error), 2) from error
+    if args.engine == "kiro" and not allow_kiro:
+        raise _runner_error("Kiro uses a personal subscription; explicitly select --engine kiro to use it", 4)
     route = route or module.engine_default(args.engine, routes)
     route_variant = None
     route_account: dict[str, Any] | None = None
@@ -2378,6 +2580,8 @@ def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
     if route and route_engine_norm == args.engine:
         if args.model is None and args.route:
             args.model = route.get("model")
+            if args.engine == "kiro" and args.model == "auto":
+                args.model = None
         model, _ = split_opencode_model(args.engine, args.model or route.get("model"))
         route_model, _ = split_opencode_model(args.engine, route.get("model"))
         if args.effort is None and route.get("effort") and model == route_model:
@@ -2492,6 +2696,12 @@ def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
     args.account_provider = effective_account["provider"] if effective_account else None
     args.account_tags = list(effective_account["tags"]) if effective_account else []
     args.account_billing = effective_account["billing_mode"] if effective_account else None
+    if args.engine == "kiro":
+        role_model = (routes.get(args.route) or {}).get("model")
+        args.kiro_minimum_tier = _attr("families_module")().capability_tier(role_model) if role_model else None
+        args.account_provider = "kiro"
+        args.account_tags = list(dict.fromkeys([*args.account_tags, "personal"]))
+        args.account_billing = "personal_subscription"
 
     if args.engine == "opencode":
         args.model, inline_variant = split_opencode_model("opencode", args.model)
@@ -2585,7 +2795,7 @@ def routes_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args(argv)
     module = _attr("routes_module")()
-    routes = module.load_routes()
+    routes = load_execution_routes()
     if args.format == "json":
         print(json.dumps({"config": str(module.config_path()), "routes": routes}, indent=2))
         return 0

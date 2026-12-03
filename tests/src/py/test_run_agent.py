@@ -1736,6 +1736,77 @@ else:
         cache_path = cache_root / "orchestrate" / "models-v1.json"
         self.assertEqual(stat.S_IMODE(cache_path.stat().st_mode), 0o600)
 
+    def test_kiro_model_catalog_reads_the_current_login(self) -> None:
+        response = self.external_path / "kiro-models.json"
+        response.write_text(
+            json.dumps(
+                {
+                    "default_model": "auto",
+                    "models": [
+                        {"model_name": "auto", "rate_multiplier": 1, "rate_unit": "Credit"},
+                        {
+                            "model_id": "claude-sonnet-5",
+                            "model_name": "Claude Sonnet",
+                            "description": "Model served by Kiro",
+                            "rate_multiplier": 1.3,
+                            "rate_unit": "Credit",
+                        },
+                        {"model_name": "claude-sonnet-5"},
+                        {"name": "nova-example", "rate_multiplier": 0.7, "rate_unit": "Credit"},
+                        {"model_name": "invalid model ID"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        executable = self.external_path / "kiro-cli"
+        executable.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            "  --version) printf 'kiro-cli 3.8.1\\n' ;;\n"
+            '  "chat --agent-engine v3 --no-interactive --list-models --format json")\n'
+            '    if [ "$KIRO_TEST_LOGGED_OUT" = 1 ]; then\n'
+            "      printf 'Not logged in. Run kiro-cli login.\\n' >&2; exit 1\n"
+            "    fi\n"
+            '    cat "$KIRO_TEST_RESPONSE" ;;\n'
+            "  *) exit 21 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{self.external_path}{os.pathsep}{os.environ['PATH']}",
+            "KIRO_TEST_LOGGED_OUT": "0",
+            "KIRO_TEST_RESPONSE": str(response),
+        }
+        command = [sys.executable, "-B", str(SCRIPT), "models", "--engine", "kiro", "--format", "json"]
+
+        def catalog() -> dict:
+            result = subprocess.run(command, env=env, capture_output=True, text=True, check=True, timeout=10)
+            return json.loads(result.stdout)["platforms"][0]
+
+        live = catalog()
+        self.assertEqual(live["status"], "live")
+        self.assertEqual(live["executable"], str(executable))
+        self.assertEqual(
+            [(model["id"], model["default"], model["composite"]) for model in live["models"]],
+            [("auto", True, True), ("claude-sonnet-5", False, False), ("nova-example", False, False)],
+        )
+        self.assertEqual(live["models"][1]["description"], "Model served by Kiro")
+        self.assertEqual(live["models"][1]["display_name"], "Claude Sonnet")
+        self.assertEqual(live["models"][1]["rate_multiplier"], 1.3)
+        self.assertEqual(RUNNER.select_live_model("kiro", None, live), ("nova-example", "lowest_kiro_rate"))
+        self.assertEqual(RUNNER.select_live_model("kiro", "auto", live), ("auto", "exact_user_request"))
+        response.write_text('{"models":[{"model_id":"nova-example"}]}', encoding="utf-8")
+        self.assertIn("no valid rate_multiplier", catalog()["error"])
+        response.write_text("unexpected output", encoding="utf-8")
+        self.assertEqual(catalog()["error"], "kiro-cli returned invalid model-list JSON")
+        env["KIRO_TEST_LOGGED_OUT"] = "1"
+        failed = catalog()
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("Not logged in. Run kiro-cli login.", failed["error"])
+
     def test_requested_model_miss_refreshes_a_cached_catalog_once(self) -> None:
         count_path = self.external_path / "miss-refresh-count.txt"
         cache_root = self.external_path / "miss-refresh-cache"
@@ -2589,6 +2660,88 @@ class PruneTests(unittest.TestCase):
 
     def test_durations_accept_days(self) -> None:
         self.assertEqual(RUNNER.parse_duration("14d", option="--older-than"), 14 * 86400)
+
+
+class KiroExecutorTests(unittest.TestCase):
+    def test_commands_keep_v3_and_apply_mode_specific_tool_trust(self) -> None:
+        args = {"effort": "low", "session_id": "sess-example"}
+        implementation = RUNNER.kiro_command("kiro-cli", "claude-sonnet-5", **args)
+        read_only = RUNNER.kiro_command("kiro-cli", "claude-sonnet-5", agent="orkest-read", **args)
+        self.assertEqual(
+            implementation[:8],
+            [
+                "kiro-cli",
+                "chat",
+                "--no-interactive",
+                "--agent-engine",
+                "v3",
+                "--output-format",
+                "stream-json",
+                "--model",
+            ],
+        )
+        self.assertIn("--trust-tools=fs_read,grep,glob,fs_write,shell", implementation)
+        self.assertIn("--trust-tools=", read_only)
+        self.assertNotIn("--trust-all-tools", implementation)
+        self.assertEqual(read_only[-4:], ["--effort", "low", "--resume-id", "sess-example"])
+
+    def test_readers_use_a_private_profile(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            mock.patch.object(RUNNER, "default_agent_cache_dir", return_value=Path(scratch)),
+        ):
+            environment = {"KIRO_HOME": "/other/home", "KIRO_DEFAULT_SETTINGS": "/other/settings"}
+            workspace = Path(scratch) / "repo"
+            workspace.mkdir()
+            executor_cwd = RUNNER.isolate_kiro_reader(environment, workspace, reading=True)
+            self.assertNotEqual(executor_cwd, workspace)
+            self.assertEqual(list(executor_cwd.iterdir()), [])
+            profile = Path(environment["KIRO_HOME"]) / "agents" / "orkest-read.json"
+            config = json.loads(profile.read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE(profile.stat().st_mode), 0o600)
+            self.assertNotIn("KIRO_DEFAULT_SETTINGS", environment)
+            self.assertEqual(config["tools"], ["read"])
+            self.assertFalse(config["includeMcpJson"])
+            self.assertFalse(config["includePowers"])
+            denied = {rule["capability"] for rule in config["permissions"]["rules"] if rule["effect"] == "deny"}
+            self.assertTrue({"shell", "fs_write", "mcp", "subagent"} <= denied)
+
+    def test_captured_acp_output_keeps_text_credits_and_startup_errors(self) -> None:
+        success = (FIXTURES / "kiro-v3-success.jsonl").read_text(encoding="utf-8")
+        denied = (FIXTURES / "kiro-v3-tool-denial.jsonl").read_text(encoding="utf-8")
+        mcp_failure = (FIXTURES / "kiro-v3-mcp-failure.jsonl").read_text(encoding="utf-8")
+        answer, session, error = RUNNER.parse_kiro_output(success)
+        self.assertEqual(answer, "Orkest Kiro smoke.")
+        self.assertTrue(session and session.startswith("sess_"))
+        self.assertIsNone(error)
+        usage = RUNNER.bundled_module("usage").normalize_usage("kiro", success)
+        self.assertEqual(usage["raw"][0]["unit"], "credit")
+        self.assertGreater(usage["raw"][0]["value"], 0.0)
+        self.assertIsNone(RUNNER.provider_terminal_error("kiro", denied))
+        self.assertIn("these servers failed to start", RUNNER.provider_terminal_error("kiro", mcp_failure) or "")
+        self.assertEqual(RUNNER.kiro_exit_error(3, ""), "Kiro MCP servers failed to start")
+        self.assertEqual(RUNNER.kiro_exit_error(4, ""), "Kiro V3 session mode is unavailable")
+
+    def test_named_kiro_shortcut_does_not_enter_the_static_route_catalog(self) -> None:
+        static_routes = RUNNER.routes_module().load_routes()
+        self.assertNotIn("kiro", static_routes)
+        args = RUNNER.parse_args(["--brief", "-", "--route", "kiro"])
+        resolved = RUNNER.resolve_route(args)
+        self.assertEqual(resolved.engine, "kiro")
+        self.assertIsNone(resolved.model)
+
+    def test_kiro_personal_route_requires_opt_in(self) -> None:
+        routes = RUNNER.routes_module()
+        config = {"implementation": {"engine": "kiro", "model": "auto"}}
+        with mock.patch.object(routes, "load_routes", return_value=config):
+            args = RUNNER.parse_args(["--brief", "-", "--route", "implementation"])
+            with self.assertRaisesRegex(RUNNER.RunnerError, "personal subscription"):
+                RUNNER.resolve_route(args)
+            args = RUNNER.parse_args(["--brief", "-", "--route", "implementation", "--engine", "kiro"])
+            resolved = RUNNER.resolve_route(args)
+            self.assertIsNone(resolved.model)
+            self.assertEqual(resolved.account_tags, ["personal"])
+            self.assertEqual(resolved.account_billing, "personal_subscription")
 
 
 class NativeRouteAndProviderErrorTests(unittest.TestCase):
@@ -4710,7 +4863,7 @@ class ProcessAndResumeRegressionTests(unittest.TestCase):
         }
         resolved = repo_policy.resolve_repo_policy(self.repository.path, config=policy_cfg)
         self.assertEqual(resolved["deny"], ["claude-work", "opencode"])
-        self.assertEqual(resolved["allowed_harnesses"], ["codex", "agy", "claude"])
+        self.assertEqual(resolved["allowed_harnesses"], ["codex", "agy", "claude", "kiro"])
 
         # Default/work claude account is blocked
         allowed_default, reason_default, _ = repo_policy.check_execution_allowed(

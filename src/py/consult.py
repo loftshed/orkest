@@ -37,7 +37,7 @@ MAX_PROMPT_BYTES = 200 * 1024
 MAX_ATTACHMENT_BYTES = 128 * 1024
 MAX_DIFF_BYTES = 128 * 1024
 TRANSPORTS = ("auto", "native", "executor")
-HOSTS = ("claude", "codex", "agy", "opencode")
+HOSTS = ("claude", "codex", "agy", "opencode", "kiro")
 EXIT_BAD_ARGUMENTS = 4
 EXIT_FAILED = 1
 EXIT_EMPTY_OUTPUT = 3
@@ -84,6 +84,7 @@ TOOL_POLICIES = {
         "no writes; read tools and read-only shell remain",
         "claude": "claude -p with --tools '' (no built-in tools) and --strict-mcp-config (no MCP servers)",
         "agy": "agy --mode plan in an empty workspace without --dangerously-skip-permissions: no writes; read tools remain",
+        "kiro": "Kiro V3 with an isolated question agent and no MCP servers",
         "opencode": "opencode run on a private server with every tool and MCP server disabled: no tools at all",
     },
     "read": {
@@ -91,6 +92,7 @@ TOOL_POLICIES = {
         "read tools and read-only shell, no writes",
         "claude": "claude -p in the repository with --tools Read,Grep,Glob and --strict-mcp-config: read tools only",
         "agy": "agy --mode plan in the repository without --dangerously-skip-permissions: read tools, no writes",
+        "kiro": "Kiro V3 with an isolated read agent and no MCP servers",
         "opencode": "opencode run in the repository on a private server with only glob, grep and read enabled and no MCP servers",
     },
 }
@@ -355,6 +357,8 @@ def _intent_rules(request: dict[str, Any]) -> list[str]:
         if COMMANDS_AVAILABLE.get(request["engine"])
         else "You may read its files. You cannot run commands: do not try, answer from what you read."
     )
+    if request["engine"] == "kiro":
+        access += " Use absolute paths under the repository root."
     if intent == "investigate":
         return [
             f"You are investigating why something happens in the repository at {repository}. {access} "
@@ -547,13 +551,15 @@ def resolve_route(args: argparse.Namespace, previous: dict[str, Any] | None) -> 
                 or previous.get("agy_app_data_dir")
             ),
         }
-    routes = runner.routes_module().load_routes()
+    routes = routing.load_execution_routes()
     route_name = args.route
     if route_name is None and DEFAULT_ROUTE in routes:
         route_name = DEFAULT_ROUTE
     if route_name is not None and route_name not in routes:
         raise _error(f"unknown --route {route_name!r}; configured: {', '.join(sorted(routes))}")
     engine = args.engine
+    if engine is None and route_name == "kiro" and routes["kiro"].get("engine") == "kiro":
+        engine = "kiro"
     requested_account = getattr(args, "account", None)
     if requested_account and not engine:
         try:
@@ -582,11 +588,13 @@ def resolve_route(args: argparse.Namespace, previous: dict[str, Any] | None) -> 
         variant=args.variant,
         claude_config_dir=args.claude_config_dir,
         account=requested_account,
+        billing_mode=args.billing_mode,
     )
     if engine and route_name:
         # An explicit model, account, or engine that the role does not cover still gets that engine's own defaults.
         normalize_route_engine = getattr(routing, "_normalize_route_engine", lambda val: val)
-        namespace.route = route_name if normalize_route_engine(routes[route_name].get("engine")) == engine else None
+        if engine != "kiro" and normalize_route_engine(routes[route_name].get("engine")) != engine:
+            namespace.route = None
     resolved = runner.resolve_route(namespace)
     if resolved.engine != "opencode" and resolved.variant:
         raise _error("--variant is only valid with --engine opencode")
@@ -601,6 +609,7 @@ def resolve_route(args: argparse.Namespace, previous: dict[str, Any] | None) -> 
 
     return {
         "engine": resolved.engine,
+        **({"kiro_minimum_tier": resolved.kiro_minimum_tier} if resolved.engine == "kiro" else {}),
         "model": resolved.model or runner.preferred_model(resolved.engine),
         "effort": resolved.effort,
         "variant": resolved.variant,
@@ -688,6 +697,10 @@ def decide_transport(
     previous: dict[str, Any] | None,
     route: dict[str, Any] | None = None,
 ) -> str:
+    if engine == "kiro":
+        if args.transport == "native":
+            raise _error("Kiro native handoff is unavailable; use --transport executor")
+        return "executor"
     if previous is not None:
         if args.transport == "native":
             raise _error("a follow-up continues the executor session that answered; it cannot move to native tools")
@@ -1038,6 +1051,14 @@ def consult_command(
         else:
             command.append(f"--print={prompt_path.read_text(encoding='utf-8')}")
         return command
+    if engine == "kiro":
+        return runner.kiro_command(
+            executable,
+            model,
+            effort=effort,
+            session_id=session_id,
+            agent=runner.kiro_reader_agent(reading=reading, web=web),
+        )
     version = executor_version or runner.get_cached_cli_version(executable, runner.executor_environment("opencode"))
     base_model, inline_variant = runner.split_opencode_model("opencode", model)
     assert base_model is not None
@@ -1291,7 +1312,14 @@ def preflight(request: dict[str, Any]) -> tuple[str, str, str, str, dict[str, An
     engine = request["engine"]
     requested_model, inline_variant = runner.split_opencode_model(engine, request["model"])
     executable, version, _available, model, selection, catalog = runner.executor_preflight(
-        engine, requested_model, refresh=request.get("refresh_models", False)
+        engine,
+        requested_model,
+        refresh=request.get("refresh_models", False),
+        **(
+            {"minimum_tier": request.get("kiro_minimum_tier"), "requested_effort": request.get("effort")}
+            if engine == "kiro"
+            else {}
+        ),
     )
     try:
         effort = support.bind_effort(engine, model, request.get("effort"), catalog)
@@ -1441,7 +1469,7 @@ def _perform(
         prompt_path=prompt_path,
         final_output_path=final_output_path,
         log_path=log_path,
-        effort=effort["bound"] if engine in ("codex", "claude") else None,
+        effort=effort["bound"] if engine in ("codex", "claude", "kiro") else None,
         agy_stdin=agy_stdin,
         new_session_id=new_session_id,
         executor_version=version,
@@ -1505,7 +1533,16 @@ def _perform(
         agy_app_data_dir=eff_agy_app_data_dir,
         pinned_account=bool(request.get("explicit_account")),
     )
-    stdin_path: Path | None = prompt_path if engine in ("codex", "claude") else None
+    executor_cwd = workspace
+    if engine == "kiro":
+        executor_cwd = runner.isolate_kiro_reader(
+            environment,
+            workspace,
+            reading=reading,
+            web=bool(request.get("web") or request.get("route") == "web-research"),
+        )
+        result["executor_cwd"] = str(executor_cwd)
+    stdin_path: Path | None = prompt_path if engine in ("codex", "claude", "kiro") else None
     if agy_stdin:
         stdin_path = directory / "agy-input.jsonl"
         stdin_path.write_bytes(runner.agy_stream_input(prompt_path.read_text(encoding="utf-8")))
@@ -1538,7 +1575,7 @@ def _perform(
             )
             process = subprocess.Popen(
                 command,
-                cwd=workspace,
+                cwd=executor_cwd,
                 env=environment,
                 stdin=stdin_handle,
                 stdout=stdout_handle,
@@ -1577,6 +1614,8 @@ def _perform(
     if engine == "codex":
         text = final_output_path.read_text(encoding="utf-8", errors="replace") if final_output_path.exists() else ""
         observed_session = runner.parse_codex_session_id(stdout_text)
+    elif engine == "kiro":
+        text, observed_session, _ = runner.parse_kiro_output(stdout_text)
     elif engine == "opencode":
         text, observed_session = runner.parse_opencode_output(stdout_text)
     elif engine == "claude":
@@ -1588,6 +1627,8 @@ def _perform(
         final_output_path.write_text(text, encoding="utf-8")
     session_id = observed_session or session_id or new_session_id
     provider_error = runner.provider_terminal_error(engine, stdout_text)
+    if engine == "kiro":
+        provider_error = runner.kiro_exit_error(process.returncode, stderr_text) or provider_error
     provider_failed = provider_error is not None or (
         engine in ("agy", "claude") and provider_status not in (None, "success", "unknown")
     )

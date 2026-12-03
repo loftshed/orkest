@@ -608,7 +608,7 @@ describe("ork cleanup (Slice 1D)", () => {
     });
     expect(updated.schema).toBe(POLICY_SCHEMA);
     expect(updated.deny).toEqual(["claude-work"]);
-    expect(updated.allowedHarnesses).toEqual(["codex", "agy", "claude", "opencode"]);
+    expect(updated.allowedHarnesses).toEqual(["codex", "agy", "claude", "opencode", "kiro"]);
 
     // Existing routes key in config.json is preserved
     const savedCfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
@@ -679,7 +679,7 @@ describe("ork cleanup (Slice 1D)", () => {
     expect(cliReset.deny).toEqual([]);
     expect(
       resolveRepoPolicy(repoDir, { configPath: cfgPath, homeDir: fakeHome }).allowedHarnesses,
-    ).toEqual(["codex", "agy", "claude", "opencode"]);
+    ).toEqual(["codex", "agy", "claude", "opencode", "kiro"]);
   });
 });
 

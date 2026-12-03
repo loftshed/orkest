@@ -198,6 +198,11 @@ class SelectLiveModelTests(unittest.TestCase):
                 RUNNER.select_live_model("codex", "gpt:sol", live(CODEX))[1],
                 RUNNER.select_live_model("claude", "claude-opus-5", live(["opus"]))[1],
             }
+            kiro = {
+                "status": "live",
+                "models": [{"id": "example", "composite": False, "rate_unit": "Credit", "rate_multiplier": 1}],
+            }
+            outcomes.add(RUNNER.select_live_model("kiro", None, kiro)[1])
             with mock.patch.object(RUNNER, "preferred_model", return_value="gpt-6-sol"):
                 outcomes.add(RUNNER.select_live_model("codex", None, live(CODEX))[1])
         self.assertEqual(outcomes, set(RUNNER.MODEL_PREFLIGHT))

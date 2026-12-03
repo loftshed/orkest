@@ -1,0 +1,1 @@
+{"type":"runError","data":{"sessionId":"sess_a38b7056-80f7-4a1a-9612-d076e15da49d","stage":"init","message":"these servers failed to start: orkest-probe: spawn /nonexistent-orkest-probe ENOENT (--require-mcp-startup enabled)"}}

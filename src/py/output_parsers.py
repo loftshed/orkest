@@ -291,6 +291,8 @@ def provider_terminal_error(engine: str, text: str) -> str | None:
         return codex_terminal_error(text)
     if engine == "opencode":
         return opencode_terminal_error(text)
+    if engine == "kiro":
+        return parse_kiro_output(text)[2]
     return None
 
 
@@ -354,6 +356,47 @@ def parse_event_errors(stdout: str) -> list[str]:
                 messages.append(message.strip())
                 break
     return messages
+
+
+def parse_kiro_output(stdout: str) -> tuple[str, str | None, str | None]:
+    chunks: list[str] = []
+    final_text: str | None = None
+    session_id: str | None = None
+    error: str | None = None
+    for event in parse_jsonl_events(stdout):
+        data = event.get("data")
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data.get("sessionId"), str):
+            session_id = data["sessionId"]
+        kind = event.get("type")
+        if kind == "sessionUpdate":
+            update = data.get("update")
+            if isinstance(update, dict) and update.get("sessionUpdate") == "agent_message_chunk":
+                content = update.get("content")
+                if isinstance(content, dict) and isinstance(content.get("text"), str):
+                    chunks.append(content["text"])
+        elif kind == "runFinished":
+            if isinstance(data.get("finalText"), str) and not data.get("finalTextTruncated"):
+                final_text = data["finalText"]
+            if data.get("status") != "success":
+                detail = data.get("message") or data.get("stopReason") or data.get("status")
+                error = error or f"Kiro run ended: {detail}"
+        elif kind == "runError":
+            detail = data.get("message") or data.get("error")
+            if isinstance(detail, dict):
+                detail = detail.get("message")
+            if isinstance(detail, str):
+                error = detail
+    return final_text if final_text is not None else "".join(chunks), session_id, error
+
+
+def kiro_exit_error(code: int | None, stderr: str) -> str | None:
+    failures = {3: "Kiro MCP servers failed to start", 4: "Kiro V3 session mode is unavailable"}
+    if code not in failures:
+        return None
+    message = stderr.strip()
+    return f"{failures[code]}: {message}" if message else failures[code]
 
 
 def parse_opencode_output(stdout: str) -> tuple[str, str | None]:

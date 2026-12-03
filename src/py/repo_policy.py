@@ -17,7 +17,7 @@ from typing import Any
 import runtime_paths
 
 POLICY_SCHEMA = "ork.policy.v1"
-CANONICAL_HARNESSES = ("codex", "agy", "claude", "opencode")
+CANONICAL_HARNESSES = ("codex", "agy", "claude", "opencode", "kiro")
 _CANONICAL_HARNESS_SET = frozenset(CANONICAL_HARNESSES)
 TRANSPORT_BILLING_WORDS = frozenset({"subscription", "api", "unknown", "oauth"})
 DENY_KEYS = ("deny", "denied", "denied_harnesses", "deniedHarnesses", "denied_engines")
@@ -33,6 +33,8 @@ TOKEN_ALIASES = {
     "agy": "agy",
     "gemini": "agy",
     "antigravity": "agy",
+    "kiro": "kiro",
+    "kiro-cli": "kiro",
     "opencode": "opencode",
     "openrouter": "opencode",
     "claude": "claude",
@@ -626,6 +628,8 @@ def _classify_provider_family(provider: str | None) -> str:
     text = str(provider or "").strip().lower()
     if not text:
         return ""
+    if text in ("kiro", "kiro-cli"):
+        return "kiro"
     if "opencode" in text or "openrouter" in text:
         return "opencode"
     if "codex" in text or "openai" in text or "chatgpt" in text:
@@ -665,7 +669,7 @@ def _resolve_account_dir_path(raw_value: Any, base_home: Path, home_dir: Path) -
 
 
 _SINGLE_WORD_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_RESERVED_ROUTE_ALIAS_NAMES = frozenset({"claude", "codex", "agy", "gemini", "opencode", "antigravity", "all"})
+_RESERVED_ROUTE_ALIAS_NAMES = frozenset({"claude", "codex", "agy", "gemini", "opencode", "kiro", "antigravity", "all"})
 
 
 def _get_account_aliases(account: Mapping[str, Any]) -> list[str]:
@@ -1102,7 +1106,7 @@ def _collect_effective_tags(
 
     if eng_norm == "claude-work":
         result.add("work")
-    elif eng_norm == "claude-personal":
+    elif eng_norm in ("claude-personal", "kiro"):
         result.add("personal")
     elif eng_norm.startswith(("tag:", "category:")):
         tag = eng_norm.split(":", 1)[1]
