@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.103.0
+
+- feat(kiro): install skills and wire the Kiro mailbox (#298)
+- feat(kiro): run headless Kiro V3 tasks and consultations (#293)
+- fix(claude): preserve Remote Control prompts and default titles (#292)
+- feat(opencode): show status before mailbox registration (#291)
+- fix(monitor): clarify quota pacing and reset history (#290)
+
 ## 0.102.1
 
 - fix(antigravity): keep idle Orchestrators reachable in their launch project (#288)
