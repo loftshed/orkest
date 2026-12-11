@@ -886,6 +886,21 @@ class MailboxTests(unittest.TestCase):
         payload = {"hook_event_name": event, "session_id": session, "cwd": str(self.repository), **extra}
         return run_mailbox_hook(payload, harness="claude", base=self.base, pid=os.getpid())
 
+    def test_claude_model_switch_updates_peer_without_changing_turn_state(self):
+        session = self.claude["session"]
+        self.lifecycle(session, "UserPromptSubmit", model="claude-opus-5-5", effort="high")
+        before = MAILBOX.load(MAILBOX.peer_path(self.base, session))
+        self.lifecycle(
+            session, "PostModelSwitch", source="command", to_model="claude-sonnet-5", requested_model="sonnet"
+        )
+        after = MAILBOX.load(MAILBOX.peer_path(self.base, session))
+        self.assertEqual(
+            (after["model"], after["sessionModel"], after["state"]), ("claude-sonnet-5", "claude-sonnet-5", "busy")
+        )
+        self.assertIn("-sonnet-5-", after["name"])
+        self.assertEqual(after["person"], before["person"])
+        self.assertEqual(MAILBOX.resolve(self.base, before["name"], sender=self.codex)["session"], session)
+
     def test_claude_remote_control_titles_follow_orkest_session_names(self):
         with mock.patch.dict(os.environ, {"ORKEST_TERMINAL_HARNESS": "claude"}):
             titles = []
@@ -903,6 +918,21 @@ class MailboxTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ORKEST_TERMINAL_HARNESS": ""}):
             raw = self.lifecycle("claude-raw-33", "SessionStart", source="startup")
             self.assertNotIn("sessionTitle", raw["hookSpecificOutput"])
+
+    def test_claude_model_switch_refreshes_the_orkest_title_on_the_next_prompt(self):
+        with mock.patch.dict(os.environ, {"ORKEST_TERMINAL_HARNESS": "claude"}):
+            session = self.claude["session"]
+            start = self.lifecycle(session, "SessionStart", source="startup", model="claude-opus-5-5")
+            title = start["hookSpecificOutput"]["sessionTitle"]
+            self.lifecycle(session, "PostModelSwitch", source="command", to_model="claude-sonnet-5")
+
+            custom = self.lifecycle(session, "UserPromptSubmit", session_title="My project")
+            self.assertNotIn("sessionTitle", (custom or {}).get("hookSpecificOutput", {}))
+            refresh = self.lifecycle(session, "UserPromptSubmit", session_title=title)
+            refreshed_title = refresh["hookSpecificOutput"]["sessionTitle"]
+            self.assertIn("-sonnet-5-", refreshed_title)
+            current = self.lifecycle(session, "UserPromptSubmit", session_title=refreshed_title)
+            self.assertNotIn("sessionTitle", (current or {}).get("hookSpecificOutput", {}))
 
     def test_a_session_that_ends_unread_tells_its_senders(self):
         sent = MAILBOX.send(self.base, sender=self.codex, to=self.claude["name"], text="Can you check the parser?")

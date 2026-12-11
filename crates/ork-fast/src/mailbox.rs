@@ -506,6 +506,43 @@ fn run_on_base(
     });
 
     match event.as_str() {
+        "PostModelSwitch" if harness == "claude" => {
+            let Some(model) = mailbox_transcript::clean_model_value(payload.get("to_model")) else {
+                return Ok(());
+            };
+            let Some(peer) = resolved_canonical.as_ref() else {
+                return Ok(());
+            };
+            if paths::is_truthy_json(&peer["isSubagent"])
+                || paths::is_truthy_json(&peer["delegatedRun"])
+                || identity::is_run_peer(Some(peer))
+            {
+                return Ok(());
+            }
+            // A selection change is not a turn boundary. Preserve state and
+            // execution metadata while updating the selected model and routing name.
+            if identity::register_peer(
+                &base,
+                identity::RegisterArgs {
+                    session: &session,
+                    harness: &harness,
+                    session_model: Some(&model),
+                    model_source: "runtime",
+                    ..Default::default()
+                },
+            )
+            .is_some()
+            {
+                terminal::bind_terminal(
+                    &base,
+                    session,
+                    Some(&harness),
+                    &json!({"model": model}),
+                    true,
+                );
+            }
+            return Ok(());
+        }
         "SessionEnd" => {
             let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
             if reason == "clear"
@@ -1501,21 +1538,34 @@ fn run_on_base(
         }
         return Ok(());
     }
-    if !context.is_empty() {
-        let mut output = json!({"hookEventName": event, "additionalContext": context});
-        if harness == "claude"
-            && event == "SessionStart"
-            && matches!(
-                payload.get("source").and_then(Value::as_str),
-                Some("startup" | "resume" | "fork")
-            )
-            && payload
-                .get("session_title")
-                .and_then(Value::as_str)
-                .is_none()
-            && env::var("ORKEST_TERMINAL_HARNESS").as_deref() == Ok("claude")
-            && is_eligible_for_name_announcement(&me)
-        {
+    let title = payload.get("session_title").and_then(Value::as_str);
+    let refresh_title = harness == "claude"
+        && env::var("ORKEST_TERMINAL_HARNESS").as_deref() == Ok("claude")
+        && is_eligible_for_name_announcement(&me)
+        && match event.as_str() {
+            "SessionStart" => {
+                title.is_none()
+                    && matches!(
+                        payload.get("source").and_then(Value::as_str),
+                        Some("startup" | "resume" | "fork")
+                    )
+            }
+            // Claude accepts title changes at prompt submission. Refresh a title
+            // that equals this session's previous routing name.
+            "UserPromptSubmit" => title.is_some_and(|old| {
+                old != me_name
+                    && me["aliases"].as_array().is_some_and(|aliases| {
+                        aliases.iter().any(|alias| alias.as_str() == Some(old))
+                    })
+            }),
+            _ => false,
+        };
+    if !context.is_empty() || refresh_title {
+        let mut output = json!({"hookEventName": event});
+        if !context.is_empty() {
+            output["additionalContext"] = json!(context);
+        }
+        if refresh_title {
             output["sessionTitle"] = json!(me_name);
         }
         let _ = writeln!(out_stream, "{}", json!({"hookSpecificOutput": output}));
