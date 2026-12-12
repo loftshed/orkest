@@ -1,36 +1,32 @@
 # monitor
 
-How much subscription quota is left on every AI account on this machine, and where to spend it next.
+Remaining AI subscription quota and credit balances, with routing suggestions for subscription pools.
 
-It reads the rate-limit windows of each account (Claude Code, Codex/ChatGPT, Antigravity/Gemini), keeps them in a shared cache, and shows them three ways:
+Monitor keeps Claude Code, Codex, Antigravity, Kiro and OpenRouter readings in a shared cache.
 
-- **CLI / TUI**: `monitor` for a table, `monitor watch` for a live full-screen view.
+- **CLI / TUI** uses a compact report by default. Run `monitor show --details` for reset history and routing suggestions, or press `d` in `monitor watch`.
+- **KDE Plasma** uses a single panel icon with quota on hover. Click for the account list, then select an account to expand its limits or credits. The popup also offers a panel numbers mode.
+- **Agent bars** show `7d 42%` for the matched account and model's seven-day window. Kiro and OpenCode show Kiro credits and the OpenRouter wallet in their own units. A tilde marks a failed refresh or a rollover awaiting confirmation. A dash means the reading is unavailable.
 - **macOS menu bar app**: one pill per provider: `[CW ☠3h]  [CP 98·75 3d]  [CX 45 5d]  [AG G 76·3 2h │ C 100·27 1d⏳]`. Each pool shows its 5-hour % left (if it has a 5-hour limit), then its weekly % left followed by the time until the weekly rollover (`3d` rounded to the nearest day, or `2h` once under a day). A pool whose week is used up shows ☠ and the time until it is back; a pool near its rollover with capacity left shows its time in orange with ⏳. Antigravity has two pools, Gemini (G) and Claude & GPT-OSS (C). Numbers are coloured by how much is left; the dropdown has details, reset times and a ranking, and each account and the ranking collapse to one line with their ▾/▸ toggle (remembered across launches). **Double-click** the item (or choose **Menu Bar Style** in the dropdown) to cycle between **Full Pills**, **Compact Weekly Numbers** (`CW 44 CP 90 CX 35 AG 53·100`), and **Icon Only** (a small status icon with no persistent numbers — hover over it to see your remaining quota and top recommendation). A single click opens the dropdown a moment later; right-click opens it at once.
 - **MCP server**: `get_usage` and `recommend` tools, so agents can check quota before choosing where to run work.
 
 When ChatGPT's weekly allowance is exhausted, its full pill shows the remaining credit balance with a coin, still followed by the time until the included week is back, such as `CX 62,261.91 🪙 2d`; the compact pill shows the balance alone. The dropdown uses the coin too; the terminal view and MCP usage report label credits as `cr`. A zero balance means no credits remain; `∞` means unlimited credits. If the balance is unavailable, the pill keeps the exhausted-week symbol. Percentages resume once a provider refresh confirms the refill and the balance leaves the pill; the expanded dropdown, terminal view and MCP usage report list it whenever it is known. In the ranking, a Codex pool with credits is **on credits** rather than blocked: it can still take work, metered against the balance, and ranks after every pool with free quota.
 
-```text
- Claude · personal  subscription
-   5-hour                 ██████████████ 100% left   not started
-   weekly                 ████████████▌·  89% left   resets Mon 4:59 PM (in 3d 4h)
-
- Where to spend next  (pts = weekly % left minus what even use would leave)
-  1  Claude · personal · all models      +44 pts   under-used, spend freely       CLAUDE_CONFIG_DIR=~/.claude-personal claude
-  2  Antigravity · Claude & GPT           +9 pts   on pace                        agy --model …
-  4  Codex · ChatGPT                     −19 pts   using faster than even pace    codex
-  ✗  Claude · work · all models                    out until 9:00 PM today        claude
-```
-
 ## How it reads quota
 
-Each provider's own CLI reports its limits, so monitor never reads, copies or stores a credential:
+The subscription CLIs handle their own logins.
 
 | Provider                                       | Source                                                                                                   | Cost           |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------- | -------------- |
 | Claude Code (any number of profiles)           | `claude -p /usage` with `CLAUDE_CONFIG_DIR` per profile, run without MCP servers, hooks or session files | 0 tokens, ~2 s |
 | Codex / ChatGPT                                | `codex app-server` JSON-RPC `account/rateLimits/read`                                                    | 0 tokens, ~1 s |
 | Antigravity (Gemini, plus its Claude/GPT pool) | `agy -p /usage --output-format json`                                                                     | 0 tokens, ~4 s |
+| Kiro                                           | Kiro CLI V3 ACP account usage using the existing Kiro login                                              | Account read   |
+| OpenCode · OpenRouter                          | OpenRouter wallet balance from `GET /api/v1/credits`                                                     | Account read   |
+
+Monitor shows Kiro's remaining monthly plan, bonus, and add-on credits together, with the plan's reset date next to the balance. The detailed view itemizes credits and expiry. Kiro's credits and OpenRouter's wallet balance have no corresponding seven-day percentage. [Kiro billing](https://kiro.dev/docs/billing/overages/)
+
+OpenRouter uses the saved OpenRouter API credential in OpenCode when available, then the `OPENROUTER_API_KEY` environment variable. If that credential cannot read the wallet, set the account's `keyEnv` to the name of an environment variable holding a key with credit access, such as `OPENROUTER_MANAGEMENT_KEY`. Keep the key value out of Monitor's config. Monitor sends it only to OpenRouter and keeps it out of the snapshot. [OpenRouter credit endpoint](https://openrouter.ai/docs/api/api-reference/credits/get-credits)
 
 Providers are queried in parallel. Results are cached in `~/.cache/monitor/snapshot.json` (default max age 180 s) behind a lock, so the menu bar, TUI and MCP server never query twice at once. If a refresh fails, the last good reading is kept and marked stale. A passed reset time is marked as awaiting a provider refresh; the last measured allowance stays visible until the provider confirms a refill.
 
@@ -38,7 +34,7 @@ The default Claude profile must run with `CLAUDE_CONFIG_DIR` **unset**: Claude C
 
 ## Resets and rollover dates
 
-The dropdown, terminal report and MCP usage view show changes observed before a weekly deadline. When the deadline moves, history shows both calendar dates and the change in remaining allowance. For Codex, it also shows the available banked-reset count before and after the change when both readings include it. Run `monitor show` to see these dates in local time. The current window row gives the latest scheduled refill. An earlier refill can occur while allowance remains. History retains up to 20 observations for 30 days. Identifying who triggered a reset requires separate evidence.
+The dropdown, detailed terminal report and MCP usage view show changes observed before a weekly deadline. When the deadline moves, history shows both calendar dates and the change in remaining allowance. For Codex, it also shows the available banked-reset count before and after the change when both readings include it. Run `monitor show --details` to see these dates in local time. The current window row gives the latest scheduled refill. An earlier refill can occur while allowance remains. History retains up to 20 observations for 30 days. Identifying who triggered a reset requires separate evidence.
 
 [Codex resets can replace the weekly schedule](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex). A full unused window may move when use starts. Codex also reports available banked resets, and sometimes their expiry dates. These are separate from the weekly rollover and from paid usage credits. Missing bank details mean unknown, not zero. Monitor only reads them; it never redeems or purchases a reset.
 
@@ -144,15 +140,15 @@ sh adapters/linux/install.sh
 Open **Add Widgets**, search for **Monitor**, and place it on your panel or desktop.
 It works under Wayland and X11, refreshes every two minutes using the shared cache,
 can switch between panel numbers and an icon-only button (with hover quota details),
-and opens a popup with quota bars, reset times, credit balances and a refresh button.
+and opens a compact account list with expandable quota, reset times, credit balances and a refresh button.
 Previous widget installations are moved to backups. The existing menu bar app is macOS-only.
 
 Claude's session cost summary is not proof of API billing. If `/usage` returns costs
 instead of quota windows, the widget reports usage as unavailable rather than guessing.
 
 ```text
-monitor [show]             table of every window plus where to spend next
-monitor watch              live view (r = refresh now, q = quit)
+monitor [show]             compact quota overview (add --details for the full report)
+monitor watch              live view (d = details, r = refresh, q = quit)
 monitor json               machine-readable snapshot, schema "monitor.snapshot.v1"
 monitor line               one line for tmux or a status line: "Claude 5h 18% (↻3:10pm) · wk 42% (↻Thu 9:00am) · data 0m"
                            [--width N] switches to the terse "CL 18·42 2d · data 0m" when the labeled line is wider
@@ -170,7 +166,8 @@ monitor mcp-install        register the MCP server in Claude, Codex, agy, Gemini
 
 | Field                          | Meaning                                                                                                                                                             |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `accounts[].provider`          | `claude`, `codex` or `antigravity`                                                                                                                                  |
+| `accounts[].provider`          | `claude`, `codex`, `antigravity`, `kiro` or `openrouter`                                                                                                            |
+| `accounts[].keyEnv`            | OpenRouter only. Name of the environment variable holding the key for this wallet.                                                                                  |
 | `accounts[].configDir`         | Claude only: the profile's `CLAUDE_CONFIG_DIR`. Omit for the default profile.                                                                                       |
 | `accounts[].short`             | Menu bar and `line` abbreviation                                                                                                                                    |
 | `accounts[].billing`           | `work` or `personal`. orchestrate treats `personal` accounts as `personal_subscription` and only routes to them when the user authorizes personal quota             |

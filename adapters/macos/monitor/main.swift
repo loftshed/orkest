@@ -84,7 +84,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let raw = UserDefaults.standard.string(forKey: "barStyle"), let style = BarStyle(rawValue: raw) {
             return style
         }
-        return UserDefaults.standard.bool(forKey: "compactBar") ? .compact : .full
+        if UserDefaults.standard.object(forKey: "compactBar") != nil {
+            return UserDefaults.standard.bool(forKey: "compactBar") ? .compact : .full
+        }
+        return .compact
     }()
     private var pendingMenuOpen: DispatchWorkItem?
     private var sections: [String: (row: DisclosureRow, item: NSMenuItem, label: NSAttributedString, summary: NSAttributedString, children: [NSMenuItem])] = [:]
@@ -775,7 +778,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The balance is detail: shown whenever it is known, while the pills only switch to it once the week is used up.
             if let credits = account["credits"] as? [String: Any], let balance = credits["text"] as? String {
                 let reading = CreditReading(text: balance, level: credits["level"] as? String ?? "out")
-                rows.append(infoItem(text("  " + pad("Credit balance", 20) + reading.coinText + " left", mono, color(for: reading.level))))
+                let reset = (credits["resetDate"] as? String).map { " · plan resets " + $0 } ?? ""
+                rows.append(infoItem(text("  " + pad("Credit balance", 20) + reading.coinText + " left" + reset, mono, color(for: reading.level))))
+                if account["provider"] as? String == "kiro" {
+                    for note in account["notes"] as? [String] ?? [] {
+                        rows.append(infoItem(text("  " + note, mono, .secondaryLabelColor)))
+                    }
+                }
             }
             if let bank = account["resetCredits"] as? [String: Any], let count = bank["availableCount"] as? Int, count > 0 {
                 let stale = (account["ok"] as? Bool) == false ? " (last reported)" : ""

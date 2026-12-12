@@ -24,6 +24,7 @@ test("detectConfig finds the default and extra Claude profiles plus installed CL
     ["claude-personal", "CP", "~/.claude-personal"],
     ["codex", "CX", null],
     ["antigravity", "AG", null],
+    ["kiro", "KI", null],
   ]);
   expect(config.env).toStrictEqual({ NODE_EXTRA_CA_CERTS: "~/corp.pem" });
 });
@@ -65,6 +66,7 @@ test("detectConfig discovers multi-account claude, codex, and antigravity dirs w
       "antigravity",
       "antigravity-client",
       "antigravity-work",
+      "kiro",
     ]);
     for (const acct of config.accounts) {
       expect(acct.billing).toBeUndefined();
@@ -81,4 +83,16 @@ test("detectConfig discovers multi-account claude, codex, and antigravity dirs w
   } finally {
     rmSync(multiHome, { recursive: true, force: true });
   }
+});
+
+test("detectConfig includes OpenCode's OpenRouter wallet without writing its credential", () => {
+  const data = path.join(home, "xdg");
+  mkdirSync(path.join(data, "opencode"), { recursive: true });
+  writeFileSync(
+    path.join(data, "opencode", "auth.json"),
+    JSON.stringify({ openrouter: { type: "api", key: "test-wallet-key" } }),
+  );
+  const config = detectConfig({ home, binaries: () => false, env: { XDG_DATA_HOME: data } });
+  expect(config.accounts.map((a) => a.id)).toStrictEqual(["openrouter"]);
+  expect(JSON.stringify(config)).not.toContain("test-wallet-key");
 });

@@ -147,7 +147,7 @@ class StatuslineProviderTests(unittest.TestCase):
         repo = self.home.name
         self.assertEqual(
             bar,
-            f"snorfle | gpt-5.5 / high | repo : {repo} | stage : working | goal : Ship labels | task : Verify patch",
+            f"snorfle | 7d — | gpt-5.5 / high | repo : {repo} | stage : working | goal : Ship labels | task : Verify patch",
         )
         swatch = tree["children"][0]
         self.assertRegex(swatch["props"]["background"], r"^#[0-9a-f]{6}$")

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::identity;
 use crate::paths;
+use crate::quota_line;
 use crate::rooms_work;
 use crate::sha256;
 use crate::sqlite;
@@ -238,6 +239,12 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
             .to_string()
     };
 
+    let usage = get_str("usage");
+    let usage_width = if line != 2 && !usage.is_empty() && display_width(&usage) + 15 <= width {
+        display_width(&usage) + display_width(" | ")
+    } else {
+        0
+    };
     let (keys, minima_limits, fixed_len): (Vec<&str>, Vec<usize>, usize) = if line == 1 {
         (
             vec!["name", "model", "effort", "repo"],
@@ -278,13 +285,14 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
         };
         if display_width(&detail)
             + fixed_len
+            + usage_width
             + values.iter().map(|v| display_width(v)).sum::<usize>()
             <= width
         {
             executor_detail = detail;
         }
     }
-    let fixed_len = fixed_len + display_width(&executor_detail);
+    let fixed_len = fixed_len + display_width(&executor_detail) + usage_width;
     let mut sizes: Vec<usize> = values.iter().map(|v| display_width(v)).collect();
     let minima: Vec<usize> = sizes
         .iter()
@@ -328,6 +336,10 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
         let effort = shorten(&values[2], sizes[2]);
         let repo = shorten(&values[3], sizes[3]);
         parts.push(("name".to_string(), name));
+        if usage_width > 0 {
+            parts.push(("separator".to_string(), " | ".to_string()));
+            parts.push(("usage".to_string(), usage));
+        }
         parts.push(("separator".to_string(), " | ".to_string()));
         parts.push(("model".to_string(), model));
         parts.push(("separator".to_string(), " / ".to_string()));
@@ -370,7 +382,10 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
 
 /// Whether a `line_parts` key renders bold in every bar renderer.
 pub(crate) fn part_bold(key: &str) -> bool {
-    matches!(key, "name" | "model" | "effort" | "repo" | "stage" | "task")
+    matches!(
+        key,
+        "name" | "model" | "effort" | "repo" | "stage" | "task" | "usage"
+    )
 }
 
 /// The xterm-256 foreground of a `line_parts` key; `None` keeps the terminal default.
@@ -379,6 +394,7 @@ pub(crate) fn part_color(key: &str, name_color: u32, stage: &str, health: &str) 
         "name" => Some(name_color),
         "model" => Some(117),
         "effort" => Some(180),
+        "usage" => Some(150),
         "separator" => Some(245),
         "stage" => stage_color(stage, health),
         _ => None,
@@ -758,11 +774,15 @@ pub(crate) fn peer_identity_item(
     let (norm_model, norm_effort) = normalize_model_and_effort(&raw_model, &raw_effort);
     let digest = sha256::sha256_digest(session.as_bytes());
     let color_num = COLORS[(digest[0] as usize) % COLORS.len()];
-    let display_name = short_display_name(
-        name,
-        peer.get("person").and_then(Value::as_str),
-        Some(&repo),
-    );
+    let display_name = if peer["harness"] == "kiro" {
+        name.to_string()
+    } else {
+        short_display_name(
+            name,
+            peer.get("person").and_then(Value::as_str),
+            Some(&repo),
+        )
+    };
     let reported_at = progress
         .as_ref()
         .map_or(Value::Null, |p| Value::String(p.updated_at.clone()));
@@ -782,6 +802,9 @@ pub(crate) fn peer_identity_item(
         "statusHealth": health,
         "reportedAt": reported_at,
     });
+    if let Some(usage) = quota_line::agent_badge(peer, &raw_model) {
+        obj["usage"] = Value::String(usage);
+    }
     if let Some(selection) = selected.filter(|s| s["planner"].is_string()) {
         obj["planner"] = selection["planner"].clone();
         obj["executor"] = selection["executor"].clone();
@@ -876,9 +899,12 @@ pub fn run(args: &[String], fallback_script: Option<&Path>) -> io::Result<()> {
             }
             "--harness" => {
                 let val = take_val(&mut idx);
-                if !matches!(val.as_str(), "claude" | "codex" | "gemini" | "opencode") {
+                if !matches!(
+                    val.as_str(),
+                    "claude" | "codex" | "gemini" | "opencode" | "kiro"
+                ) {
                     cli_error(&format!(
-                        "--harness: invalid choice '{val}' (choose from claude, codex, gemini, opencode)"
+                        "--harness: invalid choice '{val}' (choose from claude, codex, gemini, opencode, kiro)"
                     ));
                 }
                 harness_opt = Some(val);
