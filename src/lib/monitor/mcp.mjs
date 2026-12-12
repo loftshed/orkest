@@ -6,6 +6,7 @@ import { getAccounts } from "./store.mjs";
 import { VERSION } from "./version.mjs";
 
 const INSTRUCTIONS = `Subscription quota across local AI accounts (Claude, Codex, Antigravity/Gemini) for routing work.
+Kiro account credits and OpenCode's OpenRouter wallet are reported as balances without weekly percentages.
 Reset history and banked reset expiry are separate from weekly rollovers. Announcements have unverified eligibility and never change pacing. A passed cached reset needs a provider refresh to confirm a refill.
 Percentages are per-account allowances. surplusPts = weekly % left minus even-pace remainder; positive is under-used capacity lost at reset.
 Prefer expiring pools (near weekly rollover) and larger tasks there; pools <10% usable now fit small tasks only.
@@ -16,7 +17,7 @@ const TOOLS = [
   {
     name: "get_usage",
     description:
-      "Remaining quota for configured AI accounts (5h, weekly, per-model windows with % left and reset time) and ranked pools. Cached; set refresh=true to re-query (~5s).",
+      "Remaining quota (5h, weekly and per-model windows), credit balances and ranked pools. Cached; set refresh=true to re-query.",
     inputSchema: {
       type: "object",
       properties: {
@@ -62,8 +63,10 @@ function summarizeUsage(view) {
       })
       .join(", ");
     const problem = a.error ? ` [refresh failed: ${a.error}]` : "";
-    const balance = a.credits ? `, ${a.credits.text} credits` : "";
-    return `- ${a.label}: ${windows || "no data"}${balance}${problem}`;
+    const balance = a.credits
+      ? `${a.credits.text} left${a.credits.resetDate ? ` (plan resets ${a.credits.resetDate})` : ""}`
+      : "";
+    return `- ${a.label}: ${[windows, balance].filter(Boolean).join(", ") || "no data"}${problem}`;
   });
   return lines.join("\n");
 }
@@ -96,7 +99,14 @@ function compactView(view) {
         resetAnnouncements: a.resetAnnouncements,
         announcementPolicy: "Eligibility unverified; never used for pacing",
       }),
-      ...(a.credits && { credits: { text: a.credits.text, unlimited: a.credits.unlimited } }),
+      ...(a.credits && {
+        credits: {
+          text: a.credits.text,
+          unlimited: a.credits.unlimited,
+          ...(a.credits.unit && { unit: a.credits.unit }),
+          ...(a.credits.resetDate && { resetDate: a.credits.resetDate }),
+        },
+      }),
       windows: a.windows.map((w) => ({
         label: w.label,
         remainingPct: Math.round(w.remainingPct),

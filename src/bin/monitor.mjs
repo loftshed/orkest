@@ -6,7 +6,13 @@ import { expandHome } from "../lib/monitor/exec.mjs";
 import { detectConfig } from "../lib/monitor/init.mjs";
 import { serveMcp, summarizeLanes } from "../lib/monitor/mcp.mjs";
 import { registerMcp } from "../lib/monitor/register.mjs";
-import { jsonView, renderLine, renderReport, shouldUseColor } from "../lib/monitor/render.mjs";
+import {
+  jsonView,
+  renderCompactReport,
+  renderLine,
+  renderReport,
+  shouldUseColor,
+} from "../lib/monitor/render.mjs";
 import {
   CACHE_DIR,
   CONFIG_PATH,
@@ -16,11 +22,11 @@ import {
 } from "../lib/monitor/store.mjs";
 import { VERSION } from "../lib/monitor/version.mjs";
 
-const HELP = `monitor: remaining quota across your Claude, Codex and Antigravity accounts
+const HELP = `monitor: remaining quota and balances across your AI accounts
 
 Usage:
-  monitor [show]             table of every window plus where to spend next
-  monitor watch              live full-screen view (r = refresh now, q = quit)
+  monitor [show]             compact quota and balance overview
+  monitor watch              live view (d = details, r = refresh, q = quit)
   monitor json               machine-readable snapshot (used by the menu bar app)
   monitor line               one-line summary for tmux or a status line: each window named,
                              its reset time and the data age [--width N]
@@ -40,6 +46,7 @@ Options:
   --interval <seconds>       watch: how often to re-query providers (default 120)
   --family <name>            recommend: claude, gpt or gemini
   --width <columns>          line: use the terse form when the labeled one is wider
+  --details                  show and watch: include reset history and routing recommendations
   --no-color                 plain output
 `;
 
@@ -59,6 +66,7 @@ try {
       force: { type: "boolean" },
       version: { type: "boolean", short: "v" },
       "no-color": { type: "boolean" },
+      details: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -85,7 +93,8 @@ const color = !values["no-color"] && shouldUseColor();
 
 async function show() {
   const accounts = await getAccounts({ force: values.refresh, maxAgeSeconds });
-  console.log(renderReport(accounts, { color }));
+  const render = values.details ? renderReport : renderCompactReport;
+  console.log(render(accounts, { color, width: process.stdout.columns }));
 }
 
 async function recommend() {
@@ -106,12 +115,14 @@ async function watch() {
   const out = process.stdout;
   let accounts = null;
   let isRefreshing = false;
+  let details = values.details;
   let timer;
   const draw = () => {
     if (!accounts) return;
-    const footer = `r refresh · q quit · re-queries every ${interval}s · ${new Date().toLocaleTimeString()}`;
+    const footer = `d ${details ? "compact" : "details"} · r refresh · q quit`;
+    const render = details ? renderReport : renderCompactReport;
     out.write(
-      `\u{1B}[H\u{1B}[2J${renderReport(accounts, { color, refreshing: isRefreshing, footer })}\n`,
+      `\u{1B}[H\u{1B}[2J${render(accounts, { color, refreshing: isRefreshing, footer, width: out.columns })}\n`,
     );
   };
   const refresh = async (isForced = false) => {
@@ -141,7 +152,13 @@ async function watch() {
     process.stdin.on("data", (chunk) => {
       for (const k of chunk.toString()) {
         if (k === "q" || k === "\u{3}") return quit(`key ${JSON.stringify(k)}`);
-        if (k === "r") refresh(true);
+        if (k === "r") {
+          refresh(true);
+          continue;
+        }
+        if (k !== "d") continue;
+        details = !details;
+        draw();
       }
     });
   }

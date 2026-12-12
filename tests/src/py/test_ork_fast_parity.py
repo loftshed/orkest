@@ -293,7 +293,7 @@ class TestOrkFastIntegration(unittest.TestCase):
                     "updatedAt": stamp,
                 }
                 (mailbox_root / "progress" / f"{s_key}.json").write_text(json.dumps(progress_record), encoding="utf-8")
-                stdin_payload = {"session_id": session_id, "terminal_width": 110}
+                stdin_payload = {"session_id": session_id, "terminal_width": 126}
 
                 json_proc = ORK_FAST.run_statusline(
                     "--harness", "claude", "--json", stdin_data=stdin_payload, env=self.env, check=True

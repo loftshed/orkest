@@ -7,10 +7,13 @@
 //! pools whose expiring quota a lead spends to zero instead of handing off early.
 
 use std::env;
+use std::fs::{self, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -299,6 +302,15 @@ fn credit_text(credits: &Value) -> Option<String> {
         return Some("∞ cr".to_string());
     }
     let balance = number(credits.get("balance"))?;
+    if credits["unit"] == "USD" {
+        return Some(if balance > 0.0 && balance < 0.01 {
+            "<$0.01".to_string()
+        } else if balance < 0.0 {
+            format!("-${:.2}", -balance)
+        } else {
+            format!("${balance:.2}")
+        });
+    }
     if balance > 0.0 && balance < 0.01 {
         return Some("<0.01 cr".to_string());
     }
@@ -333,6 +345,11 @@ fn account_text(label: &str, account: &Value, now: i64) -> String {
         ""
     };
     let all = windows(account, now);
+    if matches!(account["provider"].as_str(), Some("kiro" | "openrouter"))
+        && let Some(credits) = credit_text(&account["credits"])
+    {
+        return format!("{label} {credits}{failed}");
+    }
     let pools = if all.is_empty() {
         Vec::new()
     } else {
@@ -537,10 +554,41 @@ fn monitor_binary() -> PathBuf {
 
 /// Starts `monitor line` detached so the next turn reads fresh data; never waits for it.
 fn start_background_refresh(cache: &Path) {
-    let isolated = env::var_os("PYTEST_CURRENT_TEST").is_some_and(|v| !v.is_empty())
+    let isolated = cfg!(test)
+        || env::var_os("PYTEST_CURRENT_TEST").is_some_and(|v| !v.is_empty())
         || env::var("ORKEST_TEST_MODE").as_deref() == Ok("1");
     // A refresh already holds monitor's lock; a second one would only wait for it.
     if isolated || cache.join("refresh.lock").exists() {
+        return;
+    }
+    if fs::create_dir_all(cache).is_err() {
+        return;
+    }
+    let gate = cache.join("statusline-refresh");
+    let Ok(file) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(gate)
+    else {
+        return;
+    };
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+        || file.metadata().is_ok_and(|metadata| {
+            !metadata.is_file()
+                || (metadata.len() > 0
+                    && metadata
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age < Duration::from_secs(60)))
+        })
+    {
+        return;
+    }
+    if file.set_len(1).is_err() || file.set_modified(SystemTime::now()).is_err() {
         return;
     }
     let _ = Command::new(monitor_binary())
@@ -550,6 +598,168 @@ fn start_background_refresh(cache: &Path) {
         .stderr(Stdio::null())
         .process_group(0)
         .spawn();
+}
+
+fn footer_reading(
+    snapshot: &Value,
+    config: Option<&Value>,
+    provider: &str,
+    home: Option<&str>,
+    model: &str,
+    now: i64,
+) -> (Option<String>, bool) {
+    let Some(accounts) = snapshot["accounts"].as_object() else {
+        return (None, true);
+    };
+    let configured = config.and_then(|c| c["accounts"].as_array());
+    let mut matches = accounts.iter().filter(|(id, account)| {
+        account["provider"] == provider
+            && (provider == "openrouter" || home.is_some_and(|h| account["accountHome"] == h))
+            && configured.is_none_or(|list| {
+                list.iter()
+                    .any(|entry| entry["id"].as_str() == Some(id) && entry["provider"] == provider)
+            })
+    });
+    let Some((id, account)) = matches.next() else {
+        return (None, true);
+    };
+    if matches.next().is_some() {
+        return (None, false);
+    }
+    let Some(fetched) = account["fetchedAt"].as_i64() else {
+        return (None, true);
+    };
+    let max_age = config
+        .and_then(|c| c["maxAgeSeconds"].as_i64())
+        .unwrap_or(DEFAULT_MAX_AGE_SECS);
+    let floor = configured
+        .and_then(|list| list.iter().find(|entry| entry["id"].as_str() == Some(id)))
+        .and_then(|entry| entry["minRefreshSeconds"].as_i64())
+        .unwrap_or(if provider == "antigravity" { 600 } else { 0 });
+    let age = now - fetched;
+    if !(0..=SHOWN_MAX_AGE_MS).contains(&age) {
+        return (None, true);
+    }
+    let source_stale = account["ok"] == false;
+    let mut refresh = source_stale || age > max_age.max(floor).saturating_mul(1000);
+    let mut mark_stale = source_stale;
+    if matches!(provider, "kiro" | "openrouter") {
+        let credit = credit_text(&account["credits"]).map(|text| {
+            let prefix = if provider == "openrouter" { "OR " } else { "" };
+            let mark = if mark_stale { "~" } else { "" };
+            format!("{prefix}{mark}{text}")
+        });
+        return (credit, refresh);
+    }
+    let model = model.to_ascii_lowercase();
+    let agy_family = if model.contains("orchestrator") || model.contains("gemini") {
+        "gemini"
+    } else if model.contains("gpt-oss") {
+        "gpt-oss"
+    } else if model.contains("claude")
+        || ["opus", "sonnet", "haiku"]
+            .iter()
+            .any(|m| model.contains(m))
+    {
+        "claude"
+    } else if model.contains("gpt") {
+        "gpt"
+    } else {
+        ""
+    };
+    let weekly = account["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|window| {
+            number(window.get("windowMins")) == Some((WEEK_MS / 60_000) as f64)
+                && match provider {
+                    "claude" => window["scope"].as_str().is_none_or(|scope| {
+                        ["opus", "sonnet", "haiku"].iter().any(|family| {
+                            scope.to_ascii_lowercase().contains(family) && model.contains(family)
+                        })
+                    }),
+                    "codex" => window["id"] == "weekly",
+                    "antigravity" => {
+                        account["pools"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|pool| {
+                                pool["id"] == window["pool"]
+                                    && pool["families"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .any(|family| family == agy_family)
+                            })
+                    }
+                    _ => false,
+                }
+        });
+    let pct = weekly
+        .filter_map(|window| {
+            if window["resetsAt"].as_i64().is_some_and(|at| at <= now) {
+                mark_stale = true;
+                refresh = true;
+            }
+            number(window.get("remainingPct"))
+        })
+        .min_by(f64::total_cmp);
+    let badge = pct.map(|pct| {
+        let mark = if mark_stale { "~" } else { "" };
+        format!("7d {mark}{}%", pct.clamp(0.0, 100.0).floor() as u32)
+    });
+    (badge, refresh)
+}
+
+/// The current account's seven-day allowance, or its credit balance if billed in credits.
+pub(crate) fn agent_badge(peer: &Value, model: &str) -> Option<String> {
+    let harness = peer["harness"].as_str()?;
+    let provider = match harness {
+        "claude" | "codex" | "kiro" => harness,
+        "gemini" => "antigravity",
+        "opencode" => "openrouter",
+        _ => return None,
+    };
+    let home = if harness == "kiro" {
+        env::var("KIRO_HOME")
+            .ok()
+            .filter(|home| Path::new(home).is_absolute())
+            .or_else(|| {
+                Some(
+                    paths::expand_home("~/.kiro", None)
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
+    } else {
+        peer["accountHome"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| crate::identity::account_home(harness, None))
+    };
+    let home =
+        home.map(|home| fs::canonicalize(&home).map_or(home, |p| p.to_string_lossy().into_owned()));
+    let cache = monitor_cache_dir();
+    let config = paths::read_json_file(&monitor_config_path());
+    let snapshot = paths::read_json_file(&cache.join("snapshot.json")).unwrap_or(Value::Null);
+    let (badge, refresh) = footer_reading(
+        &snapshot,
+        config.as_ref(),
+        provider,
+        home.as_deref(),
+        model,
+        now_ms(),
+    );
+    if refresh {
+        start_background_refresh(&cache);
+    }
+    badge.or_else(|| match provider {
+        "kiro" => Some("cr —".to_string()),
+        "openrouter" => Some("OR —".to_string()),
+        _ => Some("7d —".to_string()),
+    })
 }
 
 /// One line of current quota for a coordinator turn, or nothing when monitor has no data here.
@@ -576,6 +786,48 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/crates/ork-fast/fixtures/quota-line.json");
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn footer_reads_only_the_active_accounts_applicable_week_and_marks_rollovers() {
+        let snapshot = serde_json::json!({"accounts":{
+            "work":{"provider":"claude","accountHome":"/work/.claude","ok":true,"fetchedAt":100,
+                "windows":[
+                    {"id":"5h","windowMins":300,"remainingPct":2},
+                    {"id":"week","windowMins":10080,"remainingPct":60},
+                    {"id":"week-sonnet","scope":"Sonnet","windowMins":10080,"remainingPct":28.7},
+                    {"id":"week-opus","scope":"Opus","windowMins":10080,"remainingPct":7,"resetsAt":250}
+                ]},
+            "personal":{"provider":"claude","accountHome":"/personal/.claude","ok":true,"fetchedAt":100,
+                "windows":[{"id":"week","windowMins":10080,"remainingPct":94}]},
+            "kiro":{"provider":"kiro","accountHome":"/work/.kiro","ok":true,"fetchedAt":100,
+                "credits":{"balance":8919.73,"hasCredits":true,"unlimited":false}},
+            "openrouter":{"provider":"openrouter","ok":true,"fetchedAt":100,
+                "credits":{"balance":56.701,"hasCredits":true,"unlimited":false,"unit":"USD"}}
+        }});
+        let read =
+            |provider, home, model| footer_reading(&snapshot, None, provider, home, model, 300);
+        assert_eq!(
+            read("claude", Some("/work/.claude"), "claude-sonnet-5.5"),
+            (Some("7d 28%".into()), false)
+        );
+        assert_eq!(
+            read("claude", Some("/work/.claude"), "claude-opus-5.5"),
+            (Some("7d ~7%".into()), true)
+        );
+        assert_eq!(
+            read("claude", Some("/personal/.claude"), "claude-opus-5.5"),
+            (Some("7d 94%".into()), false)
+        );
+        assert_eq!(
+            read("claude", Some("/other/.claude"), "claude-sonnet-5.5").0,
+            None
+        );
+        assert_eq!(
+            read("kiro", Some("/work/.kiro"), "").0.as_deref(),
+            Some("8,919.73 cr")
+        );
+        assert_eq!(read("openrouter", None, "").0.as_deref(), Some("OR $56.70"));
     }
 
     #[test]

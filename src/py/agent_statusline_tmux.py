@@ -1588,7 +1588,9 @@ def main(arguments: list[str]) -> int:
                 room = None
         if room and not explicit_room:
             restore_view = _saved_swarm_open(mailbox.root(), room, dict(os.environ))
-        if herdr_active:
+        # Kiro has no custom status-line renderer in Herdr. Use the existing
+        # private footer for standalone Kiro sessions in either terminal host.
+        if herdr_active and (harness != "kiro" or room):
             environment = dict(os.environ)
             environment.pop("TMUX", None)
             environment.pop("TMUX_PANE", None)
@@ -1672,6 +1674,9 @@ def main(arguments: list[str]) -> int:
     # A private server must not inherit the enclosing tmux client's socket.
     environment.pop("TMUX", None)
     environment.pop("TMUX_PANE", None)
+    if herdr_active:
+        for key in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_AGENT"):
+            environment.pop(key, None)
     if room:
         existing_session = subprocess.run(
             [*base, "has-session", "-t", session],

@@ -906,12 +906,12 @@ class TerminalTests(unittest.TestCase):
             "--width",
             "200",
             base=self.base,
-            env=self.environment,
+            env={**self.environment, "MONITOR_CACHE_DIR": str(self.home / "monitor-cache")},
             check=True,
         ).stdout
         self.assertEqual(
             output,
-            f"snorfle | — / — | repo : {self.home.name} | stage : not set | goal : not set | task : not set\n",
+            f"snorfle | 7d — | — / — | repo : {self.home.name} | stage : not set | goal : not set | task : not set\n",
         )
         self.assertIsNone(self.footer("claude"))
 
