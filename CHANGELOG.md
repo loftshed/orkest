@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.104.0
+
+- feat(monitor): show credit balances and account usage in compact views (#300)
+
 ## 0.103.0
 
 - feat(kiro): install skills and wire the Kiro mailbox (#298)
