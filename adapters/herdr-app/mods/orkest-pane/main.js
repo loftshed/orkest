@@ -3,7 +3,7 @@
 // calm task summary, and a thin graphical 7d quota fuel bar that only highlights when low.
 /* eslint-disable unicorn/max-nested-calls -- GPUI fluent element trees compose nested .child(...) calls. */
 
-import { h_flex } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import { div, image, svg, View } from "gpui-kit";
 import { home, panes, props, run, settings, shared, terminals, theme } from "herdr";
 
@@ -203,28 +203,75 @@ export default class OrkestPane extends View {
   }
 
   renderQuotaGauge(paneId, quota, t, isCompact) {
-    if (!quota || typeof quota.pct !== "number") return div();
+    if (!quota) return div();
+    const rawFont = settings()?.font_family;
+    const monoFont = typeof rawFont === "string" && rawFont.trim() ? rawFont.trim() : "";
+
+    if (quota.isCredits && quota.creditsCompact) {
+      return h_flex()
+        .id(`ph-quota-${paneId}`)
+        .flex_none()
+        .px(5)
+        .h(20)
+        .gap(4)
+        .items_center()
+        .rounded(4)
+        .cursor_pointer()
+        .tooltip(
+          `${quota.label || "Credits"}: ${quota.creditsText || quota.creditsCompact} remaining`,
+        )
+        .hover((s) => s.bg(t.hover))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          run("layout.select", { stack: "panel-body", child: "orkest" });
+          run("layout.show", { id: "panel" });
+          run("orkest.quota");
+        })
+        .child(
+          div()
+            .text_size(10)
+            .text_color(t.dim)
+            .when(Boolean(monoFont), (el) => el.font_family(monoFont))
+            .child(`${quota.short || "OR"} ${quota.creditsCompact}`),
+        );
+    }
+
+    if (typeof quota.pct !== "number") return div();
     const pct = Math.max(0, Math.min(100, Math.round(quota.pct)));
-    let barColor = `${t.muted}99`;
+    let barColor = `${t.foreground}62`;
     if (pct <= 15) barColor = t.blocked;
     else if (pct <= 30) barColor = t.working;
 
-    const trackWidth = isCompact ? 22 : 28;
+    const trackWidth = isCompact ? 30 : 44;
     const fillPx = pct === 0 ? 0 : Math.max(2, Math.round((trackWidth * pct) / 100));
-    const tip = quota.reset
-      ? `7d quota: ${pct}% left · resets ${quota.reset}`
-      : `7d quota: ${pct}% left`;
+    const hasPace = typeof quota.pacePct === "number";
+    const pacePx = hasPace
+      ? Math.min(trackWidth - 1, Math.max(0, Math.round((trackWidth * quota.pacePct) / 100)))
+      : 0;
+    const hasActiveBurst = typeof quota.fiveHour === "number" && quota.fiveHour < 96;
+    const burstFillPx = hasActiveBurst
+      ? Math.max(2, Math.round((trackWidth * Math.max(0, Math.min(100, quota.fiveHour))) / 100))
+      : 0;
+
+    const tipParts = [quota.label, `7d: ${pct}% left`].filter(Boolean);
+    if (typeof quota.surplusPts === "number") {
+      const sign = quota.surplusPts >= 0 ? "+" : "";
+      tipParts.push(`${sign}${quota.surplusPts} vs even pace`);
+    }
+    if (quota.reset) tipParts.push(`resets ${quota.reset}`);
+    if (typeof quota.fiveHour === "number") tipParts.push(`5h: ${quota.fiveHour}% left`);
 
     return h_flex()
       .id(`ph-quota-${paneId}`)
       .flex_none()
-      .px(4)
-      .h(18)
-      .gap(5)
+      .px(5)
+      .h(20)
+      .gap(6)
       .items_center()
       .rounded(4)
       .cursor_pointer()
-      .tooltip(tip)
+      .tooltip(tipParts.join(" · "))
       .hover((s) => s.bg(t.hover))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
@@ -233,19 +280,72 @@ export default class OrkestPane extends View {
         run("layout.show", { id: "panel" });
         run("orkest.quota");
       })
+      .when(!isCompact, (el) =>
+        el.child(
+          div()
+            .text_size(9.5)
+            .text_color(t.dim)
+            .when(Boolean(monoFont), (inner) => inner.font_family(monoFont))
+            .child("7d"),
+        ),
+      )
       .child(
-        div()
-          .w(trackWidth)
-          .h(3.5)
-          .rounded_full()
-          .bg(`${t.muted}24`)
-          .overflow_hidden()
-          .child(div().h_full().w(fillPx).rounded_full().bg(barColor)),
+        v_flex()
+          .gap(2)
+          .justify_center()
+          .child(
+            div()
+              .relative()
+              .w(trackWidth)
+              .h(4)
+              .rounded(2)
+              .bg(`${t.foreground}14`)
+              .child(div().h_full().w(fillPx).rounded(2).bg(barColor))
+              .child(
+                div()
+                  .absolute()
+                  .top(0)
+                  .left(Math.round(trackWidth * 0.5))
+                  .w(1)
+                  .h_full()
+                  .bg(`${t.background}58`),
+              )
+              .when(hasPace, (el) =>
+                el.child(
+                  div()
+                    .absolute()
+                    .top(-1)
+                    .left(pacePx)
+                    .w(1.5)
+                    .h(6)
+                    .rounded(1)
+                    .bg(`${t.foreground}88`),
+                ),
+              ),
+          )
+          .when(hasActiveBurst, (el) =>
+            el.child(
+              div()
+                .w(trackWidth)
+                .h(2)
+                .rounded(1)
+                .bg(`${t.foreground}10`)
+                .overflow_hidden()
+                .child(
+                  div()
+                    .h_full()
+                    .w(burstFillPx)
+                    .rounded(1)
+                    .bg(quota.fiveHour <= 20 ? t.working : `${t.muted}88`),
+                ),
+            ),
+          ),
       )
       .child(
         div()
           .text_size(10.5)
           .text_color(pct <= 15 ? t.blocked : t.dim)
+          .when(Boolean(monoFont), (el) => el.font_family(monoFont))
           .child(`${pct}%`),
       );
   }
@@ -440,7 +540,13 @@ export default class OrkestPane extends View {
       paneInfo.program?.key ||
       ""
     ).toLowerCase();
-    const quota = telemetry?.quotaByHarness?.[harnessKey] || null;
+    const isAgyClaudePool =
+      ["agy", "antigravity", "gemini"].includes(harnessKey) &&
+      /claude|gpt|sonnet|opus|haiku/iu.test(`${rawModel} ${fullAgentName}`);
+    const quota =
+      (isAgyClaudePool && telemetry?.quotaByHarness?.["agy:claude"]) ||
+      telemetry?.quotaByHarness?.[harnessKey] ||
+      null;
 
     const zoom = Number(settings().zoom) || 1;
     const widthLogical = this.barWidth / zoom;

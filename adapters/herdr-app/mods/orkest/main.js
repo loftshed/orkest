@@ -2,18 +2,7 @@
 // Modes: Swarm | Chief | Peers | Quota. Uses 100% semantic `theme()` tokens and native GPUI components.
 /* eslint-disable unicorn/max-nested-calls -- GPUI fluent element trees compose nested .child(...) calls. */
 
-import {
-  Button,
-  h_flex,
-  Input,
-  InputState,
-  Progress,
-  ProgressIndicator,
-  ProgressTrack,
-  Tab,
-  Tabs,
-  v_flex,
-} from "gpui-base";
+import { Button, h_flex, Input, InputState, Tab, Tabs, v_flex } from "gpui-base";
 import { div, image, svg, View } from "gpui-kit";
 import {
   checking,
@@ -31,6 +20,7 @@ import {
   setAgentOrder,
   setBadge,
   setShared,
+  settings,
   spaces,
   terminalRows,
   terminals,
@@ -269,10 +259,8 @@ export default class OrkestMod extends View {
             if (quotaData && !this.isDisposed) {
               this.quotaAccounts = normalizeQuotaAccounts(quotaData);
               this.quotaFetchedAtMs = Date.now();
-              this.quotaUpdatedAt = new Date().toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-              });
+              const stamp = new Date(this.quotaFetchedAtMs);
+              this.quotaUpdatedAt = `${String(stamp.getHours()).padStart(2, "0")}:${String(stamp.getMinutes()).padStart(2, "0")}`;
               if (!checking()) this.publishTelemetry();
               quotaCx.notify();
             }
@@ -700,57 +688,72 @@ export default class OrkestMod extends View {
       .bg(isDone ? t.done : `${t.muted}45`);
   }
 
-  renderMiniFuelBar(pct, t, widthPx = 24) {
-    if (typeof pct !== "number") return div();
-    let barColor = `${t.muted}99`;
-    if (pct <= 15) barColor = t.blocked;
-    else if (pct <= 30) barColor = t.working;
-    const fillPx = pct === 0 ? 0 : Math.max(2, Math.round((widthPx * pct) / 100));
-    return h_flex()
-      .flex_none()
-      .items_center()
-      .gap("4px")
-      .child(
-        div()
-          .w(widthPx)
-          .h(3.5)
-          .rounded_full()
-          .bg(`${t.muted}24`)
-          .overflow_hidden()
-          .child(div().h_full().w(fillPx).rounded_full().bg(barColor)),
-      )
-      .child(
-        div()
-          .text_size(10)
-          .text_color(pct <= 15 ? t.blocked : t.dim)
-          .child(`${pct}%`),
-      );
+  monoFontFamily() {
+    const raw = settings()?.font_family;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : "";
+  }
+
+  quotaBarColor(pct, isRemaining, t, { quiet = true } = {}) {
+    if (isRemaining) {
+      if (pct <= 15) return t.blocked;
+      if (pct <= 30) return t.working;
+      return quiet ? `${t.foreground}62` : `${t.accent}cc`;
+    }
+    if (pct >= 85) return t.blocked;
+    if (pct >= 65) return t.working;
+    return quiet ? `${t.foreground}62` : `${t.accent}cc`;
   }
 
   renderFuelStrip(t) {
     if (!Array.isArray(this.fuelStrip) || this.fuelStrip.length === 0) return div();
+    const mono = this.monoFontFamily();
+
     return h_flex()
       .w_full()
-      .px(this.isBare ? "12px" : "12px")
-      .pb("7px")
-      .gap("8px")
-      .items_center()
+      .px("10px")
+      .pb("8px")
+      .pt("1px")
+      .gap("4px")
+      .items_stretch()
       .children(
-        this.fuelStrip.map((fuel) =>
-          Button.new(`fuel-${fuel.short}`)
+        this.fuelStrip.map((fuel) => {
+          const isLow = !fuel.isCredits && typeof fuel.pct === "number" && fuel.pct <= 15;
+          const isMid =
+            !fuel.isCredits && typeof fuel.pct === "number" && fuel.pct > 15 && fuel.pct <= 30;
+          let valueText = "—";
+          if (fuel.isCredits) valueText = fuel.creditsText || "—";
+          else if (typeof fuel.pct === "number") valueText = `${fuel.pct}%`;
+
+          let valueColor = t.muted;
+          if (isLow) valueColor = t.blocked;
+          else if (isMid) valueColor = t.working;
+
+          const tipParts = [fuel.label || fuel.short];
+          if (fuel.isCredits) {
+            tipParts.push(`${fuel.fullCredits || fuel.creditsText} credit balance`);
+          } else if (typeof fuel.pct === "number") {
+            tipParts.push(`7d: ${fuel.pct}% left`);
+            if (typeof fuel.surplusPts === "number") {
+              const sign = fuel.surplusPts >= 0 ? "+" : "";
+              tipParts.push(`${sign}${fuel.surplusPts} vs pace`);
+            }
+            if (fuel.reset) tipParts.push(`resets ${fuel.reset}`);
+          }
+
+          const pct = typeof fuel.pct === "number" ? Math.max(0, Math.min(100, fuel.pct)) : 0;
+          const barColor = this.quotaBarColor(pct, true, t, { quiet: true });
+          const hasPace = !fuel.isCredits && typeof fuel.pacePct === "number";
+
+          return Button.new(`fuel-${fuel.id || fuel.short}`)
             .flex_1()
-            .h(18)
+            .min_w(0)
             .px("4px")
-            .gap("5px")
+            .py("4px")
+            .gap("4px")
             .flex()
-            .items_center()
-            .justify_between()
-            .rounded(4)
-            .tooltip(
-              fuel.reset
-                ? `${fuel.short} 7d quota: ${fuel.pct}% left · resets ${fuel.reset}`
-                : `${fuel.short} 7d quota: ${fuel.pct}% left`,
-            )
+            .flex_col()
+            .rounded(5)
+            .tooltip(tipParts.join(" · "))
             .hover((s) => s.bg(t.hover))
             .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
             .on_click((_ev, cx) => {
@@ -758,9 +761,64 @@ export default class OrkestMod extends View {
               this.mode = "quota";
               cx.notify();
             })
-            .child(div().text_size(10).text_color(t.dim).child(fuel.short))
-            .child(this.renderMiniFuelBar(fuel.pct, t, 26)),
-        ),
+            .child(
+              h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap("2px")
+                .child(
+                  div()
+                    .text_size(9.5)
+                    .text_color(t.dim)
+                    .truncate()
+                    .when(Boolean(mono), (el) => el.font_family(mono))
+                    .child(fuel.short),
+                )
+                .child(
+                  div()
+                    .text_size(9.5)
+                    .font_medium()
+                    .text_color(valueColor)
+                    .whitespace_nowrap()
+                    .when(Boolean(mono), (el) => el.font_family(mono))
+                    .child(valueText),
+                ),
+            )
+            .child(
+              fuel.isCredits
+                ? h_flex()
+                    .w_full()
+                    .h(4)
+                    .items_center()
+                    .gap(2)
+                    .child(div().flex_1().h(1).bg(`${t.foreground}24`))
+                    .child(div().flex_1().h(1).bg(`${t.foreground}24`))
+                    .child(div().flex_1().h(1).bg(`${t.foreground}24`))
+                : div()
+                    .relative()
+                    .w_full()
+                    .h(4)
+                    .rounded(2)
+                    .bg(`${t.foreground}14`)
+                    .child(div().h_full().w(`${pct}%`).rounded(2).bg(barColor))
+                    .child(
+                      div().absolute().top(0).left("50%").w(1).h_full().bg(`${t.background}58`),
+                    )
+                    .when(hasPace, (el) =>
+                      el.child(
+                        div()
+                          .absolute()
+                          .top(-1)
+                          .left(`${Math.max(2, Math.min(98, fuel.pacePct))}%`)
+                          .w(1.5)
+                          .h(6)
+                          .rounded(1)
+                          .bg(`${t.foreground}88`),
+                      ),
+                    ),
+            );
+        }),
       );
   }
 
@@ -1572,139 +1630,237 @@ export default class OrkestMod extends View {
       );
   }
 
-  renderQuotaBar(id, label, percent, reset, isRemaining, t) {
-    if (percent === null) return div();
-    let fillColor = t.accent;
-    if (isRemaining) {
-      if (percent <= 15) fillColor = t.blocked;
-      else if (percent <= 35) fillColor = t.working;
-    } else if (percent >= 85) {
-      fillColor = t.blocked;
-    } else if (percent >= 60) {
-      fillColor = t.working;
-    }
-    const suffix = isRemaining ? " left" : " used";
-    const valueLabel = reset ? `${percent}%${suffix} · resets ${reset}` : `${percent}%${suffix}`;
-    return v_flex()
-      .w_full()
-      .gap("3px")
+  renderInstrumentTrack(percent, { heightPx, fillColor, pacePct = null, t }) {
+    const pct = Math.max(0, Math.min(100, percent));
+    const hasPace = typeof pacePct === "number";
+    return div()
+      .relative()
+      .flex_1()
+      .min_w(0)
+      .h(heightPx)
+      .rounded(heightPx / 2)
+      .bg(`${t.foreground}14`)
       .child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .justify_between()
-          .text_xs()
-          .child(div().text_color(t.muted).child(label))
-          .child(div().text_color(t.foreground).font_weight(500).child(valueLabel)),
+        div()
+          .h_full()
+          .w(`${pct}%`)
+          .rounded(heightPx / 2)
+          .bg(fillColor),
       )
-      .child(
-        Progress.new(id)
-          .value(percent)
-          .w_full()
-          .child(
-            ProgressTrack.new()
-              .w_full()
-              .h(6)
-              .rounded_full()
-              .bg(t.canvas)
-              .overflow_hidden()
-              .child(
-                ProgressIndicator.new().h_full().w(`${percent}%`).rounded_full().bg(fillColor),
-              ),
-          ),
+      .child(div().absolute().top(0).left("25%").w(1).h_full().bg(`${t.background}66`))
+      .child(div().absolute().top(0).left("50%").w(1).h_full().bg(`${t.background}66`))
+      .child(div().absolute().top(0).left("75%").w(1).h_full().bg(`${t.background}66`))
+      .when(hasPace, (el) =>
+        el.child(
+          div()
+            .absolute()
+            .top(-2)
+            .left(`${Math.max(1, Math.min(99, pacePct))}%`)
+            .w(1.5)
+            .h(heightPx + 4)
+            .rounded(1)
+            .bg(`${t.foreground}b5`),
+        ),
       );
   }
 
+  renderQuotaWindowRow({ windowLabel, percent, reset, isRemaining, isPrimary, pacePct, mono, t }) {
+    if (percent === null || percent === undefined) return div();
+    const fillColor = this.quotaBarColor(percent, isRemaining, t, { quiet: !isPrimary });
+    const isCritical = isRemaining ? percent <= 15 : percent >= 85;
+    let pctColor = t.dim;
+    if (isCritical) pctColor = t.blocked;
+    else if (isPrimary) pctColor = t.foreground;
+
+    const readout = reset ? `${percent}% · ${reset}` : `${percent}%`;
+    return h_flex()
+      .w_full()
+      .items_center()
+      .gap("10px")
+      .child(
+        div()
+          .w(20)
+          .flex_none()
+          .text_size(10.5)
+          .text_color(t.dim)
+          .when(Boolean(mono), (el) => el.font_family(mono))
+          .child(windowLabel),
+      )
+      .child(
+        this.renderInstrumentTrack(percent, {
+          heightPx: isPrimary ? 6 : 4,
+          fillColor,
+          pacePct: isPrimary ? pacePct : null,
+          t,
+        }),
+      )
+      .child(
+        div()
+          .w(98)
+          .flex_none()
+          .text_right()
+          .whitespace_nowrap()
+          .text_size(10.5)
+          .text_color(pctColor)
+          .when(Boolean(mono), (el) => el.font_family(mono))
+          .child(readout),
+      );
+  }
+
+  renderQuotaPaceBadge(acc, mono, t) {
+    if (acc.expiringSoon) {
+      return div()
+        .px("6px")
+        .py("1px")
+        .rounded(4)
+        .bg(`${t.done}1c`)
+        .text_size(10)
+        .text_color(t.done)
+        .when(Boolean(mono), (el) => el.font_family(mono))
+        .child("use before reset");
+    }
+    if (typeof acc.surplusPts === "number") {
+      const sign = acc.surplusPts >= 0 ? "+" : "";
+      const isBehind = acc.surplusPts <= -25;
+      return div()
+        .text_size(10)
+        .text_color(isBehind ? t.working : t.dim)
+        .when(Boolean(mono), (el) => el.font_family(mono))
+        .child(`${sign}${acc.surplusPts} pace`);
+    }
+    return div();
+  }
+
   renderQuota(t) {
+    if (this.quotaAccounts.length === 0) {
+      return v_flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .p("24px")
+        .gap("6px")
+        .child(
+          div()
+            .text_sm()
+            .font_weight(600)
+            .text_color(t.foreground)
+            .child("No quota readings cached"),
+        )
+        .child(div().text_xs().text_color(t.muted).child("Click Refresh to query `ork quota`."));
+    }
+
+    const mono = this.monoFontFamily();
     return v_flex()
       .flex_1()
       .min_h(0)
       .w_full()
       .overflow_y_scrollbar()
-      .p("12px")
-      .gap("10px")
+      .child(
+        h_flex()
+          .w_full()
+          .px("14px")
+          .py("7px")
+          .items_center()
+          .justify_between()
+          .border_b_1()
+          .border_color(t.border)
+          .text_size(10.5)
+          .text_color(t.dim)
+          .child(div().child("Remaining · │ marks even 7d pace"))
+          .when(Boolean(this.quotaUpdatedAt), (el) =>
+            el.child(
+              div()
+                .when(Boolean(mono), (inner) => inner.font_family(mono))
+                .child(this.quotaUpdatedAt),
+            ),
+          ),
+      )
       .children(
-        this.quotaAccounts.length === 0
-          ? [
-              v_flex()
-                .items_center()
-                .justify_center()
-                .p("24px")
-                .gap("6px")
-                .child(
-                  div()
-                    .text_sm()
-                    .font_weight(600)
-                    .text_color(t.foreground)
-                    .child("No quota readings cached"),
-                )
-                .child(
-                  div().text_xs().text_color(t.muted).child("Click Refresh to query `ork quota`."),
-                ),
-            ]
-          : this.quotaAccounts.map((acc) =>
-              v_flex()
+        this.quotaAccounts.map((acc) => {
+          if (acc.isCredits) {
+            return h_flex()
+              .w_full()
+              .px("14px")
+              .py("11px")
+              .items_center()
+              .justify_between()
+              .border_b_1()
+              .border_color(t.border)
+              .child(
+                v_flex()
+                  .gap("2px")
+                  .child(
+                    div().text_size(12.5).font_medium().text_color(t.foreground).child(acc.label),
+                  )
+                  .child(div().text_size(10.5).text_color(t.dim).child("Credit balance")),
+              )
+              .child(
+                div()
+                  .text_size(12.5)
+                  .font_medium()
+                  .text_color(t.foreground)
+                  .when(Boolean(mono), (el) => el.font_family(mono))
+                  .child(acc.creditsText),
+              );
+          }
+
+          return v_flex()
+            .w_full()
+            .px("14px")
+            .py("11px")
+            .gap("7px")
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+              h_flex()
                 .w_full()
-                .p("10px")
+                .items_center()
+                .justify_between()
                 .gap("8px")
-                .rounded(8)
-                .bg(t.raised)
-                .border_1()
-                .border_color(acc.active ? t.accent : t.border)
                 .child(
                   h_flex()
-                    .w_full()
                     .items_center()
-                    .justify_between()
+                    .gap("6px")
+                    .min_w(0)
                     .child(
-                      h_flex()
-                        .items_center()
-                        .gap("6px")
-                        .child(
-                          div()
-                            .text_sm()
-                            .font_weight(600)
-                            .text_color(t.foreground)
-                            .child(acc.label),
-                        )
-                        .when(!isRedundantHarnessBadge(acc.label, acc.provider), (el) =>
-                          el.child(div().text_xs().text_color(t.muted).child(acc.provider)),
-                        ),
+                      div()
+                        .text_size(12.5)
+                        .font_medium()
+                        .text_color(t.foreground)
+                        .truncate()
+                        .child(acc.label),
                     )
-                    .child(
-                      acc.expiringSoon
-                        ? div()
-                            .px("6px")
-                            .py("2px")
-                            .rounded_full()
-                            .bg(t.surface)
-                            .text_xs()
-                            .text_color(t.done)
-                            .child("Spend soon")
-                        : div(),
+                    .when(!isRedundantHarnessBadge(acc.label, acc.provider), (el) =>
+                      el.child(div().text_xs().text_color(t.dim).child(acc.provider)),
                     ),
                 )
-                .child(
-                  this.renderQuotaBar(
-                    `q5-${acc.id}`,
-                    "5h window",
-                    acc.fiveHour,
-                    acc.fiveReset,
-                    Boolean(acc.isRemaining),
-                    t,
-                  ),
-                )
-                .child(
-                  this.renderQuotaBar(
-                    `q7-${acc.id}`,
-                    "7d window",
-                    acc.weekly,
-                    acc.weekReset,
-                    Boolean(acc.isRemaining),
-                    t,
-                  ),
-                ),
-            ),
+                .child(this.renderQuotaPaceBadge(acc, mono, t)),
+            )
+            .child(
+              this.renderQuotaWindowRow({
+                windowLabel: "7d",
+                percent: acc.weekly,
+                reset: acc.weekReset,
+                isRemaining: Boolean(acc.isRemaining),
+                isPrimary: true,
+                pacePct: acc.pacePct,
+                mono,
+                t,
+              }),
+            )
+            .child(
+              this.renderQuotaWindowRow({
+                windowLabel: "5h",
+                percent: acc.fiveHour,
+                reset: acc.fiveReset,
+                isRemaining: Boolean(acc.isRemaining),
+                isPrimary: false,
+                pacePct: null,
+                mono,
+                t,
+              }),
+            );
+        }),
       );
   }
 

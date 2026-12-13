@@ -666,6 +666,40 @@ export function extractPeersFromChiefStatus(chiefData) {
   return peers;
 }
 
+function prettifyPoolSlug(pool) {
+  const lower = cleanText(pool, 40).toLowerCase();
+  if (lower === "gemini") return "Gemini";
+  if (lower === "claude-gpt") return "Claude & GPT";
+  if (lower === "codex") return "Codex";
+  return pool;
+}
+
+function shortPoolCode(accountId, pool, shortBase, tag) {
+  const base = cleanText(shortBase || accountId.slice(0, 2), 6).toUpperCase();
+  const cleanTag = cleanText(tag || "", 4).toUpperCase();
+  if (cleanTag) return `${base}·${cleanTag}`;
+  const lowerPool = cleanText(pool, 24).toLowerCase();
+  if (lowerPool === "gemini") return `${base}·G`;
+  if (lowerPool === "claude-gpt") return `${base}·C`;
+  return base;
+}
+
+function formatCompactCredits(credits) {
+  if (!credits || typeof credits !== "object") return "";
+  const rawText = cleanText(credits.text || "", 24);
+  const isUsd = credits.unit === "USD" || rawText.startsWith("$");
+  if (typeof credits.balance === "number" && Number.isFinite(credits.balance)) {
+    const val = credits.balance;
+    if (isUsd) {
+      if (val >= 1000) return `$${(val / 1000).toFixed(1).replace(/\.0$/u, "")}k`;
+      return val >= 10 ? `$${Math.round(val)}` : `$${val.toFixed(2)}`;
+    }
+    if (val >= 1000) return `${(val / 1000).toFixed(1).replace(/\.0$/u, "")}k`;
+    return val >= 10 ? `${Math.round(val)}cr` : `${val.toFixed(1)}cr`;
+  }
+  return cleanText(rawText, 12);
+}
+
 /**
  * Normalize `ork quota --json` (`monitor.snapshot.v1`) or account snapshots into rows for the Quota tab.
  * `fiveHour` / `weekly` represent remaining quota percentage (0..100) when `isRemaining` is true.
@@ -677,6 +711,14 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
     for (const acc of accountsList) {
       if (acc?.id) accountMeta.set(acc.id, acc);
     }
+    const laneByKey = new Map();
+    const lanesList = Array.isArray(payload.lanes) ? payload.lanes : [];
+    for (const lane of lanesList) {
+      if (lane?.accountId) {
+        laneByKey.set(`${lane.accountId}:${cleanText(lane.poolId || "all", 40)}`, lane);
+      }
+    }
+
     const byPoolKey = new Map();
     const orderedRows = [];
     for (const section of payload.sections) {
@@ -689,22 +731,36 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
         if (!entry?.accountId) continue;
         const pool = cleanText(entry.pool || "all", 40);
         const key = `${entry.accountId}:${pool}`;
+        const lane = laneByKey.get(key) || null;
         if (!byPoolKey.has(key)) {
           const meta = accountMeta.get(entry.accountId) || {};
           const baseLabel = cleanText(meta.label || entry.label || entry.accountId, 40);
           const showPool =
             pool && pool !== "all" && !baseLabel.toLowerCase().includes(pool.toLowerCase());
+          const prettyLabel = cleanText(
+            lane?.label || (showPool ? `${baseLabel} · ${prettifyPoolSlug(pool)}` : baseLabel),
+            56,
+          );
           const newRow = {
             id: key,
-            label: showPool ? `${baseLabel} · ${pool}` : baseLabel,
+            accountId: entry.accountId,
+            pool,
+            shortCode: shortPoolCode(entry.accountId, pool, meta.short || entry.label, entry.tag),
+            label: prettyLabel,
             provider: harnessLabel(meta.provider || entry.accountId),
             fiveHour: null,
             weekly: null,
             fiveReset: "",
             weekReset: "",
-            expiringSoon: false,
+            pacePct: null,
+            surplusPts: typeof lane?.surplusPts === "number" ? Math.round(lane.surplusPts) : null,
+            advice: cleanText(lane?.advice || "", 120),
+            expiringSoon: Boolean(lane?.expiring),
             active: false,
             isRemaining: true,
+            isCredits: false,
+            creditsText: "",
+            creditsCompact: "",
           };
           byPoolKey.set(key, newRow);
           orderedRows.push(newRow);
@@ -718,10 +774,50 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
         } else if (isWeekly) {
           row.weekly = pct;
           row.weekReset = reset;
+          if (typeof entry.resetsAt === "string") {
+            const remMs = Date.parse(entry.resetsAt) - nowMs;
+            if (Number.isFinite(remMs) && remMs > 0) {
+              row.pacePct = clampPercent((remMs / (7 * 86_400_000)) * 100);
+            }
+          }
+          if (row.surplusPts === null && row.weekly !== null && row.pacePct !== null) {
+            row.surplusPts = row.weekly - row.pacePct;
+          }
         }
         if (entry.expiring) row.expiringSoon = true;
       }
     }
+
+    // Include credit-backed accounts (e.g. OpenCode · OpenRouter) that have no 5h/7d percentage sections.
+    for (const acc of accountsList) {
+      if (!acc?.id || !acc?.credits?.hasCredits) continue;
+      const isAlreadyListed = orderedRows.some((r) => r.accountId === acc.id);
+      if (isAlreadyListed) continue;
+      const creditsText = cleanText(acc.credits.text || "", 24);
+      if (!creditsText) continue;
+      orderedRows.push({
+        id: `${acc.id}:credits`,
+        accountId: acc.id,
+        pool: "credits",
+        shortCode: cleanText(acc.short || acc.id.slice(0, 2), 6).toUpperCase(),
+        label: cleanText(acc.label || acc.id, 56),
+        provider: harnessLabel(acc.provider || acc.id),
+        fiveHour: null,
+        weekly: null,
+        fiveReset: "",
+        weekReset: "",
+        pacePct: null,
+        surplusPts: null,
+        advice: "",
+        expiringSoon: false,
+        active: false,
+        isRemaining: true,
+        isCredits: true,
+        creditsText,
+        creditsCompact: formatCompactCredits(acc.credits),
+      });
+    }
+
     return orderedRows;
   }
 
@@ -753,35 +849,50 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
       account.weeklyResetsAt ?? account.seven_day?.resets_at ?? account.resetsAt7d,
       nowMs,
     );
+    const shortCode = cleanText(account.short || label.slice(0, 2), 6).toUpperCase();
     if (fiveHour === null && weekly === null && Array.isArray(account.headline?.values)) {
       const headlineRem = clampPercent(account.headline.values[0]);
       items.push({
         id: cleanText(account.id || `${provider}:${label}`, 80),
+        shortCode,
         label,
         provider: harnessLabel(provider),
         fiveHour: null,
         weekly: headlineRem,
         fiveReset: "",
         weekReset: "",
+        pacePct: null,
+        surplusPts: null,
+        advice: "",
         expiringSoon: false,
         active: false,
         isRemaining: true,
+        isCredits: false,
+        creditsText: "",
+        creditsCompact: "",
       });
       continue;
     }
     items.push({
       id: cleanText(account.id || `${provider}:${label}`, 80),
+      shortCode,
       label,
       provider: harnessLabel(provider),
       fiveHour,
       weekly,
       fiveReset,
       weekReset,
+      pacePct: null,
+      surplusPts: null,
+      advice: "",
       expiringSoon: Boolean(
         account.expiringSoon || (weekly !== null && weekly < 65 && weekReset.endsWith("h")),
       ),
       active: Boolean(account.active || account.isCurrent),
       isRemaining: false,
+      isCredits: false,
+      creditsText: "",
+      creditsCompact: "",
     });
   }
   return items;
@@ -793,26 +904,71 @@ export function quotaForHarness(rawHarness, quotaAccounts = []) {
   if (!key || list.length === 0) return null;
 
   let match = null;
-  if (key === "claude") {
-    match = list.find((acc) => acc.id?.startsWith("claude:") || acc.provider === "Claude");
-  } else if (key === "codex") {
-    match = list.find((acc) => acc.id?.startsWith("codex:") || acc.provider === "Codex");
-  } else if (["agy", "antigravity", "gemini"].includes(key)) {
-    match =
-      list.find((acc) => acc.id === "antigravity:gemini") ||
-      list.find((acc) => acc.id?.startsWith("antigravity:") || acc.provider === "Agy");
+  switch (key) {
+    case "claude": {
+      match = list.find((acc) => acc.id?.startsWith("claude:") || acc.provider === "Claude");
+      break;
+    }
+    case "codex": {
+      match = list.find((acc) => acc.id?.startsWith("codex:") || acc.provider === "Codex");
+      break;
+    }
+    case "agy:claude":
+    case "antigravity:claude-gpt": {
+      match =
+        list.find((acc) => acc.id === "antigravity:claude-gpt") ||
+        list.find((acc) => acc.id?.startsWith("antigravity:") || acc.provider === "Agy");
+      break;
+    }
+    case "agy":
+    case "antigravity":
+    case "gemini": {
+      match =
+        list.find((acc) => acc.id === "antigravity:gemini") ||
+        list.find((acc) => acc.id?.startsWith("antigravity:") || acc.provider === "Agy");
+      break;
+    }
+    case "opencode":
+    case "openrouter": {
+      match = list.find(
+        (acc) => acc.accountId === "openrouter" || acc.id?.startsWith("openrouter:"),
+      );
+      break;
+    }
+    case "kiro": {
+      match = list.find((acc) => acc.accountId === "kiro" || acc.id?.startsWith("kiro:"));
+      break;
+    }
+    default: {
+      break;
+    }
   }
   if (!match) return null;
+  if (match.isCredits) {
+    return {
+      short: match.shortCode || "OR",
+      label: match.label,
+      pct: null,
+      isCredits: true,
+      creditsText: match.creditsText,
+      creditsCompact: match.creditsCompact || match.creditsText,
+    };
+  }
   const pct = match.weekly ?? match.fiveHour;
   if (pct === null || pct === undefined) return null;
   return {
+    short: match.shortCode || "",
     label: match.label,
     pct,
     fiveHour: match.fiveHour,
     weekly: match.weekly,
+    pacePct: match.pacePct ?? null,
+    surplusPts: match.surplusPts ?? null,
     reset: match.weekReset || match.fiveReset || "",
+    fiveReset: match.fiveReset || "",
     expiring: Boolean(match.expiringSoon),
     isRemaining: match.isRemaining !== false,
+    isCredits: false,
   };
 }
 
@@ -838,27 +994,66 @@ export function buildTelemetrySnapshot(chiefData, quotaAccounts = []) {
   }
 
   const quotaByHarness = {};
-  for (const key of ["claude", "codex", "agy", "antigravity", "gemini"]) {
+  for (const key of [
+    "claude",
+    "codex",
+    "agy",
+    "agy:claude",
+    "antigravity",
+    "gemini",
+    "opencode",
+    "kiro",
+  ]) {
     const q = quotaForHarness(key, quotaAccounts);
     if (q) quotaByHarness[key] = q;
   }
 
-  const fuelStrip = [];
-  const candidates = [
-    { short: "CL", key: "claude" },
-    { short: "CX", key: "codex" },
-    { short: "AG", key: "agy" },
-  ];
-  for (const item of candidates) {
-    const q = quotaByHarness[item.key];
-    if (q) {
-      fuelStrip.push({
-        short: item.short,
-        pct: q.pct,
-        reset: q.reset,
-        expiring: q.expiring,
-      });
+  const activeHarnesses = new Set(peers.map((p) => cleanText(p.harness || "", 24).toLowerCase()));
+  const list = Array.isArray(quotaAccounts) ? quotaAccounts : [];
+  const pctPools = [];
+  const priorityCredits = [];
+  const secondaryCredits = [];
+  for (const acc of list) {
+    if (!acc.isCredits) {
+      pctPools.push(acc);
+      continue;
     }
+    const isPriority =
+      activeHarnesses.has(acc.accountId) ||
+      (acc.accountId === "openrouter" &&
+        (!activeHarnesses.has("kiro") || activeHarnesses.has("opencode")));
+    if (isPriority) priorityCredits.push(acc);
+    else secondaryCredits.push(acc);
+  }
+
+  const fuelStrip = [];
+  for (const acc of [...pctPools, ...priorityCredits, ...secondaryCredits]) {
+    if (fuelStrip.length >= 5) break;
+    if (acc.isCredits) {
+      fuelStrip.push({
+        id: acc.id,
+        short: acc.shortCode || "OR",
+        label: acc.label,
+        isCredits: true,
+        creditsText: acc.creditsCompact || acc.creditsText,
+        fullCredits: acc.creditsText,
+      });
+      continue;
+    }
+    const pct = acc.weekly ?? acc.fiveHour;
+    if (pct === null || pct === undefined) continue;
+    fuelStrip.push({
+      id: acc.id,
+      short: acc.shortCode || acc.label.slice(0, 2).toUpperCase(),
+      label: acc.label,
+      pct,
+      fiveHour: acc.fiveHour,
+      pacePct: acc.pacePct ?? null,
+      surplusPts: acc.surplusPts ?? null,
+      reset: acc.weekReset || acc.fiveReset || "",
+      expiring: Boolean(acc.expiringSoon),
+      isCredits: false,
+    });
   }
 
   return {

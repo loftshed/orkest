@@ -195,12 +195,52 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     const monitorSnapshot = normalizeQuotaAccounts(
       {
         schema: "monitor.snapshot.v1",
-        accounts: [{ id: "claude", label: "Claude", provider: "claude" }],
+        accounts: [
+          { id: "claude", label: "Claude", short: "CL", provider: "claude" },
+          {
+            id: "antigravity",
+            label: "Antigravity",
+            short: "AG",
+            provider: "antigravity",
+          },
+          {
+            id: "kiro",
+            label: "Kiro",
+            short: "KI",
+            provider: "kiro",
+            credits: { hasCredits: true, balance: 8628.35, text: "8,628.35 cr" },
+          },
+          {
+            id: "openrouter",
+            label: "OpenCode · OpenRouter",
+            short: "OR",
+            provider: "openrouter",
+            credits: { hasCredits: true, unit: "USD", balance: 49.79, text: "$49.79" },
+          },
+        ],
+        lanes: [
+          {
+            accountId: "antigravity",
+            poolId: "gemini",
+            label: "Antigravity · Gemini",
+            surplusPts: -16,
+          },
+          {
+            accountId: "antigravity",
+            poolId: "claude-gpt",
+            label: "Antigravity · Claude & GPT",
+            surplusPts: 11,
+          },
+        ],
         sections: [
           {
             windowMins: 300,
             label: "5h",
-            entries: [{ accountId: "claude", pool: "all", pct: 84.4, resetsAt: null }],
+            entries: [
+              { accountId: "claude", pool: "all", pct: 84.4, resetsAt: null },
+              { accountId: "antigravity", pool: "gemini", tag: "G", pct: 92, resetsAt: null },
+              { accountId: "antigravity", pool: "claude-gpt", tag: "C", pct: 88, resetsAt: null },
+            ],
           },
           {
             windowMins: 10_080,
@@ -213,6 +253,20 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
                 expiring: true,
                 resetsAt: new Date(now + 180 * 60_000).toISOString(),
               },
+              {
+                accountId: "antigravity",
+                pool: "gemini",
+                tag: "G",
+                pct: 72,
+                resetsAt: new Date(now + 84 * 3_600_000).toISOString(),
+              },
+              {
+                accountId: "antigravity",
+                pool: "claude-gpt",
+                tag: "C",
+                pct: 61,
+                resetsAt: new Date(now + 84 * 3_600_000).toISOString(),
+              },
             ],
           },
         ],
@@ -221,11 +275,41 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     );
     expect(monitorSnapshot[0]).toMatchObject({
       label: "Claude",
+      shortCode: "CL",
       fiveHour: 84,
       weekly: 12,
+      pacePct: 2,
       weekReset: "3h",
       expiringSoon: true,
       isRemaining: true,
+    });
+    expect(monitorSnapshot[1]).toMatchObject({
+      label: "Antigravity · Gemini",
+      shortCode: "AG·G",
+      weekly: 72,
+      pacePct: 50,
+      surplusPts: -16,
+    });
+    expect(monitorSnapshot[2]).toMatchObject({
+      label: "Antigravity · Claude & GPT",
+      shortCode: "AG·C",
+      weekly: 61,
+      pacePct: 50,
+      surplusPts: 11,
+    });
+    expect(monitorSnapshot[3]).toMatchObject({
+      label: "Kiro",
+      shortCode: "KI",
+      isCredits: true,
+      creditsText: "8,628.35 cr",
+      creditsCompact: "8.6k",
+    });
+    expect(monitorSnapshot[4]).toMatchObject({
+      label: "OpenCode · OpenRouter",
+      shortCode: "OR",
+      isCredits: true,
+      creditsText: "$49.79",
+      creditsCompact: "$50",
     });
 
     const peers = extractPeersFromChiefStatus({
@@ -287,5 +371,27 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       effortLevel: 2,
     });
     expect(telemetry.fuelStrip[0]).toMatchObject({ short: "CL", pct: 12 });
+    expect(telemetry.quotaByHarness.agy).toMatchObject({ short: "AG·G", pct: 72 });
+    expect(telemetry.quotaByHarness["agy:claude"]).toMatchObject({ short: "AG·C", pct: 61 });
+    expect(telemetry.quotaByHarness.opencode).toMatchObject({
+      short: "OR",
+      isCredits: true,
+      creditsCompact: "$50",
+    });
+    expect(telemetry.quotaByHarness.kiro).toMatchObject({
+      short: "KI",
+      isCredits: true,
+      creditsCompact: "8.6k",
+    });
+    expect(telemetry.fuelStrip[3]).toMatchObject({
+      short: "OR",
+      isCredits: true,
+      creditsText: "$50",
+    });
+    expect(telemetry.fuelStrip[4]).toMatchObject({
+      short: "KI",
+      isCredits: true,
+      creditsText: "8.6k",
+    });
   });
 });
