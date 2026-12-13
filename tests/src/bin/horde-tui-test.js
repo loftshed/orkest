@@ -1060,7 +1060,7 @@ describe("terminal lifecycle", () => {
         statusCallback = callback;
         return;
       }
-      if (args[1] === "diff") {
+      if (args.includes("diff")) {
         diffCallback = callback;
         return;
       }
