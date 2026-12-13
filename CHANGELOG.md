@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.105.0
+
+- fix(efficiency): review and tidy fixes across hooks, handoff, monitor, diff, and skills
+- perf(daemon,handoff,work): throttle Stop monitor spawns, back off listener wake polling, prune runtime bundles, fix HTTP ack lock
+- perf(hooks): guard wait->PreInvocation double-delivery, emit compact roster deltas, throttle progress reminder
+- perf(ork-fast): SQL unread filter, stat-before-open revision cache, busy-healthy daemon check, line-scoped statusline
+- perf(mcp,monitor): fix shared schema mutation, compact monitor MCP output, skip cache-hit quota writes
+- docs(skills): slim orchestrate SKILL.md by 40% and align monitor credits gate
+- perf(tui,diff,policy): batch git diffs, precompile process regexes, memoize horde view frames, cache policy lookups
+- perf(runner,consult): single-pass stdout parsing, lazy fingerprints, bounded consult display, lean resumed briefs
+- feat(monitor,mailbox,statusline): add Kiro/OpenRouter providers and mailbox coordination updates
+
 ## 0.104.0
 
 - feat(monitor): show credit balances and account usage in compact views (#300)
