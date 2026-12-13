@@ -31,6 +31,17 @@ models or test idle activation. Restart an existing harness session after changi
 The checkout installer `plugins/orchestrate/install.sh` includes messaging setup. A native plugin
 copy can also run `scripts/install_mailbox.py` directly, so setup needs no separate AI intervention.
 
+`--trust-orkest-commands` is a separate opt-in, used only when the user asks to stop harness prompts
+for Orkest commands. It approves the listed `ork` subcommands (including `chief`, `horde --chief`,
+`policy show` and `setup --dry-run`) and the listed Orkest coordination scripts (with read/accept
+scoping on `authority.py` and `handoff.py`) in every harness; relative script paths, mutating
+policy/setup/authority/handoff commands and unlisted interpreters still ask. `run_agent.py` still
+enforces `credits.allow=false` from `config.json` across all harnesses, while Claude Code and OpenCode
+also re-prompt on `--allow-credits`, `--ignore-quota` and `--trust-codex-hooks`; generic shell stays
+prompted. `--untrust-orkest-commands` removes exactly the rules this setup added. Preview any setup
+change with `--dry-run`, and run `doctor --repair-messaging` again after moving the checkout or
+changing Python so the allow rules point at the installed absolute paths.
+
 **Native first.** Choose the transport for the recipient's harness and account. Use native tools for teammates in
 the current harness and account, including when the task comes from an outside coordinator. A session of
 the same harness under another account (another config home, such as `~/.claude-personal` beside

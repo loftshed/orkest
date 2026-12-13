@@ -42,9 +42,11 @@ Results are cached for about 3 minutes. Pass `refresh: true` only after heavy us
    tasks, aiming for about `burnPctPerHour`; otherwise prefer the highest positive `surplusPts`. Quota never
    overrides capability: do not send work to a weaker model just because it has quota to spare.
 3. If the natural route is blocked, say so with its refill time, then offer the next allowed route or
-   waiting, whichever the task tolerates. A route on credits is not blocked. When the user asked for it,
-   use it without asking again and mention the credits in passing, as in "Using Codex (on credits,
-   62,168 cr left)"; the same when no free pool fits. Never pick it over free quota on your own.
+   waiting, whichever the task tolerates. A route on credits is not blocked; it spends the account's
+   credit balance. When the user asked for it, use it without asking again, mention the credits in
+   passing, as in "Using Codex (on credits, 62,168 cr left)", and pass `--allow-credits` when
+   orchestrate launches there; the same when no free pool fits. Never pick it over free quota on your
+   own.
 4. For long or parallel work, check `availableNowPct` as well as the weekly surplus.
 5. Report the choice in one line, for example: "Using Codex (+12 pts, 64% usable now); personal Claude
    is under-used but not authorized for this task."
@@ -53,6 +55,8 @@ Results are cached for about 3 minutes. Pass `refresh: true` only after heavy us
 
 orchestrate reads this data itself: `run_agent.py quota` shows quota per route (`codex`, `agy`
 Gemini, `agy` Claude/GPT-OSS), the runner refuses to launch into an exhausted pool (exit 15), and
-`coordinator.py recommend` with `"access": "live"` ranks candidates by it. A pool on credits passes the
-gate (the run prints `AGENT_LIFECYCLE=quota_credits` with the balance). The ranking breaks ties between
+`coordinator.py recommend` with `"access": "live"` ranks candidates by it. A pool on credits is
+refused too (exit 18) unless the user allows spending the balance and the launch passes
+`--allow-credits`; an allowed run prints `AGENT_LIFECYCLE=quota_credits` with the balance, and a
+Codex run stops if its account starts spending credits mid-run. The ranking breaks ties between
 validated routes; it does not replace orchestrate's route table or live model catalog check.
