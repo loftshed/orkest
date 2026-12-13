@@ -1,0 +1,31 @@
+{
+  "name": "Orkest",
+  "about": "Orkest swarm coordinator, Chief overview, live peers, and quota monitor",
+  "focusable": true,
+  "overlay": {
+    "width": 520,
+    "height": 660
+  },
+  "palette": [
+    {
+      "name": "Orkest: Swarm View",
+      "command": "orkest.swarm"
+    },
+    {
+      "name": "Orkest: Chief Overview",
+      "command": "orkest.chief"
+    },
+    {
+      "name": "Orkest: Live Peers",
+      "command": "orkest.peers"
+    },
+    {
+      "name": "Orkest: Quota Monitor",
+      "command": "orkest.quota"
+    },
+    {
+      "name": "Orkest: Floating Desk Window",
+      "command": "orkest.window"
+    }
+  ]
+}

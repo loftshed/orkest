@@ -1,0 +1,397 @@
+// Pure view-model helpers for the Orkest Herdr Desktop GPUI mod.
+// No `gpui-kit` or `herdr` runtime imports so this module is directly unit-testable in Node.
+
+export const MODES = Object.freeze([
+  { id: "swarm", label: "Swarm", shortcut: "1" },
+  { id: "chief", label: "Chief", shortcut: "2" },
+  { id: "peers", label: "Peers", shortcut: "3" },
+  { id: "quota", label: "Quota", shortcut: "4" },
+]);
+
+const HARNESS_LABELS = Object.freeze({
+  agy: "Agy",
+  claude: "Claude",
+  codex: "Codex",
+  gemini: "Agy",
+  kiro: "Kiro",
+  opencode: "OpenCode",
+});
+
+export function cleanText(value, limit = 140) {
+  if (typeof value !== "string") return "";
+  const compact = value.replaceAll(/\s+/gu, " ").trim();
+  if (compact.length <= limit) return compact;
+  return `${compact.slice(0, Math.max(1, limit - 1))}…`;
+}
+
+export function shortMartianName(fullName, fallback = "agent") {
+  const clean = cleanText(fullName, 120);
+  if (!clean) return fallback;
+  const first = clean.split("-", 1)[0];
+  return first || clean;
+}
+
+export function harnessLabel(harness) {
+  const key = cleanText(String(harness || ""), 32).toLowerCase();
+  return HARNESS_LABELS[key] || (key ? key[0].toUpperCase() + key.slice(1) : "Agent");
+}
+
+export function normalizeStatus(rawStatus, runtimeState) {
+  const lower = cleanText(String(rawStatus || ""), 32).toLowerCase();
+  if (["blocked", "error", "failed", "waiting", "needs_input"].includes(lower)) return "blocked";
+  if (
+    ["working", "running", "busy", "active", "planning", "testing", "review", "starting"].includes(
+      lower,
+    )
+  ) {
+    return "working";
+  }
+  if (["done", "complete", "completed", "accepted", "supported", "finished"].includes(lower)) {
+    return "done";
+  }
+  if (cleanText(String(runtimeState || ""), 32).toLowerCase() === "running") return "working";
+  return "idle";
+}
+
+export function statusColorKey(status) {
+  switch (status) {
+    case "blocked": {
+      return "blocked";
+    }
+    case "working": {
+      return "working";
+    }
+    case "done": {
+      return "done";
+    }
+    default: {
+      return "idle";
+    }
+  }
+}
+
+export function statusLabel(status) {
+  switch (status) {
+    case "blocked": {
+      return "Needs attention";
+    }
+    case "working": {
+      return "Working";
+    }
+    case "done": {
+      return "Done";
+    }
+    default: {
+      return "Idle";
+    }
+  }
+}
+
+export function formatRelativeAge(timestampMs, nowMs = Date.now()) {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return "";
+  const seconds = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
+  if (seconds < 45) return "now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h`;
+  return `${Math.floor(seconds / 86_400)}d`;
+}
+
+export function formatResetCountdown(isoOrMs, nowMs = Date.now()) {
+  let target = NaN;
+  if (typeof isoOrMs === "number") target = isoOrMs;
+  else if (typeof isoOrMs === "string") target = Date.parse(isoOrMs);
+  if (!Number.isFinite(target)) return "";
+  const remainingSec = Math.max(0, Math.floor((target - nowMs) / 1000));
+  if (remainingSec < 60) return "<1m";
+  const hours = Math.floor(remainingSec / 3600);
+  const minutes = Math.floor((remainingSec % 3600) / 60);
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    const remHours = hours % 24;
+    return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+  }
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  return `${minutes}m`;
+}
+
+/**
+ * Merge live Herdr Core `terminals()` / `panes()` with Orkest room/peer snapshots into a unified
+ * list of agent rows for the Swarm view.
+ */
+export function buildSwarmRows({ room = null, terminals = [], panes = [], peers = [] } = {}) {
+  const terminalList = Array.isArray(terminals) ? terminals : [];
+  const paneList = Array.isArray(panes) ? panes : [];
+  const peerList = Array.isArray(peers) ? peers : [];
+  const terminalByAddress = new Map();
+  for (const term of terminalList) {
+    const addr = cleanText(term?.address || term?.id || "", 128);
+    if (addr) terminalByAddress.set(addr, term);
+  }
+  const paneByTerminal = new Map();
+  for (const pane of paneList) {
+    if (pane?.terminal) paneByTerminal.set(pane.terminal, pane);
+  }
+  const peerBySession = new Map();
+  for (const peer of peerList) {
+    if (peer?.session) peerBySession.set(peer.session, peer);
+  }
+
+  const rows = [];
+  const seenTerminals = new Set();
+  const seenSessions = new Set();
+
+  const pushRow = (row) => {
+    if (row.terminal) seenTerminals.add(row.terminal);
+    if (row.session) seenSessions.add(row.session);
+    rows.push(row);
+  };
+
+  if (room && typeof room === "object") {
+    const conductor = room.conductor && typeof room.conductor === "object" ? room.conductor : null;
+    if (conductor) {
+      const session = cleanText(conductor.session?.id || conductor.session || "", 128);
+      const peer = peerBySession.get(session) || null;
+      const terminal = cleanText(
+        room.hcCoordinatorTerminalId || conductor.hcTerminalId || peer?.hcTerminalId || "",
+        128,
+      );
+      const liveTerm = terminal ? terminalByAddress.get(terminal) : null;
+      const labels = liveTerm?.labels || {};
+      const fullName = cleanText(
+        conductor.name || peer?.name || labels["orkest.agent"] || "Coordinator",
+        120,
+      );
+      const status = normalizeStatus(
+        liveTerm?.status || conductor.status || peer?.state,
+        conductor.runtimeState,
+      );
+      pushRow({
+        id: "conductor",
+        depth: 0,
+        role: "Coordinator",
+        shortName: shortMartianName(fullName, "Coordinator"),
+        fullName,
+        harness: harnessLabel(conductor.engine || peer?.harness || labels["orkest.harness"]),
+        model: cleanText(conductor.model || peer?.model || labels["orkest.model"] || "", 60),
+        stage: cleanText(conductor.progress?.stage || labels["orkest.stage"] || "", 40),
+        task: cleanText(
+          conductor.progress?.task || labels["orkest.task"] || room.objective || "",
+          120,
+        ),
+        status,
+        terminal,
+        pane: terminal ? paneByTerminal.get(terminal)?.pane || "" : "",
+        hasPane: Boolean(terminal && paneByTerminal.has(terminal)),
+        pinned: Boolean(liveTerm?.pinned),
+        session,
+        roomId: room.id || "",
+        cwd: cleanText(liveTerm?.cwd || conductor.cwd || room.cwd || "", 200),
+        branch: cleanText(liveTerm?.branch || conductor.branch || "", 80),
+      });
+    }
+
+    const roomAgents = Array.isArray(room.agents) ? room.agents : [];
+    for (const agent of roomAgents) {
+      if (!agent || typeof agent !== "object") continue;
+      const session = cleanText(agent.session?.id || agent.nativeSession || "", 128);
+      const peer = peerBySession.get(session) || null;
+      const terminal = cleanText(
+        agent.hcTerminalId || agent.progress?.hcTerminalId || peer?.hcTerminalId || "",
+        128,
+      );
+      const liveTerm = terminal ? terminalByAddress.get(terminal) : null;
+      const labels = liveTerm?.labels || {};
+      const fullName = cleanText(
+        agent.name ||
+          agent.progress?.name ||
+          peer?.name ||
+          labels["orkest.agent"] ||
+          agent.id ||
+          "worker",
+        120,
+      );
+      const status = normalizeStatus(
+        liveTerm?.status || agent.progress?.stage || agent.status,
+        agent.runtimeState,
+      );
+      pushRow({
+        id: cleanText(agent.id || session || terminal || fullName, 128),
+        depth: agent.parent && agent.parent !== "conductor" ? 2 : 1,
+        role: agent.role === "lead" ? "Lead" : cleanText(agent.workforceRole || "", 32),
+        shortName: shortMartianName(fullName, agent.id || "worker"),
+        fullName,
+        harness: harnessLabel(agent.engine || peer?.harness || labels["orkest.harness"]),
+        model: cleanText(agent.model || peer?.model || labels["orkest.model"] || "", 60),
+        stage: cleanText(agent.progress?.stage || labels["orkest.stage"] || "", 40),
+        task: cleanText(
+          agent.progress?.task || agent.objective || labels["orkest.task"] || "",
+          120,
+        ),
+        status,
+        terminal,
+        pane: terminal ? paneByTerminal.get(terminal)?.pane || "" : "",
+        hasPane: Boolean(terminal && paneByTerminal.has(terminal)),
+        pinned: Boolean(liveTerm?.pinned),
+        session,
+        roomId: room.id || "",
+        cwd: cleanText(liveTerm?.cwd || agent.cwd || "", 200),
+        branch: cleanText(liveTerm?.branch || agent.branch || "", 80),
+      });
+    }
+  }
+
+  // Also include live Herdr Core terminals carrying Orkest labels or agent status that aren't already in the room.
+  for (const term of terminalList) {
+    const addr = cleanText(term?.address || term?.id || "", 128);
+    if (!addr || seenTerminals.has(addr)) continue;
+    const labels = term?.labels && typeof term.labels === "object" ? term.labels : {};
+    const hasOrkestLabel = Boolean(labels["orkest.agent"] || labels["orkest.session"]);
+    const isAgentProgram = Boolean(term?.program?.agent || term?.status);
+    if (!hasOrkestLabel && !isAgentProgram) continue;
+    const session = cleanText(labels["orkest.session"] || "", 128);
+    if (session && seenSessions.has(session)) continue;
+    const roomLabel = cleanText(labels["orkest.room"] || "", 128);
+    if (room?.id && roomLabel && roomLabel !== room.id) continue;
+    const fullName = cleanText(
+      labels["orkest.agent"] || term?.name || term?.program?.name || addr,
+      120,
+    );
+    pushRow({
+      id: `hc:${addr}`,
+      depth: term?.parent && seenTerminals.has(term.parent) ? 1 : 0,
+      role: cleanText(labels["orkest.role"] || "", 32),
+      shortName: shortMartianName(fullName, addr),
+      fullName,
+      harness: harnessLabel(labels["orkest.harness"] || term?.program?.key || ""),
+      model: cleanText(labels["orkest.model"] || "", 60),
+      stage: cleanText(labels["orkest.stage"] || "", 40),
+      task: cleanText(labels["orkest.task"] || term?.title || "", 120),
+      status: normalizeStatus(term?.status, ""),
+      terminal: addr,
+      pane: paneByTerminal.get(addr)?.pane || "",
+      hasPane: paneByTerminal.has(addr),
+      pinned: Boolean(term?.pinned),
+      session,
+      roomId: roomLabel,
+      cwd: cleanText(term?.cwd || "", 200),
+      branch: cleanText(term?.branch || "", 80),
+    });
+  }
+
+  return rows;
+}
+
+export function summarizeCounts(rows) {
+  const counts = { total: 0, working: 0, blocked: 0, done: 0, idle: 0 };
+  const list = Array.isArray(rows) ? rows : [];
+  for (const row of list) {
+    counts.total += 1;
+    const key = ["blocked", "working", "done"].includes(row.status) ? row.status : "idle";
+    counts[key] += 1;
+  }
+  return counts;
+}
+
+/**
+ * Compute new `blocked` or `done` transitions that should fire a clickable desktop toast.
+ */
+export function detectNotificationTransitions(previousMap, rows) {
+  const notifications = [];
+  const nextMap = new Map();
+  const list = Array.isArray(rows) ? rows : [];
+  for (const row of list) {
+    const key = row.terminal || row.session || row.id;
+    if (!key) continue;
+    nextMap.set(key, row.status);
+    if (!(previousMap instanceof Map) || previousMap.size === 0) continue;
+    const prev = previousMap.get(key);
+    if (prev === row.status) continue;
+    if (row.status === "blocked") {
+      notifications.push({
+        key,
+        title: `${row.shortName} needs attention`,
+        body: row.task || `${row.harness} is waiting for input`,
+        level: "warning",
+        terminal: row.terminal,
+      });
+    } else if (row.status === "done" && prev === "working") {
+      notifications.push({
+        key,
+        title: `${row.shortName} finished`,
+        body: row.task || `${row.harness} completed its turn`,
+        level: "success",
+        terminal: row.terminal,
+      });
+    }
+  }
+  return { nextMap, notifications };
+}
+
+/**
+ * Normalize `ork monitor --json` (or cached quota snapshot) into clean rows for the Quota tab.
+ */
+export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
+  let rawList = [];
+  if (Array.isArray(payload?.accounts)) rawList = payload.accounts;
+  else if (Array.isArray(payload)) rawList = payload;
+  const items = [];
+  for (const account of rawList) {
+    if (!account || typeof account !== "object") continue;
+    const label = cleanText(account.label || account.name || account.id || "Account", 48);
+    const provider = cleanText(account.provider || account.harness || "", 24);
+    const fiveHour = clampPercent(
+      account.fiveHourPercent ??
+        account.five_hour?.utilization ??
+        account.sessionPercent ??
+        account.pct5h,
+    );
+    const weekly = clampPercent(
+      account.weeklyPercent ??
+        account.seven_day?.utilization ??
+        account.weekPercent ??
+        account.pct7d,
+    );
+    const fiveReset = formatResetCountdown(
+      account.fiveHourResetsAt ?? account.five_hour?.resets_at ?? account.resetsAt5h,
+      nowMs,
+    );
+    const weekReset = formatResetCountdown(
+      account.weeklyResetsAt ?? account.seven_day?.resets_at ?? account.resetsAt7d,
+      nowMs,
+    );
+    items.push({
+      id: cleanText(account.id || `${provider}:${label}`, 80),
+      label,
+      provider: harnessLabel(provider),
+      fiveHour,
+      weekly,
+      fiveReset,
+      weekReset,
+      expiringSoon: Boolean(
+        account.expiringSoon || (weekly !== null && weekly < 65 && weekReset.endsWith("h")),
+      ),
+      active: Boolean(account.active || account.isCurrent),
+    });
+  }
+  return items;
+}
+
+export function clampPercent(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+/** Format `terminalRows()` output into plain readable lines for the live screen drawer. */
+export function formatTerminalRows(snapshot, maxLines = 28) {
+  if (!snapshot || !Array.isArray(snapshot.rows)) return [];
+  const lines = snapshot.rows.map((row) =>
+    Array.isArray(row?.cells)
+      ? row.cells
+          .map((cell) => cell?.text || " ")
+          .join("")
+          .trimEnd()
+      : "",
+  );
+  while (lines.length > 0 && !lines.at(-1)) lines.pop();
+  return lines.slice(-maxLines);
+}
