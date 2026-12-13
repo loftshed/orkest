@@ -274,3 +274,17 @@ Use **Ctrl-b Tab** to switch between conversation and tree, **Ctrl-b d** to deta
 `ork horde --attach-room ID` to reconnect. `--view` opens only the live tree. Closing a view does not
 cancel workers. If the coordinator terminal has ended, `--view` still inspects the recorded work;
 the launcher does not silently start a replacement coordinator.
+
+### Room storage and offline views
+
+`--json` outputs room JSON, `--print` renders one frame, and `--fixture` reads saved state offline.
+None starts models:
+
+```bash
+node src/bin/ork.mjs horde --fixture /path/to/room.json --print --width 120
+```
+
+Rooms use `agent-executor.room.v1` in `<agent-executor cache>/mailbox-v1/rooms.db`. Node owns this SQLite
+WAL store; Python uses the bundled `room_store.py` bridge. Legacy `rooms/*.json` records migrate on
+access into the database and `rooms.v1-backup/`. Invalid JSON stays in `rooms/` and appears in listing
+errors. Backups are outside live discovery; updates write only SQLite.

@@ -1078,10 +1078,10 @@ pub fn progress_reminder(base: &Path, peer: &Value, starting: bool) -> String {
             || (!assignments.is_empty() && !assignments.iter().any(|a| a.title == r.task))
     });
     if !starting {
+        // A completed report with no new assignment has nothing left to update.
         if let Some(ref r) = row
-            && !r.stale
             && !changed
-            && r.stage != "complete"
+            && (r.stage == "complete" || !r.stale)
         {
             return String::new();
         }
@@ -1092,6 +1092,11 @@ pub fn progress_reminder(base: &Path, peer: &Value, starting: bool) -> String {
             return String::new();
         }
     }
+    let first = starting
+        || peer
+            .get("progressReminderAt")
+            .and_then(Value::as_str)
+            .is_none_or(|last| paths::parse_iso8601_utc_secs(last).is_none());
     let stamp = paths::format_utc_iso_z(paths::utc_now_secs());
     let _ = identity::annotate_peer(
         base,
@@ -1114,6 +1119,13 @@ pub fn progress_reminder(base: &Path, peer: &Value, starting: bool) -> String {
     } else {
         "not recorded"
     };
+    if !first {
+        // One line after the first tutorial: the command template already landed at SessionStart.
+        return format!(
+            "Orkest footer progress is {health}. Update: \
+             {command} --goal 'overall goal' --task 'current task' --stage working."
+        );
+    }
     format!(
         "Orkest footer progress is {health}. For substantive work, report your actual goal, task and stage with \
          {command} --goal 'overall goal' --task 'current task' --stage working. \

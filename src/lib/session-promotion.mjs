@@ -134,7 +134,14 @@ export async function refreshPromotedTerminal({ peer, room, root, env = process.
 
 /** Adopt the caller's running conversation; this never launches a replacement harness. */
 export async function promoteSession(
-  { session, room: explicitRoom, cwd, objective, engine: requestedEngine } = {},
+  {
+    session,
+    room: explicitRoom,
+    cwd,
+    objective,
+    engine: requestedEngine,
+    announceCoordinator = false,
+  } = {},
   {
     env = process.env,
     root = mailboxRoot(env),
@@ -245,6 +252,8 @@ export async function promoteSession(
       throw new Error(
         "An authority-managed room requires its existing leadership handoff workflow",
       );
+    if (room.authority && announceCoordinator)
+      throw new Error("Read the current coordinator through authority.py show for this team");
     if (
       !explicitRoom &&
       !env.ORKEST_SWARM_ROOM &&
@@ -284,7 +293,17 @@ export async function promoteSession(
       ...(peer.paneId && { paneId: peer.paneId }),
       ...(peer.terminalServer && { terminalServer: peer.terminalServer }),
     };
-    room.promotion = { association, session: peer.session, startedAt: peer.startedAt };
+    const isSameAppointment =
+      room.promotion?.session === peer.session && room.promotion?.startedAt === peer.startedAt;
+    const appointedAt =
+      (isSameAppointment && room.promotion.appointedAt) ||
+      (announceCoordinator ? new Date(now).toISOString() : undefined);
+    room.promotion = {
+      association,
+      session: peer.session,
+      startedAt: peer.startedAt,
+      ...(appointedAt && { appointedAt }),
+    };
     if (peer.herdrPaneId) room.herdrCoordinatorPaneId = peer.herdrPaneId;
     if (peer.herdrEndpoint) room.herdrEndpoint = peer.herdrEndpoint;
     if (peer.herdrWorkspaceId) room.herdrWorkspaceId = peer.herdrWorkspaceId;

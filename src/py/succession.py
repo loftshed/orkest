@@ -76,11 +76,16 @@ def fresh_view() -> dict[str, Any] | None:
     return module("quota").snapshot()
 
 
+def snapshot_path() -> Path:
+    """monitor's cached view: the file every hook reads, and the only thing a hook can watch for change."""
+    cache = Path(os.environ.get("MONITOR_CACHE_DIR") or Path.home() / ".cache" / "monitor").expanduser()
+    return cache / "snapshot.json"
+
+
 def cached_view() -> dict[str, Any] | None:
     """monitor's last view without any network call, for turn hooks; None when nothing is cached yet."""
-    cache = Path(os.environ.get("MONITOR_CACHE_DIR") or Path.home() / ".cache" / "monitor").expanduser()
     command = module("quota").monitor_command()
-    if not command or not (cache / "snapshot.json").is_file():
+    if not command or not snapshot_path().is_file():
         return None  # with no cache, --max-age would still fetch: a hook never waits on the network
     try:
         completed = subprocess.run(
@@ -381,7 +386,15 @@ def account_of(
     return None, f"{len(matches)} monitor Claude accounts use {home}; set configDir on exactly one"
 
 
-def pool_for(harness: str, model: str | None, account_id: str, view: dict[str, Any], config: dict[str, Any]) -> dict:
+def pool_for(
+    harness: str,
+    model: str | None,
+    account_id: str,
+    view: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    assessed: list[dict[str, Any]] | None = None,
+) -> dict:
     """The pool a session pays from: the route's lane on its own account."""
     engine = HARNESS_ENGINE[harness]
     lanes = module("quota").pool_lanes(engine, model or engine, view)
@@ -389,7 +402,8 @@ def pool_for(harness: str, model: str | None, account_id: str, view: dict[str, A
     if lane is None:
         return {}
     key = f"{account_id}:{lane.get('poolId')}"
-    return next((pool for pool in pools(view, config) if pool["pool"] == key), {})
+    available = pools(view, config) if assessed is None else assessed
+    return next((pool for pool in available if pool["pool"] == key), {})
 
 
 def rank(pool: dict[str, Any]) -> tuple:
@@ -441,7 +455,7 @@ def propose(
     if account_id is None:
         refusals.append(why)
         return result
-    lead_pool = pool_for(lead["harness"], lead.get("model"), account_id, view, config)
+    lead_pool = pool_for(lead["harness"], lead.get("model"), account_id, view, config, assessed=available)
     if not lead_pool:
         refusals.append(f"monitor reports no pool for {lead['harness']} on account '{account_id}'")
         return result

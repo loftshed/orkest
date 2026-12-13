@@ -121,7 +121,7 @@ The coordinator enforces review and the per-member cap; see [coordinator.md](coo
   it (`timed_out`, 12), and agy gets `--print-timeout` 90 s after it. `--deadline` only shortens that
   wait. [Auto-correct rounds](#auto-correct-rounds) share one `--timeout`. A coordinator dispatch
   passes `--timeout` only when given one; see [coordinator.md](coordinator.md#initialize-and-dispatch).
-- After a nonzero executor exit the catalog is refreshed to record whether the model still exists.
+- After a nonzero executor exit, the runner refreshes the catalog only when stderr or the provider error indicates a model availability failure.
   A possibly mutating run is never retried; `--retry-read-only <1-3>` retries only unchanged,
   empty-scope transient failures and keeps every attempt.
 
@@ -131,6 +131,33 @@ Every new run also has dedicated [mailbox sessions](mailbox.md#runs-conductor-an
 and worker messages. Questions and replies use ordinary CLI tool calls inside the existing executor
 session; provider text streaming is not required. This does not expose internal reasoning or automatically
 record every native host message.
+
+## Status and exit codes
+
+| Exit              | Status                                          | Meaning / action                                                                                                                                              |
+| ----------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 0                 | `completed`                                     | Clean run, gates passed. Still review the diff                                                                                                                |
+| 1                 | `failed`                                        | Executor failed or reported FAILED                                                                                                                            |
+| 3                 | `empty_output`                                  | No output; check `provider_error` and logs                                                                                                                    |
+| 4                 | —                                               | Bad arguments, spec, route or effort; fix the call                                                                                                            |
+| 11 / 12 / 13      | — / `timed_out`                                 | Catalog failure / timeout / CLI not installed                                                                                                                 |
+| 15                | —                                               | Quota pool exhausted at launch and no credit balance; pick another fitting route or wait for refill                                                           |
+| 16                | `provider_quota_exhausted`                      | The provider's own error says quota, credits or rate limit (e.g. 429); retry later or elsewhere                                                               |
+| 17                | —                                               | Hosted model sent to OpenCode; use the native engine named in the error                                                                                       |
+| 18                | —                                               | Pool on credits at launch; pick another fitting route, or `--allow-credits` only with the user's permission                                                   |
+| 19                | `stopped_credits`                               | The Codex account started spending credits mid-run; partial work kept, never verified; report it to the user                                                  |
+| 20                | `no_changes`                                    | `--expect-changes` but nothing changed                                                                                                                        |
+| 21                | `history_violation`                             | This worktree's branch/HEAD/reflog changed                                                                                                                    |
+| 22                | `scope_violation`                               | Changes outside the allowed paths                                                                                                                             |
+| 23                | `malformed_report`                              | Report headings or STATUS unusable                                                                                                                            |
+| 24                | `blocked`                                       | Executor reported a blocker; consult or resume with evidence                                                                                                  |
+| 25 / 26           | `verification_failed` / `verification_mutation` | A gate failed / a gate changed files                                                                                                                          |
+| 27                | —                                               | Another runner holds the worktree lease                                                                                                                       |
+| 28                | —                                               | Task deadline passed before dispatch                                                                                                                          |
+| 30 / 31 / 32 / 33 | —                                               | `steer`: job already finished / job in another worktree / runner process not found / steer rejected (no session ID yet, not taken in time, or a pre-0.11 job) |
+
+Never present delegation as successful unless the status is `completed` and your review accepts the
+diff. Keep a `blocked` result blocked through a later consultation or correction.
 
 ## Auto-correct rounds
 
@@ -287,6 +314,24 @@ usage record, and in that case it is reported unknown, not zero. For auto-correc
 native dollar cost is reduced by the same cumulative baseline as the token totals; the ordinary resumed
 path remains unchanged.
 
+## Probe a candidate patch
+
+Use `run_agent.py probe` to run a test command against an isolated `/tmp` overlay. From the target
+repository, copy only the needed files, apply a candidate patch there, and put the test command after
+`--`:
+
+```bash
+python3 <orkest-checkout>/src/py/run_agent.py probe \
+  --copy src/module.py \
+  --patch /tmp/candidate.patch \
+  -- python3 -m unittest tests.test_module
+```
+
+The command runs from the overlay with temporary and cache directories redirected there; the source
+checkout is unchanged. The command is executed without a shell. Use repeatable `--copy PATH` arguments
+when the patch or test needs additional source files. When running outside the target repository, use
+`--target-repo PATH` and pass the test command as one quoted `--cmd` string instead.
+
 ## State and retention
 
 Foreground artifacts go to `<cache>/runs-v1`, detached ones to `<cache>/jobs-v1`. `prune` removes old
@@ -300,3 +345,18 @@ most once a day.
 [defaults](../../../../references/routes.default.json) overlaid by `~/.config/orchestrate/config.json`
 (`$AGENT_EXECUTOR_CONFIG`, or under `$XDG_CONFIG_HOME`). `init` writes a starter config. `doctor`
 reports the host, installed CLI versions, skill installs, and stale copies.
+
+## Skill development gate
+
+Read [evals/README.md](../evals/README.md) before changing conductor behavior; it lists the critical
+criteria and defers model-based calibration until the maintainer asks. From the repository root, where
+tests live outside the shipped skill:
+
+```bash
+python3 -m py_compile src/py/*.py
+python3 -m unittest discover -s tests/src/py -p 'test_*.py'
+```
+
+Feature and command changes also pass `node scripts/validate.js` and the repository's Prettier check;
+regenerate the README with `corepack pnpm readme` after changing an `ork` command, slash command or the
+terminal UI.

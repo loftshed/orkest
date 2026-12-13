@@ -10,7 +10,7 @@ Kiro account credits and OpenCode's OpenRouter wallet are reported as balances w
 Reset history and banked reset expiry are separate from weekly rollovers. Announcements have unverified eligibility and never change pacing. A passed cached reset needs a provider refresh to confirm a refill.
 Percentages are per-account allowances. surplusPts = weekly % left minus even-pace remainder; positive is under-used capacity lost at reset.
 Prefer expiring pools (near weekly rollover) and larger tasks there; pools <10% usable now fit small tasks only.
-Status "credits" (Codex after weekly quota) takes any task metered against persistent credits, ranked after free quota; only "blocked" cannot run work.
+Status "credits" (Codex after weekly quota) spends persistent credits. Use only with permission to spend, even if no free pool fits.
 Respect user rules when switching accounts changes billing context (work vs personal).`;
 
 const TOOLS = [
@@ -85,37 +85,44 @@ function compactView(view) {
   return {
     schema: view.schema,
     generatedAt: view.generatedAt,
-    accounts: view.accounts.map((a) => ({
-      id: a.id,
-      label: a.label,
-      provider: a.provider,
-      billing: a.billing,
-      ok: a.ok,
-      error: a.error,
-      ageMinutes: a.ageMinutes,
-      ...(a.resetCredits && { resetCredits: a.resetCredits }),
-      ...(a.resetDetails.length > 0 && { resetDetails: a.resetDetails }),
-      ...(a.resetAnnouncements.length > 0 && {
-        resetAnnouncements: a.resetAnnouncements,
-        announcementPolicy: "Eligibility unverified; never used for pacing",
-      }),
-      ...(a.credits && {
-        credits: {
-          text: a.credits.text,
-          unlimited: a.credits.unlimited,
-          ...(a.credits.unit && { unit: a.credits.unit }),
-          ...(a.credits.resetDate && { resetDate: a.credits.resetDate }),
-        },
-      }),
-      windows: a.windows.map((w) => ({
-        label: w.label,
-        remainingPct: Math.round(w.remainingPct),
-        resetsAt: w.resetsAt,
-        ...(w.resetAwaitingRefresh && { resetAwaitingRefresh: true }),
-        ...(w.exhausted && { exhausted: true }),
-        ...(w.blockedBy && { blockedBy: w.blockedBy }),
-      })),
-    })),
+    accounts: view.accounts.map((a) => {
+      const banked = a.resetCredits;
+      const hasBanked = Boolean(
+        banked && (banked.availableCount > 0 || (banked.credits?.length ?? 0) > 0),
+      );
+      return {
+        id: a.id,
+        label: a.label,
+        provider: a.provider,
+        billing: a.billing,
+        ok: a.ok,
+        error: a.error,
+        ageMinutes: a.ageMinutes,
+        ...(hasBanked && { resetCredits: banked }),
+        ...(a.resetDetails.length > 0 &&
+          !(banked && banked.availableCount === 0) && { resetDetails: a.resetDetails }),
+        ...(a.resetAnnouncements.length > 0 && {
+          resetAnnouncements: a.resetAnnouncements,
+          announcementPolicy: "Eligibility unverified; never used for pacing",
+        }),
+        ...(a.credits && {
+          credits: {
+            text: a.credits.text,
+            ...(a.credits.unlimited && { unlimited: true }),
+            ...(a.credits.unit && { unit: a.credits.unit }),
+            ...(a.credits.resetDate && { resetDate: a.credits.resetDate }),
+          },
+        }),
+        windows: a.windows.map((w) => ({
+          label: w.label,
+          remainingPct: Math.round(w.remainingPct),
+          ...(w.resetsAt != null && { resetsAt: w.resetsAt }),
+          ...(w.resetAwaitingRefresh && { resetAwaitingRefresh: true }),
+          ...(w.exhausted && { exhausted: true }),
+          ...(w.blockedBy && { blockedBy: w.blockedBy }),
+        })),
+      };
+    }),
     lanes: compactLanes(view.lanes, billing),
   };
 }
@@ -130,7 +137,12 @@ function compactLanes(lanes, billing) {
       billing: billing[l.accountId] ?? null,
       families: l.families,
       status: l.status,
-      ...(l.credits && { credits: { text: l.credits.text, unlimited: l.credits.unlimited } }),
+      ...(l.credits && {
+        credits: {
+          text: l.credits.text,
+          ...(l.credits.unlimited && { unlimited: true }),
+        },
+      }),
       availableNowPct: Math.round(l.availableNowPct),
       surplusPts: l.surplusPts,
       blockedUntil: l.blockedUntil,
@@ -144,20 +156,20 @@ function compactLanes(lanes, billing) {
     }));
 }
 
-export function summarizeLanes(lanes) {
+export function summarizeLanes(lanes, billing = {}) {
   let rank = 0;
   return lanes
     .filter((l) => !l.redundant)
     .map((l) => {
-      if (l.status === "credits")
-        return `${++rank}. ${l.label}${l.route ? ` [${l.route}]` : ""}: ${l.advice}`;
-      if (l.status !== "available")
-        return `✗ ${l.label}${l.route ? ` [${l.route}]` : ""}: ${l.advice}`;
+      const context = billing[l.accountId] || "billing unknown";
+      const label = `${l.label} [${l.accountId}, ${context}${l.route ? `, ${l.route}` : ""}]`;
+      if (l.status === "credits") return `${++rank}. ${label}: ${l.advice} (permission required)`;
+      if (l.status !== "available") return `✗ ${label}: ${l.advice}`;
       const pts =
         l.surplusPts == null
           ? ""
           : `, ${l.surplusPts >= 0 ? "+" : ""}${l.surplusPts} pts vs even pace`;
-      return `${++rank}. ${l.label}${l.route ? ` [${l.route}]` : ""}: ${Math.floor(l.availableNowPct)}% usable now${pts}; ${l.advice}`;
+      return `${++rank}. ${label}: ${Math.floor(l.availableNowPct)}% usable now${pts}; ${l.advice}`;
     })
     .join("\n");
 }
@@ -258,12 +270,15 @@ export async function callTool(name, rawArgs, options = {}) {
         ? `No configured account for the ${family ?? "requested"} family is allowed by repository policy.`
         : `No configured account serves the ${family ?? "requested"} family.`;
     }
-    const best = lanes.find((l) => l.status === "available" || l.status === "credits");
-    const head = best
-      ? `Best right now: ${best.label}${best.route ? ` (use: ${best.route})` : ""}. ${best.advice}.`
-      : "Every matching pool is exhausted right now.";
     const billing = Object.fromEntries(view.accounts.map((a) => [a.id, a.billing]));
-    return `${expiringSummary(lanes)}${head}\n\n${JSON.stringify({ schema: view.schema, generatedAt: view.generatedAt, lanes: compactLanes(lanes, billing) })}`;
+    const best = lanes.find((l) => !l.redundant && l.status === "available");
+    let head = "Every matching pool is exhausted right now.";
+    if (best) {
+      head = `Best right now: ${best.label}${best.route ? ` (use: ${best.route})` : ""}. ${best.advice}.`;
+    } else if (lanes.some((l) => l.status === "credits")) {
+      head = "No included quota available. Spending credits requires permission.";
+    }
+    return `${expiringSummary(lanes)}${head}\n\n${summarizeLanes(lanes, billing)}`;
   }
   throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32_602 });
 }

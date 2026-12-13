@@ -11,6 +11,7 @@ import datetime as dt
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -213,12 +214,40 @@ def _normalize_handoff(handoff: Any, existing: dict[str, Any] | None = None) -> 
     return merged
 
 
+AliasPeers = list[dict[str, Any]] | Callable[[], list[dict[str, Any]]] | None
+
+
+def _alias_loader(base: Path) -> Callable[[], list[dict[str, Any]]]:
+    """Every valid peer record, read at most once per caller: a dead owner must not rescan the peers
+    directory once per work item."""
+    loaded: list[list[dict[str, Any]]] = []
+
+    def peers() -> list[dict[str, Any]]:
+        if not loaded:
+            loaded.append(
+                [candidate for _, candidate in mailbox.peer_entries(base) if mailbox.valid_peer(candidate)]
+                if mailbox.peers_present(base)
+                else []
+            )
+        return loaded[0]
+
+    return peers
+
+
+def _alias_candidates(base: Path, alias_peers: AliasPeers) -> list[dict[str, Any]]:
+    if callable(alias_peers):
+        return alias_peers()
+    if alias_peers is None:
+        return _alias_loader(base)()
+    return alias_peers
+
+
 def _present(
     base: Path,
     identity: dict[str, str] | None,
     project: dict[str, Any],
     presence: dict[str, tuple[dict[str, Any] | None, bool]] | None = None,
-    alias_peers: list[dict[str, Any]] | None = None,
+    alias_peers: AliasPeers = None,
 ) -> bool:
     if not identity:
         return False
@@ -228,13 +257,7 @@ def _present(
         peer = mailbox.load(mailbox.peer_path(base, session))
         alive = bool(mailbox.valid_peer(peer) and mailbox.same_project(peer, project) and mailbox.is_live(peer))
         if not alive:
-            if alias_peers is None:
-                alias_peers = (
-                    [candidate for _, candidate in mailbox.peer_entries(base) if mailbox.valid_peer(candidate)]
-                    if mailbox.peers_present(base)
-                    else []
-                )
-            for candidate in alias_peers:
+            for candidate in _alias_candidates(base, alias_peers):
                 if (
                     _matches_session(candidate, session)
                     and mailbox.same_project(candidate, project)
@@ -256,7 +279,7 @@ def _view(
     states: dict[str, str],
     record: dict[str, Any],
     presence: dict[str, tuple[dict[str, Any] | None, bool]] | None = None,
-    alias_peers: list[dict[str, Any]] | None = None,
+    alias_peers: AliasPeers = None,
 ) -> dict[str, Any]:
     unmet = [item for item in record["dependencies"] if states.get(item) != "accepted"]
     owner_present = _present(base, record["owner"], record["project"], presence, alias_peers)
@@ -301,12 +324,7 @@ def snapshot(base: Path, me: dict[str, Any], *, item: str | None = None) -> list
         )
     states = _states(board)
     presence: dict[str, tuple[dict[str, Any] | None, bool]] = {}
-    alias_peers = (
-        [candidate for _, candidate in mailbox.peer_entries(base) if mailbox.valid_peer(candidate)]
-        if selected and mailbox.peers_present(base)
-        else []
-    )
-    records = [_view(base, states, record, presence, alias_peers) for record in selected]
+    records = [_view(base, states, record, presence, _alias_loader(base)) for record in selected]
     # Other sources have their own writers. Never hold our lock while reading their snapshots.
     if item is None or _external(item):
         import mailbox_work_sources
@@ -447,11 +465,12 @@ def help_board_hint(base: Path, me: dict[str, Any], *, previous: dict[str, Any] 
         return ""
     states = _states(board)
     presence: dict[str, tuple[dict[str, Any] | None, bool]] = {}
+    aliases = _alias_loader(base)
     ready = [
         view
         for record in board["items"]
         if mailbox.same_project(me, record["project"])
-        and (view := _view(base, states, record, presence))["ready"]
+        and (view := _view(base, states, record, presence, aliases))["ready"]
         and not view.get("owner")
     ]
     if not ready:
@@ -586,6 +605,7 @@ def _transition(
     handoff: dict[str, Any] | None = None,
     lease_ttl: int | None = None,
     presence: dict[str, Any] | None = None,
+    alias_peers: AliasPeers = None,
 ) -> None:
     presence = {} if presence is None else presence
     if type(revision) is not int or revision != record["revision"]:
@@ -600,9 +620,9 @@ def _transition(
         _require(record, me, "integrator")
     if action in {"claim", "reclaim"}:
         states = _states(board)
-        if _view(base, states, record, presence)["unmetDependencies"]:
+        if _view(base, states, record, presence, alias_peers)["unmetDependencies"]:
             raise mailbox.MailboxError("work dependencies have not been accepted")
-        if not _present(base, record["integrator"], record["project"], presence):
+        if not _present(base, record["integrator"], record["project"], presence, alias_peers):
             raise mailbox.MailboxError("work integrator is absent; integrator reassignment is not supported")
         ttl = _normalize_lease_ttl(lease_ttl)
         if record["state"] == "open" and not record["owner"]:
@@ -614,7 +634,7 @@ def _transition(
                 leaseExpiresAt=_lease_expiry(ttl),
             )
         elif record["state"] in {"claimed", "blocked"} and record["owner"]:
-            owner_present = _present(base, record["owner"], record["project"], presence)
+            owner_present = _present(base, record["owner"], record["project"], presence, alias_peers)
             expired = _lease_expired(record)
             if owner_present and not expired:
                 raise mailbox.MailboxError("work is already claimed")
@@ -673,7 +693,7 @@ def _transition(
     elif action == "recover":
         _text("note", details.get("note"), required=True)
         if not record["owner"] or (
-            _present(base, record["owner"], record["project"], presence) and not _lease_expired(record)
+            _present(base, record["owner"], record["project"], presence, alias_peers) and not _lease_expired(record)
         ):
             raise mailbox.MailboxError("recovery needs an absent owner; absence alone does not prove execution stopped")
         record["recovery"] = {
@@ -770,6 +790,7 @@ def mutate(
     with mailbox.locked(path):
         board = _read(path)
         presence: dict[str, Any] = {}
+        aliases = _alias_loader(base)
         if action == "create":
             record, replayed = _create(
                 base,
@@ -794,9 +815,10 @@ def mutate(
                 handoff=handoff,
                 lease_ttl=lease_ttl,
                 presence=presence,
+                alias_peers=aliases,
             )
         states = _states(board)
-        result = {"item": _view(base, states, record, presence), "replayed": replayed}
+        result = {"item": _view(base, states, record, presence, aliases), "replayed": replayed}
         # A later disappearance lengthens these derived fields without a write. Reserve that space now.
         bounded = {
             **result["item"],

@@ -365,6 +365,38 @@ function loadJsonObject(filePath, { isStrict = false } = {}) {
   }
 }
 
+const MONITOR_CONFIG_CACHE_LIMIT = 16;
+const monitorConfigCache = new Map();
+
+function fileSignature(filePath) {
+  try {
+    const stat = fs.statSync(filePath, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Read a monitor config once per file version. `recommend` filters many lanes
+ * against the same config, so re-reading and re-parsing it per lane is waste.
+ * Strict reads bypass the cache because callers rely on fresh errors.
+ */
+function loadCachedJsonObject(filePath, { isStrict = false } = {}) {
+  if (!filePath) return {};
+  if (isStrict) return loadJsonObject(filePath, { isStrict });
+  const signature = fileSignature(filePath);
+  if (!signature) return {};
+  const cached = monitorConfigCache.get(filePath);
+  if (cached && cached.signature === signature) return cached.data;
+  const data = loadJsonObject(filePath);
+  monitorConfigCache.set(filePath, { signature, data });
+  if (monitorConfigCache.size > MONITOR_CONFIG_CACHE_LIMIT) {
+    monitorConfigCache.delete(monitorConfigCache.keys().next().value);
+  }
+  return data;
+}
+
 function ruleDisplayName(rule, fallback) {
   if (isPlainObject(rule)) {
     const selector = rule.path || rule.repo || rule.remote || rule.match || rule.pattern;
@@ -1049,7 +1081,7 @@ export function loadConfiguredAccounts(options = {}) {
     }
   } else {
     const cfgPath = resolveMonitorConfigPath(options);
-    const parsed = loadJsonObject(cfgPath, { isStrict });
+    const parsed = loadCachedJsonObject(cfgPath, { isStrict });
     if (isPlainObject(parsed.env)) {
       globalEnv = parsed.env;
     } else if (isPlainObject(options.config?.env)) {

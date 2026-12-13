@@ -95,6 +95,14 @@ const DIFF_GUTTER = {
   ascii: { cursor: ">", mark: "*" },
 };
 
+function sameCacheKey(left, right) {
+  if (!left || !right) return false;
+  for (const [key, value] of Object.entries(right)) {
+    if (left[key] !== value) return false;
+  }
+  return true;
+}
+
 function isExecuting(member) {
   if (outcome(member) || ["cancelled", "blocked"].includes(memberDisplayState(member)))
     return false;
@@ -521,6 +529,27 @@ export function agentFolder(member, room) {
   );
 }
 
+const GIT_DIRECTORY_CACHE_TTL_MS = 5000;
+const GIT_DIRECTORY_CACHE_LIMIT = 512;
+const gitDirectoryCacheByRoom = new WeakMap();
+
+function hasGitDirectory(folderPath, room) {
+  if (!room || (typeof room !== "object" && typeof room !== "function"))
+    return existsSync(path.join(folderPath, ".git"));
+  let cache = gitDirectoryCacheByRoom.get(room);
+  if (!cache) {
+    cache = new Map();
+    gitDirectoryCacheByRoom.set(room, cache);
+  }
+  const now = Date.now();
+  const cached = cache.get(folderPath);
+  if (cached && now - cached.checkedAt < GIT_DIRECTORY_CACHE_TTL_MS) return cached.exists;
+  const exists = existsSync(path.join(folderPath, ".git"));
+  cache.set(folderPath, { exists, checkedAt: now });
+  if (cache.size > GIT_DIRECTORY_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+  return exists;
+}
+
 function groupFolder(member, room) {
   const raw = agentFolder(member, room);
   const rootCwd = plain(room?.cwd || "").trim();
@@ -530,7 +559,7 @@ function groupFolder(member, room) {
     !rootCwd ||
     raw === rootCwd ||
     worktree?.disposable === false ||
-    existsSync(path.join(raw, ".git"))
+    hasGitDirectory(raw, room)
   ) {
     return raw;
   }
@@ -1092,6 +1121,8 @@ export class HordeView {
     this.diffCursor = 0;
     this.diffCursorRows = new Map();
     this.diffPreviewMetrics = null;
+    this.diffPreviewCache = null;
+    this.previewPanelCache = null;
     this.quotaWindowOffset = undefined;
     this.chiefEnabled = false;
   }
@@ -2437,6 +2468,13 @@ export class HordeView {
   previewPanelLines(width, height) {
     const preview = this.preview;
     if (!preview || height <= 0) return [];
+    const cacheKey = this.previewPanelKey(width, height);
+    const cached = this.previewPanelCache;
+    if (cached && sameCacheKey(cached.key, cacheKey)) {
+      this.diffPreviewMetrics = cached.metrics;
+      this.diffCursorRows = cached.cursorRows;
+      return cached.lines;
+    }
     const budget = Math.max(1, height - 3);
     const pad = width >= 6 ? " " : "";
     const textWidth = Math.max(1, width - 2 - pad.length * 2);
@@ -2496,19 +2534,67 @@ export class HordeView {
         } else rightHint = "j/k move · Esc · [ ]";
       } else rightHint = "Esc back · [ ] switch";
     }
-    return this.panel(
+    const lines = this.panel(
       plain(preview.title || "Agent"),
       [`${pad}${state}`, ...body],
       Math.max(1, width),
       rightHint,
       "mdSection",
     ).slice(0, height);
+    this.previewPanelCache = {
+      key: this.previewPanelKey(width, height),
+      lines,
+      metrics: this.diffPreviewMetrics,
+      cursorRows: this.diffCursorRows,
+    };
+    return lines;
+  }
+
+  previewPanelKey(width, height) {
+    const preview = this.preview || {};
+    return {
+      width,
+      height,
+      kind: preview.kind,
+      text: String(preview.text || ""),
+      title: preview.title ?? "",
+      loading: Boolean(preview.loading),
+      error: preview.error ?? "",
+      stale: Boolean(preview.stale),
+      marks: preview.marks,
+      marksStale: Boolean(preview.marksStale),
+      files: preview.files,
+      appearance: this.appearance,
+      tier: this.tier,
+      previewOffset: this.previewOffset,
+      previewFollow: this.previewFollow,
+      diffCursor: this.diffCursor,
+    };
   }
 
   diffPreviewRows(preview, width) {
+    const cacheKey = {
+      width,
+      text: String(preview.text || ""),
+      marks: preview.marks,
+      marksStale: Boolean(preview.marksStale),
+      loading: Boolean(preview.loading),
+      files: preview.files,
+      appearance: this.appearance,
+      tier: this.tier,
+      diffCursor: this.diffCursor,
+    };
+    const cached = this.diffPreviewCache;
+    if (cached && sameCacheKey(cached.key, cacheKey)) {
+      this.diffCursorRows = cached.cursorRows;
+      return cached.rows;
+    }
     const rows = [];
     this.diffCursorRows = new Map();
-    if (preview.loading) return rows;
+    if (preview.loading) {
+      this.diffPreviewCache = { key: cacheKey, rows, cursorRows: this.diffCursorRows };
+      return rows;
+    }
     const files = Array.isArray(preview.files) ? preview.files : [];
     if (files.length > 0) {
       rows.push(tone("Changed files", "muted bold", this.appearance));
@@ -2575,6 +2661,7 @@ export class HordeView {
         rows.push(fitStyled(`${rowPrefix}${styled}`, width));
       }
     }
+    this.diffPreviewCache = { key: cacheKey, rows, cursorRows: this.diffCursorRows };
     return rows;
   }
 
@@ -2590,6 +2677,8 @@ export class HordeView {
 
     const now = this.now();
     const room = this.room;
+    const agentById = new Map(room.agents.map((agent) => [agent.id, agent]));
+    const agentIndexById = new Map(room.agents.map((agent, index) => [agent.id, index]));
     const lead = room.conductor || {};
     const size = this.pageSizeFor();
     const { nonCollapsibleIds, nonResolvedIds, resolvedCollapsibleCount } = this.foldState();
@@ -2765,7 +2854,7 @@ export class HordeView {
         return folderGroups.get(folder);
       };
       for (const [offset, agent] of visibleAgents.entries()) {
-        const pageIndex = isFocusedView ? room.agents.findIndex((a) => a.id === agent.id) : offset;
+        const pageIndex = isFocusedView ? agentIndexById.get(agent.id) : offset;
         const folder = groupFolder(agent, room);
         ensureFolderGroup(folder).push({
           agent,
@@ -2854,7 +2943,7 @@ export class HordeView {
           if (normSubCtx && !normModelEffort.includes(normSubCtx)) {
             subBadge = roleBadge ? ` · ${subCtx}` : ` [${subCtx}]`;
           }
-          const parent = room.agents.find((member) => member.id === agent.parent);
+          const parent = agentById.get(agent.parent);
           const isParentInGroup = agent.parent && inGroup.has(agent.parent);
           const parentBadge =
             agent.parent && agent.parent !== "conductor" && !isParentInGroup

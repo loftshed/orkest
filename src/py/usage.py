@@ -112,12 +112,12 @@ def claude_events(text: str) -> list[dict[str, Any]]:
     return flat
 
 
-def latest_cost(engine: str, text: str) -> float | None:
+def latest_cost(engine: str, text: str, events: list[dict[str, Any]] | None = None) -> float | None:
     if engine != "claude":
         return None
     finals = [
         event
-        for event in claude_events(text)
+        for event in (claude_events(text) if events is None else events)
         if event.get("type") == "result" and isinstance(event.get("total_cost_usd"), int | float)
     ]
     return finite_cost(finals[-1].get("total_cost_usd")) if finals else None
@@ -153,9 +153,12 @@ def normalize_usage(
     baseline: dict[str, Any] | None = None,
     baseline_cost: float | None = None,
     delta_accounting: bool = False,
+    parsed: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     result = empty()
-    parsed = events(text)
+    if parsed is None:
+        parser = {"claude": claude_events, "agy": agy_events}.get(engine, events)
+        parsed = parser(text)
     if engine == "codex":
         raw = [
             event["usage"]
@@ -246,11 +249,7 @@ def normalize_usage(
         if unidentified:
             result["gaps"].append("step_usage_without_identity_cannot_be_deduplicated")
     elif engine == "claude":
-        finals = [
-            event
-            for event in claude_events(text)
-            if event.get("type") == "result" and isinstance(event.get("usage"), dict)
-        ]
+        finals = [event for event in parsed if event.get("type") == "result" and isinstance(event.get("usage"), dict)]
         result["raw"] = [event["usage"] for event in finals]
         result["accounting"] = "process_session_cumulative"
         if finals:
@@ -334,7 +333,7 @@ def normalize_usage(
     elif engine == "agy":
         snapshots = {}
         final = []
-        for event in agy_events(text):
+        for event in parsed:
             kind = event.get("type")
             if kind == "init" and event.get("model"):
                 result["model_observations"].append(

@@ -52,7 +52,11 @@ MODEL_AVAILABILITY_FAILURE_PATTERNS = re.compile(
     r"|\b(?:unknown|invalid|unsupported|unrecognized|unavailable|deprecated|retired)\s+model\b"
     r"|\bno\s+such\s+model\b"
     r"|\bmodel\s+.*\s+(?:not\s+found|is\s+not\s+available|does\s+not\s+exist|is\s+not\s+supported)\b"
-    r"|\bcatalog\b",
+    # A bare "catalog" is ordinary application vocabulary ("product catalog failed"). Only a model
+    # catalog phrase, an unavailable catalog, or a model missing from one justifies a refresh.
+    r"|\bmodel\s+catalog\b"
+    r"|\bcatalog\s+(?:unavailable|not\s+available)\b"
+    r"|\b(?:not|missing)\s+(?:in|from)\s+(?:the\s+)?catalog\b",
     re.IGNORECASE,
 )
 
@@ -91,16 +95,28 @@ def parse_agy_session_id(log_path: Path) -> str | None:
     return None
 
 
-def parse_jsonl_events(text: str) -> list[dict[str, Any]]:
-    events: list[dict[str, Any]] = []
+def parse_jsonl_events(text: str, events: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """JSONL events, or the caller's already-parsed list to avoid parsing the same stdout twice."""
+    if events is not None:
+        return events
+    parsed: list[dict[str, Any]] = []
     for line in text.splitlines():
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
         if isinstance(event, dict):
-            events.append(event)
-    return events
+            parsed.append(event)
+    return parsed
+
+
+def parse_engine_events(engine: str, text: str) -> list[dict[str, Any]]:
+    """Parse stdout once per engine in the shape that engine's helpers consume."""
+    if engine == "claude":
+        return _bundled_module("usage").claude_events(text)
+    if engine == "agy":
+        return _bundled_module("usage").agy_events(text)
+    return parse_jsonl_events(text)
 
 
 def _agy_result_status(event: dict[str, Any]) -> str:
@@ -138,8 +154,9 @@ def _agy_event_candidate(event: dict[str, Any]) -> str:
     return ""
 
 
-def parse_agy_output(text: str) -> tuple[str, str | None, str | None]:
-    events = _bundled_module("usage").agy_events(text)
+def parse_agy_output(text: str, events: list[dict[str, Any]] | None = None) -> tuple[str, str | None, str | None]:
+    if events is None:
+        events = _bundled_module("usage").agy_events(text)
     results = [event for event in events if event.get("type") == "result"]
     if not results:
         if events:
@@ -173,8 +190,10 @@ def parse_agy_output(text: str) -> tuple[str, str | None, str | None]:
     return response_text, final.get("conversation_id"), norm_status
 
 
-def agy_terminal_error(text: str) -> str | None:
-    results = [event for event in _bundled_module("usage").agy_events(text) if event.get("type") == "result"]
+def agy_terminal_error(text: str, events: list[dict[str, Any]] | None = None) -> str | None:
+    if events is None:
+        events = _bundled_module("usage").agy_events(text)
+    results = [event for event in events if event.get("type") == "result"]
     error = results[-1].get("error") if results else None
     return error.strip() if isinstance(error, str) and error.strip() else None
 
@@ -193,14 +212,18 @@ def claude_result_text(value: Any) -> str:
     return ""
 
 
-def parse_claude_output(text: str) -> tuple[str, str | None, str, str | None]:
+def parse_claude_output(
+    text: str, events: list[dict[str, Any]] | None = None
+) -> tuple[str, str | None, str, str | None]:
     """Claude Code `-p` output: (report, session id, "success"|"error"|"unknown", error text).
 
     Reads the last `result` message whether stdout is one JSON object, a JSON array of every message
     (`--output-format json` with verbose output), or JSON lines / stream-json. A run with several
-    results (a background task notification starts another turn) ends with the last one.
+    results (a background task notification starts another turn) ends with the last one. An optional
+    pre-parsed event list keeps a caller from re-parsing the same stdout.
     """
-    events = _bundled_module("usage").claude_events(text)
+    if events is None:
+        events = _bundled_module("usage").claude_events(text)
     results = [event for event in events if event.get("type") == "result"]
     session_id = next(
         (event["session_id"] for event in reversed(events) if isinstance(event.get("session_id"), str)), None
@@ -246,10 +269,10 @@ def parse_claude_output(text: str) -> tuple[str, str | None, str, str | None]:
     return result, session_id, "success", None
 
 
-def codex_terminal_error(text: str) -> str | None:
+def codex_terminal_error(text: str, events: list[dict[str, Any]] | None = None) -> str | None:
     """The fatal error Codex reports in its JSONL stream (`error` or `turn.failed`); item-level errors are warnings."""
     message = None
-    for event in parse_jsonl_events(text):
+    for event in parse_jsonl_events(text, events):
         if event.get("type") == "error" and isinstance(event.get("message"), str):
             message = event["message"]
         elif event.get("type") == "turn.failed":
@@ -263,10 +286,10 @@ def codex_terminal_error(text: str) -> str | None:
     return message.strip() if message and message.strip() else None
 
 
-def opencode_terminal_error(text: str) -> str | None:
+def opencode_terminal_error(text: str, events: list[dict[str, Any]] | None = None) -> str | None:
     """The error OpenCode reports as a `type: error` event ({"error": {"name", "data": {"message", "statusCode"}}})."""
     message = None
-    for event in parse_jsonl_events(text):
+    for event in parse_jsonl_events(text, events):
         if event.get("type") != "error":
             continue
         error = event.get("error")
@@ -281,18 +304,18 @@ def opencode_terminal_error(text: str) -> str | None:
     return message.strip() if message and message.strip() else None
 
 
-def provider_terminal_error(engine: str, text: str) -> str | None:
+def provider_terminal_error(engine: str, text: str, events: list[dict[str, Any]] | None = None) -> str | None:
     """The provider error the CLI reports in its own structured fields, or None. Never the model's content."""
     if engine == "agy":
-        return agy_terminal_error(text)
+        return agy_terminal_error(text, events)
     if engine == "claude":
-        return parse_claude_output(text)[3]
+        return parse_claude_output(text, events)[3]
     if engine == "codex":
-        return codex_terminal_error(text)
+        return codex_terminal_error(text, events)
     if engine == "opencode":
-        return opencode_terminal_error(text)
+        return opencode_terminal_error(text, events)
     if engine == "kiro":
-        return parse_kiro_output(text)[2]
+        return parse_kiro_output(text, events)[2]
     return None
 
 
@@ -305,10 +328,10 @@ def provider_quota_exhausted(*evidence: str | None) -> bool:
     return any(PROVIDER_QUOTA_PATTERNS.search(part) for part in evidence if part)
 
 
-def structured_quota_signal(engine: str, text: str) -> bool:
+def structured_quota_signal(engine: str, text: str, events: list[dict[str, Any]] | None = None) -> bool:
     """Quota or rate-limit rejection recorded in the CLI's structured fields rather than in message text."""
     if engine == "claude":
-        for event in _bundled_module("usage").claude_events(text):
+        for event in events if events is not None else _bundled_module("usage").claude_events(text):
             kind = event.get("type")
             if kind == "rate_limit_event":
                 info = event.get("rate_limit_info")
@@ -324,7 +347,7 @@ def structured_quota_signal(engine: str, text: str) -> bool:
             ):
                 return True
     elif engine == "opencode":
-        for event in parse_jsonl_events(text):
+        for event in parse_jsonl_events(text, events):
             error = event.get("error") if event.get("type") == "error" else None
             data = error.get("data") if isinstance(error, dict) else None
             if isinstance(data, dict) and data.get("statusCode") == 429:
@@ -332,16 +355,16 @@ def structured_quota_signal(engine: str, text: str) -> bool:
     return False
 
 
-def parse_codex_session_id(stdout: str) -> str | None:
-    for event in parse_jsonl_events(stdout):
+def parse_codex_session_id(stdout: str, events: list[dict[str, Any]] | None = None) -> str | None:
+    for event in parse_jsonl_events(stdout, events):
         if event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
             return event["thread_id"]
     return None
 
 
-def parse_event_errors(stdout: str) -> list[str]:
+def parse_event_errors(stdout: str, events: list[dict[str, Any]] | None = None) -> list[str]:
     messages: list[str] = []
-    for event in parse_jsonl_events(stdout):
+    for event in parse_jsonl_events(stdout, events):
         if event.get("type") != "error":
             continue
         candidates: list[Any] = [event]
@@ -358,12 +381,12 @@ def parse_event_errors(stdout: str) -> list[str]:
     return messages
 
 
-def parse_kiro_output(stdout: str) -> tuple[str, str | None, str | None]:
+def parse_kiro_output(stdout: str, events: list[dict[str, Any]] | None = None) -> tuple[str, str | None, str | None]:
     chunks: list[str] = []
     final_text: str | None = None
     session_id: str | None = None
     error: str | None = None
-    for event in parse_jsonl_events(stdout):
+    for event in parse_jsonl_events(stdout, events):
         data = event.get("data")
         if not isinstance(data, dict):
             continue
@@ -399,10 +422,10 @@ def kiro_exit_error(code: int | None, stderr: str) -> str | None:
     return f"{failures[code]}: {message}" if message else failures[code]
 
 
-def parse_opencode_output(stdout: str) -> tuple[str, str | None]:
+def parse_opencode_output(stdout: str, events: list[dict[str, Any]] | None = None) -> tuple[str, str | None]:
     text_parts: list[str] = []
     session_id: str | None = None
-    for event in parse_jsonl_events(stdout):
+    for event in parse_jsonl_events(stdout, events):
         if session_id is None and isinstance(event.get("sessionID"), str):
             session_id = event["sessionID"]
         part = event.get("part")

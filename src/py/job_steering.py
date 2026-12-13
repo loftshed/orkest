@@ -598,6 +598,16 @@ def executor_session_so_far(engine: str, stdout_path: Path, log_path: Path) -> s
     return None
 
 
+# A steered turn is always a resumption of the same session, which already holds the full contract and
+# mailbox commands. Keep the report shape and drop the repeated prose.
+RESUMED_RUN_INSTRUCTIONS = """# Live run messages
+
+The mailbox sessions and commands from the original brief still apply. Use them for questions,
+discoveries and replies within the original task scope; read the inbox at meaningful checkpoints and
+before the final report. Keep retry IDs stable. A timeout grants no permission. Route requests for
+help through the conductor. Do not launch other agents yourself."""
+
+
 def steering_brief(
     message: str,
     *,
@@ -607,6 +617,7 @@ def steering_brief(
     expect_changes: bool,
     engine: str | None = None,
     added_allow_paths: list[str] | None = None,
+    resumed: bool = False,
 ) -> str:
     """The new user turn for a steered continuation: the conductor's message inside the unchanged contract."""
     scope = ", ".join(allowed_paths) if allowed_paths else "none; this is a read-only task, change no files"
@@ -640,10 +651,20 @@ def steering_brief(
     ]
     if expect_changes:
         lines.append("- The task must leave a net change inside those paths.")
+    if resumed:
+        # The one-shot guardrail governs this process, so it survives the shorter resumed contract.
+        guardrail = _attr("AGY_ONESHOT_GUARDRAIL", "") if engine == "agy" else ""
+        reminder = _bundled_module("auto_correct").RESUMED_CONTRACT_REMINDER
+        return "\n".join(lines) + f"\n\n{reminder}{guardrail}\n"
     report_contract = _attr("REPORT_CONTRACT", "")
     agy_guardrail = _attr("AGY_ONESHOT_GUARDRAIL", "")
     contract = report_contract + (agy_guardrail if engine == "agy" else "")
     return "\n".join(lines) + f"\n\n{contract}\n"
+
+
+def resumed_run_instructions() -> str:
+    """The mailbox reminder for a turn whose session already received the full instructions."""
+    return RESUMED_RUN_INSTRUCTIONS
 
 
 class JobSteering:

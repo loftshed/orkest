@@ -783,7 +783,7 @@ describe("adopting the running conversation", () => {
     const { cwd, root, options } = await fixture({ harness: "gemini" });
     let text = "";
     const result = await roomsCommand(
-      ["promote", "--cwd", cwd, "--objective", "Coordinate review"],
+      ["promote", "--cwd", cwd, "--objective", "Coordinate review", "--announce-coordinator"],
       {
         root,
         env: { ANTIGRAVITY_CONVERSATION_ID: "live-session" },
@@ -796,6 +796,10 @@ describe("adopting the running conversation", () => {
       },
     );
     expect(result.room.conductor.session).toMatchObject({ id: "live-session", engine: "agy", cwd });
+    expect((await readRoom(result.room.id, root)).promotion).toMatchObject({
+      session: "live-session",
+      appointedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/u),
+    });
     expect(JSON.parse(text).status).toBe("promoted");
   });
 

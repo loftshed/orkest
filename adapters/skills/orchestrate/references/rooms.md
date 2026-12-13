@@ -126,7 +126,8 @@ as `review` until the coordinator records its verdict; a worker going idle never
 
 To record which interactive agent plays a member, bind its native session ID:
 `ork rooms bind --room cache-review --member conductor --engine codex --session SESSION_ID`.
-The binding is a label: nothing checks it, and it grants no authority.
+The binding records room membership. To make a user-appointed coordinator visible to room members
+in peer mail, use [the coordinator announcement](mailbox.md#coordinator-role-in-peer-mail).
 
 A room created with `--authority TEAM` runs only that team's tasks (`init-task --authority TEAM`), shows
 the team's lead and generation, and its `init-task`, `dispatch`, `launch` and `recover` need

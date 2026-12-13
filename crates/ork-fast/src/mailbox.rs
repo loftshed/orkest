@@ -92,12 +92,15 @@ fn extract_model_str(val: &Value) -> Option<String> {
     }
 }
 
-fn payload_changes_model(payload: &Value, peer: &Value) -> bool {
+/// Whether this invocation's model differs from the peer's, plus the transcript model the
+/// comparison read: the full lifecycle path reads the same tail, so it reuses that value
+/// instead of opening the transcript a second time.
+fn payload_model_observation(payload: &Value, peer: &Value) -> (bool, Option<String>) {
     if payload
         .get("modelSwitch")
         .is_some_and(paths::is_truthy_json)
     {
-        return true;
+        return (true, None);
     }
     for key in [
         "sessionModel",
@@ -108,7 +111,7 @@ fn payload_changes_model(payload: &Value, peer: &Value) -> bool {
         "subagentModel",
     ] {
         if payload.get(key).and_then(extract_model_str).is_some() {
-            return true;
+            return (true, None);
         }
     }
     let peer_model = peer.get("model").and_then(Value::as_str);
@@ -117,15 +120,12 @@ fn payload_changes_model(payload: &Value, peer: &Value) -> bool {
         .or_else(|| payload.get("modelName"))
         .and_then(extract_model_str)
     {
-        if peer_model != Some(m.as_str()) {
-            return true;
-        }
-    } else if let Some(tm) = mailbox_transcript::transcript_model(payload, None)
-        && peer_model != Some(tm.as_str())
-    {
-        return true;
+        return (peer_model != Some(m.as_str()), None);
     }
-    false
+    match mailbox_transcript::transcript_model(payload, None) {
+        Some(tm) => (peer_model != Some(tm.as_str()), Some(tm)),
+        None => (false, None),
+    }
 }
 
 fn update_peer_locked<F>(base: &Path, session: &str, mutate: F) -> bool
@@ -173,6 +173,7 @@ fn try_fast_path_with_probe(
     cwd: &str,
     payload: &Value,
     probe_cache: &mut Option<mailbox_lifecycle::HttpProbeOutcome>,
+    observed_transcript_model: &mut Option<String>,
 ) -> Option<()> {
     if !matches!(event, "Stop" | "PreInvocation") {
         return None;
@@ -245,9 +246,12 @@ fn try_fast_path_with_probe(
         }
     }
 
-    if payload_changes_model(payload, &peer) {
+    // One model observation serves both the fast path and, when it declines, the full path.
+    let (model_changed, transcript_model) = payload_model_observation(payload, &peer);
+    if model_changed {
         return None;
     }
+    *observed_transcript_model = transcript_model;
 
     if event == "Stop" {
         let term_reason = if gemini {
@@ -279,11 +283,11 @@ fn try_fast_path_with_probe(
         return Some(());
     }
 
-    // PreInvocation fast path: non-gemini mid-turn busy session with unchanged roster, model, and HTTP health.
+    // PreInvocation fast path: non-gemini mid-turn busy session with an unchanged roster, model,
+    // and HTTP health. The model observation above already ran once for this invocation.
     if !gemini
         && peer.get("state").and_then(Value::as_str) == Some("busy")
         && peer.get("lastStopReason").is_none_or(Value::is_null)
-        && !payload_changes_model(payload, &peer)
     {
         if daemon_mode == mailbox_lifecycle::DaemonMode::Http
             && (peer.get("httpIdentityAnnounced").and_then(Value::as_bool) != Some(true)
@@ -344,7 +348,7 @@ fn try_fast_path(
     payload: &Value,
 ) -> Option<()> {
     try_fast_path_with_probe(
-        base, harness, gemini, event, session, cwd, payload, &mut None,
+        base, harness, gemini, event, session, cwd, payload, &mut None, &mut None,
     )
 }
 
@@ -506,6 +510,43 @@ fn run_on_base(
     });
 
     match event.as_str() {
+        "PostModelSwitch" if harness == "claude" => {
+            let Some(model) = mailbox_transcript::clean_model_value(payload.get("to_model")) else {
+                return Ok(());
+            };
+            let Some(peer) = resolved_canonical.as_ref() else {
+                return Ok(());
+            };
+            if paths::is_truthy_json(&peer["isSubagent"])
+                || paths::is_truthy_json(&peer["delegatedRun"])
+                || identity::is_run_peer(Some(peer))
+            {
+                return Ok(());
+            }
+            // A selection change is not a turn boundary. Preserve state and
+            // execution metadata while updating the selected model and routing name.
+            if identity::register_peer(
+                &base,
+                identity::RegisterArgs {
+                    session: &session,
+                    harness: &harness,
+                    session_model: Some(&model),
+                    model_source: "runtime",
+                    ..Default::default()
+                },
+            )
+            .is_some()
+            {
+                terminal::bind_terminal(
+                    &base,
+                    session,
+                    Some(&harness),
+                    &json!({"model": model}),
+                    true,
+                );
+            }
+            return Ok(());
+        }
         "SessionEnd" => {
             let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
             if reason == "clear"
@@ -560,6 +601,7 @@ fn run_on_base(
     };
 
     let mut http_probe_cache: Option<mailbox_lifecycle::HttpProbeOutcome> = None;
+    let mut fast_path_transcript_model: Option<String> = None;
     if session == native_session
         && !historical_adopted
         && try_fast_path_with_probe(
@@ -571,6 +613,7 @@ fn run_on_base(
             &cwd,
             payload,
             &mut http_probe_cache,
+            &mut fast_path_transcript_model,
         )
         .is_some()
     {
@@ -598,10 +641,13 @@ fn run_on_base(
     let mut runtime_model = mailbox_transcript::clean_model_value(
         payload.get("model").or_else(|| payload.get("modelName")),
     );
-    if runtime_model.is_none()
-        && let Some(ref tf) = transcript_file
-    {
-        runtime_model = mailbox_transcript::transcript_model_from_file(tf);
+    if runtime_model.is_none() {
+        // The fast path already read this same transcript tail for its model check.
+        runtime_model = fast_path_transcript_model.take().or_else(|| {
+            transcript_file
+                .as_ref()
+                .and_then(mailbox_transcript::transcript_model_from_file)
+        });
     }
     let mut runtime_effort_val = identity::runtime_effort(&harness, payload);
     if harness == "codex" && (runtime_model.is_none() || runtime_effort_val.is_none()) {
@@ -865,6 +911,15 @@ fn run_on_base(
     }
 
     me = identity::mark_delegated(&base, me);
+    if matches!(event.as_str(), "SessionStart" | "UserPromptSubmit")
+        && !me.get("delegatedRun").is_some_and(paths::is_truthy_json)
+        && me
+            .get("surfacedUnreadIds")
+            .is_some_and(paths::is_truthy_json)
+        && let Some(upd) = mailbox_lifecycle::clear_surfaced(&base, &session)
+    {
+        me = upd;
+    }
     if gemini
         && !is_subagent
         && decisive_toplevel
@@ -1163,7 +1218,14 @@ fn run_on_base(
                 out_stream,
                 "Your Orkest agent name is {name}. Use peer-mailbox with session {session}."
             )?;
-            if mailbox_records::has_unread(&base, &session) {
+            if event == "SessionStart" && is_eligible_for_name_announcement(&me) {
+                writeln!(
+                    out_stream,
+                    "At the start of a task, set your mailbox focus and check peers and the workboard. Coordinate with the active peer when your work overlaps theirs. {}.",
+                    mailbox_lifecycle::NAME_RULE
+                )?;
+            }
+            if unread {
                 writeln!(
                     out_stream,
                     "Read and acknowledge your unread peer-mailbox messages."
@@ -1347,7 +1409,8 @@ fn run_on_base(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let mut context = mailbox_lifecycle::render_all(&delivered, Some(&me_name));
+    let roles = crate::mailbox_coordination::delivery_rooms(&base, &me, &delivered);
+    let mut context = mailbox_lifecycle::render_all(&delivered, Some(&me_name), &roles);
     let update_notice = if event == "SessionStart" && !suppress_toplevel {
         mailbox_lifecycle::update_notice(&base, &me)
     } else {
@@ -1439,12 +1502,25 @@ fn run_on_base(
     let seen = mailbox_lifecycle::roster_key(&me, &mates);
     let mut rule_shown = false;
     if event == "SessionStart" || seen != seen_colleagues_vec(&me) {
-        let mut notice = mailbox_lifecycle::describe_colleagues(&mates, &me, &elsewhere);
-        rule_shown = !mates.is_empty() && !notice.is_empty();
+        let previous_seen = seen_colleagues_vec(&me);
+        let delegated = me.get("delegatedRun").is_some_and(paths::is_truthy_json);
+        // The full preamble and roster are a baseline: a fresh session, a session that has
+        // never listed a colleague, or a resume. Mid-session churn gets a compact delta,
+        // and an empty roster keeps the plain "they have ended" notice below.
+        let baseline =
+            event == "SessionStart" || previous_seen.iter().all(|entry| entry.starts_with('#'));
+        let mut notice = if delegated || (!baseline && mates.is_empty() && elsewhere.is_empty()) {
+            String::new()
+        } else if baseline {
+            mailbox_lifecycle::describe_colleagues(&mates, &me, &elsewhere)
+        } else {
+            mailbox_lifecycle::describe_colleague_delta(&mates, &me, &elsewhere, &previous_seen)
+        };
+        rule_shown = baseline && !delegated && !mates.is_empty() && !notice.is_empty();
         if notice.is_empty()
             && elsewhere.is_empty()
             && me.get("seenColleagues").is_some_and(paths::is_truthy_json)
-            && !me.get("delegatedRun").is_some_and(paths::is_truthy_json)
+            && !delegated
         {
             notice =
                 "The other agent sessions in this project have ended; none is working here now."
@@ -1501,21 +1577,34 @@ fn run_on_base(
         }
         return Ok(());
     }
-    if !context.is_empty() {
-        let mut output = json!({"hookEventName": event, "additionalContext": context});
-        if harness == "claude"
-            && event == "SessionStart"
-            && matches!(
-                payload.get("source").and_then(Value::as_str),
-                Some("startup" | "resume" | "fork")
-            )
-            && payload
-                .get("session_title")
-                .and_then(Value::as_str)
-                .is_none()
-            && env::var("ORKEST_TERMINAL_HARNESS").as_deref() == Ok("claude")
-            && is_eligible_for_name_announcement(&me)
-        {
+    let title = payload.get("session_title").and_then(Value::as_str);
+    let refresh_title = harness == "claude"
+        && env::var("ORKEST_TERMINAL_HARNESS").as_deref() == Ok("claude")
+        && is_eligible_for_name_announcement(&me)
+        && match event.as_str() {
+            "SessionStart" => {
+                title.is_none()
+                    && matches!(
+                        payload.get("source").and_then(Value::as_str),
+                        Some("startup" | "resume" | "fork")
+                    )
+            }
+            // Claude accepts title changes at prompt submission. Refresh a title
+            // that equals this session's previous routing name.
+            "UserPromptSubmit" => title.is_some_and(|old| {
+                old != me_name
+                    && me["aliases"].as_array().is_some_and(|aliases| {
+                        aliases.iter().any(|alias| alias.as_str() == Some(old))
+                    })
+            }),
+            _ => false,
+        };
+    if !context.is_empty() || refresh_title {
+        let mut output = json!({"hookEventName": event});
+        if !context.is_empty() {
+            output["additionalContext"] = json!(context);
+        }
+        if refresh_title {
             output["sessionTitle"] = json!(me_name);
         }
         let _ = writeln!(out_stream, "{}", json!({"hookSpecificOutput": output}));
@@ -1729,6 +1818,7 @@ mod tests {
                 &cwd_str,
                 &json!({}),
                 &mut probe_cache,
+                &mut None,
             )
             .is_none()
         );
@@ -1751,6 +1841,7 @@ mod tests {
                 &cwd_str,
                 &json!({}),
                 &mut probe_cache,
+                &mut None,
             )
             .is_some()
         );
@@ -1773,6 +1864,7 @@ mod tests {
                 &cwd_str,
                 &json!({}),
                 &mut stop_probe,
+                &mut None,
             )
             .is_some()
         );
@@ -1796,6 +1888,7 @@ mod tests {
                 &cwd_str,
                 &json!({}),
                 &mut shared_probe,
+                &mut None,
             )
             .is_none()
         );
@@ -2040,6 +2133,129 @@ mod tests {
         assert_ne!(final_name, assigned_name);
         assert!(re_ctx.contains(&format!("Your agent name is {final_name};")));
         assert_eq!(after["announcedName"], final_name);
+    }
+
+    #[test]
+    fn test_surfaced_mail_is_not_replayed_and_recovers_at_session_start() {
+        let _lock = lock_test_env();
+        let td = TestDir::new("ork-surfaced-mail");
+        let cache_dir = td.path.join("orchestrate");
+        let base = cache_dir.join("mailbox-v1");
+        fs::create_dir_all(base.join("peers")).unwrap();
+        fs::create_dir_all(base.join("inbox")).unwrap();
+        let cwd = td.path.join("proj");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let mut env = EnvGuard::new();
+        env.set("ORKEST_TEST_MODE", "1");
+        env.set("ORKEST_TEST_HARNESS_PID", std::process::id().to_string());
+        env.set("ORCHESTRATE_HOME", &cache_dir);
+
+        let mut out_start = Vec::new();
+        run_on_base(
+            &base,
+            Some("claude"),
+            Some("SessionStart"),
+            &json!({"session_id": "surfaced-1", "cwd": cwd_str}),
+            &mut out_start,
+        )
+        .unwrap();
+        let pp = paths::peer_path(&base, "surfaced-1").unwrap();
+        let mut peer = paths::read_json_file(&pp).unwrap();
+
+        let now_iso = paths::format_utc_iso_z(paths::utc_now_secs());
+        let inbox = paths::inbox_dir(&base, "surfaced-1").unwrap();
+        // Same plain directory as the peer: project scope resolves through the shared cwd.
+        let sender = json!({
+            "session": "sender-1",
+            "name": "sender",
+            "harness": "claude",
+            "cwd": peer["cwd"].clone(),
+        });
+        let recipient = peer["name"].clone();
+        let write_message = |id: &str, text: &str| {
+            paths::write_json_atomic(
+                &inbox.join(format!("{id}.json")),
+                &json!({
+                    "schema": mailbox_lifecycle::MAIL_SCHEMA,
+                    "id": id,
+                    "sentAt": now_iso.clone(),
+                    "from": sender.clone(),
+                    "to": {"session": "surfaced-1", "name": recipient.clone()},
+                    "text": text,
+                }),
+            )
+            .unwrap();
+        };
+
+        write_message("deadbeef1-123456", "surfaced request");
+        peer["state"] = json!("busy");
+        peer["surfacedUnreadIds"] = json!(["deadbeef1-123456"]);
+        peer["surfacedAt"] = json!(now_iso);
+        paths::write_json_atomic(&pp, &peer).unwrap();
+
+        let mut out_skip = Vec::new();
+        run_on_base(
+            &base,
+            Some("claude"),
+            Some("PreInvocation"),
+            &json!({"session_id": "surfaced-1", "cwd": cwd_str}),
+            &mut out_skip,
+        )
+        .unwrap();
+        let skipped: Value = serde_json::from_slice(&out_skip).unwrap_or_else(|_| json!({}));
+        assert!(!skipped.to_string().contains("surfaced request"));
+        let stored = paths::read_json_file(&inbox.join("deadbeef1-123456.json")).unwrap();
+        assert!(stored.get("readAt").is_none_or(Value::is_null));
+
+        write_message("deadbeef2-123456", "brand new");
+        let mut out_new = Vec::new();
+        run_on_base(
+            &base,
+            Some("claude"),
+            Some("PreInvocation"),
+            &json!({"session_id": "surfaced-1", "cwd": cwd_str}),
+            &mut out_new,
+        )
+        .unwrap();
+        let delivered = String::from_utf8_lossy(&out_new).into_owned();
+        assert!(delivered.contains("brand new"));
+        assert!(!delivered.contains("surfaced request"));
+
+        let mut peer = paths::read_json_file(&pp).unwrap();
+        peer["surfacedAt"] = json!(paths::format_utc_iso_z(paths::utc_now_secs() - 200));
+        paths::write_json_atomic(&pp, &peer).unwrap();
+        let mut out_expired = Vec::new();
+        run_on_base(
+            &base,
+            Some("claude"),
+            Some("PreInvocation"),
+            &json!({"session_id": "surfaced-1", "cwd": cwd_str}),
+            &mut out_expired,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out_expired).contains("surfaced request"),
+            "an expired TTL must surface unacknowledged mail again"
+        );
+
+        write_message("deadbeef3-123456", "start recovery");
+        let mut peer = paths::read_json_file(&pp).unwrap();
+        peer["surfacedUnreadIds"] = json!(["deadbeef3-123456"]);
+        peer["surfacedAt"] = json!(now_iso);
+        paths::write_json_atomic(&pp, &peer).unwrap();
+        let mut out_start2 = Vec::new();
+        run_on_base(
+            &base,
+            Some("claude"),
+            Some("SessionStart"),
+            &json!({"session_id": "surfaced-1", "cwd": cwd_str}),
+            &mut out_start2,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out_start2).contains("start recovery"));
+        let after = paths::read_json_file(&pp).unwrap();
+        assert!(after.get("surfacedUnreadIds").is_none_or(Value::is_null));
     }
 
     #[test]

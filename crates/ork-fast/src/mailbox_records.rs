@@ -768,17 +768,48 @@ pub fn all_messages(base: &Path) -> StoreResult<Vec<Value>> {
 /// Unread messages in a session's inbox; `valid` also requires the mail schema.
 #[must_use]
 pub fn count_unread(base: &Path, session: &str, valid: bool, stop_at_first: bool) -> usize {
-    let Ok(records) = list_messages(base, session) else {
+    let Ok(owner) = paths::session_key(session) else {
         return 0;
     };
+    let Ok(owner) = owner_for(Collection::Inbox, &owner) else {
+        return 0;
+    };
+    let count = match active(base) {
+        Ok(true) => sql_count_unread(base, owner, valid, stop_at_first),
+        _ => legacy_count_unread(base, owner, valid, stop_at_first),
+    };
+    count.unwrap_or(0)
+}
+
+/// Unread counts over the legacy files: every record parses, so all bodies are read.
+fn legacy_count_unread(
+    base: &Path,
+    owner: &str,
+    valid: bool,
+    stop_at_first: bool,
+) -> StoreResult<usize> {
+    let records = list(base, Collection::Inbox, owner)?;
+    Ok(count_unread_in(records.iter(), valid, stop_at_first))
+}
+
+/// The one truthiness check for a parsed body: the shape `valid` asks for, and a falsy `readAt`.
+fn counts_as_unread(msg: &Value, valid: bool) -> bool {
+    let shaped = if valid {
+        paths::valid_message(msg)
+    } else {
+        msg.is_object()
+    };
+    shaped && !msg.get("readAt").is_some_and(paths::is_truthy_json)
+}
+
+fn count_unread_in<'a>(
+    records: impl Iterator<Item = &'a Record>,
+    valid: bool,
+    stop_at_first: bool,
+) -> usize {
     let mut n = 0;
-    for msg in records.iter().filter_map(|r| r.body.as_ref()) {
-        let shaped = if valid {
-            paths::valid_message(msg)
-        } else {
-            msg.is_object()
-        };
-        if shaped && !msg.get("readAt").is_some_and(paths::is_truthy_json) {
+    for msg in records.filter_map(|r| r.body.as_ref()) {
+        if counts_as_unread(msg, valid) {
             n += 1;
             if stop_at_first {
                 break;
@@ -787,6 +818,69 @@ pub fn count_unread(base: &Path, session: &str, valid: bool, stop_at_first: bool
     }
     n
 }
+
+/// Unread candidates of a session's inbox, filtered in SQL so the messages a hook has
+/// already acknowledged are never deserialized or validated.
+///
+/// The filter only drops rows whose `readAt` is definitely truthy ([`paths::is_truthy_json`]):
+/// `true`, a nonzero number, non-empty text, or a non-empty array. Everything else (missing,
+/// null, `false`, `0`, `""`, `[]`, `{}`, an object, and any unparseable or non-message body)
+/// stays a candidate, and [`counts_as_unread`] makes the exact decision on the parsed body.
+/// So the SQL is a superset: it can only make the scan cheaper, never change the count.
+fn sql_count_unread(
+    base: &Path,
+    owner: &str,
+    valid: bool,
+    stop_at_first: bool,
+) -> StoreResult<usize> {
+    let conn = open_store(base)?;
+    let mut stmt = conn
+        .prepare(UNREAD_CANDIDATES_SQL)
+        .map_err(|_| StoreError::Unavailable)?;
+    let mut rows = stmt
+        .query([Collection::Inbox.as_str(), owner])
+        .map_err(|_| StoreError::Unavailable)?;
+    let mut n = 0;
+    loop {
+        if sqlite::deadline_expired() {
+            return Err(StoreError::Deadline);
+        }
+        match rows.next() {
+            Ok(Some(row)) => {
+                let text: Option<String> = row.get(0).map_err(|_| StoreError::Unavailable)?;
+                let Some(msg) = parse_body(text) else {
+                    continue;
+                };
+                if counts_as_unread(&msg, valid) {
+                    n += 1;
+                    if stop_at_first {
+                        break;
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return Err(StoreError::Unavailable),
+        }
+    }
+    Ok(n)
+}
+
+/// Read messages are dropped in SQL; `readAt` keys are ordered for a stable scan. `json_valid`
+/// guards `json_type`, which raises on malformed JSON text, and a malformed body is no
+/// candidate either way because it has no parsed record.
+const UNREAD_CANDIDATES_SQL: &str = "\
+SELECT body FROM mailbox_records WHERE collection = ?1 AND owner = ?2
+ AND CASE WHEN json_valid(body) = 1 THEN CASE
+   WHEN json_type(body, '$.readAt') = 'true' THEN 0
+   WHEN json_type(body, '$.readAt') IN ('integer', 'real')
+     AND json_extract(body, '$.readAt') <> 0 THEN 0
+   WHEN json_type(body, '$.readAt') = 'text'
+     AND json_extract(body, '$.readAt') <> '' THEN 0
+   WHEN json_type(body, '$.readAt') = 'array'
+     AND json_array_length(body, '$.readAt') > 0 THEN 0
+   ELSE 1 END
+ ELSE 0 END = 1
+ ORDER BY key";
 
 #[must_use]
 pub fn has_unread(base: &Path, session: &str) -> bool {
@@ -1278,7 +1372,8 @@ mod tests {
         assert!(!has_unread(&root.0, "dest"));
         assert!(mailbox_lifecycle::take(&root.0, "dest", false, 5).is_empty());
 
-        let notice = mailbox_lifecycle::render_all(std::slice::from_ref(&stored), None);
+        let notice =
+            mailbox_lifecycle::render_all(std::slice::from_ref(&stored), None, &Default::default());
         assert!(notice.contains("abc1-0a0b0c"));
         assert_eq!(
             mailbox_lifecycle::replied_to(&root.0, "src"),
@@ -1348,12 +1443,139 @@ mod tests {
         let m = mail("abc1-0a0b0c", "alpha", "alpha", "/w");
         write_message(&root.0, "alpha", "abc1-0a0b0c", &m).unwrap();
         assert!(root.0.join("inbox/alpha/abc1-0a0b0c.json").is_file());
+        assert_eq!(count_unread(&root.0, "alpha", true, false), 1);
         assert_eq!(
             mailbox_lifecycle::mark_one(&root.0, "alpha", "abc1-0a0b0c"),
             Some(true)
         );
+        assert!(!has_unread(&root.0, "alpha"));
         assert!(root.0.join("inbox/alpha/abc1-0a0b0c.lock").is_file());
         assert!(!root.0.join("rooms.db").exists() && !root.0.join(MARKER).exists());
+    }
+
+    /// A message with `readAt` replaced (`None` removes the field, a legacy shape).
+    fn with_read_at(mut msg: Value, read_at: Option<Value>) -> Value {
+        match read_at {
+            Some(v) => msg["readAt"] = v,
+            None => {
+                msg.as_object_mut().unwrap().remove("readAt");
+            }
+        }
+        msg
+    }
+
+    #[test]
+    fn unread_scan_skips_a_malformed_first_record_and_still_counts_later_mail() {
+        let root = Root::active("unread-malformed");
+        let owner = paths::session_key("dest").unwrap();
+        // Keys sort before the real message: a body SQLite cannot parse, a body that parses
+        // but is no message, and a message whose schema is wrong.
+        insert_raw(&root.0, "inbox", &owner, "0000-000000", "{not json");
+        insert_raw(&root.0, "inbox", &owner, "0001-000000", "5");
+        let mut foreign = mail("0002-0a0b0c", "src", "dest", "/w");
+        foreign["schema"] = json!("agent-executor.something-else.v1");
+        insert_raw(
+            &root.0,
+            "inbox",
+            &owner,
+            "0002-0a0b0c",
+            &foreign.to_string(),
+        );
+        let m = mail("abc1-0a0b0c", "src", "dest", "/w");
+        insert_raw(&root.0, "inbox", &owner, "abc1-0a0b0c", &m.to_string());
+
+        // The scan reads past every unusable candidate before it counts the real message.
+        assert_eq!(count_unread(&root.0, "dest", true, true), 1);
+        assert_eq!(count_unread(&root.0, "dest", true, false), 1);
+        assert!(has_unread(&root.0, "dest"));
+        // Without the mail schema only the parsed objects count, so the foreign body counts too.
+        assert_eq!(count_unread(&root.0, "dest", false, false), 2);
+        assert_eq!(count_unread(&root.0, "dest", false, true), 1);
+    }
+
+    #[test]
+    fn unread_scan_follows_the_falsy_read_at_shapes_exactly() {
+        let root = Root::active("unread-read-at");
+        let owner = paths::session_key("dest").unwrap();
+        let unread = [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!(0)),
+            Some(json!(0.0)),
+            Some(json!(-0.0)),
+            Some(json!(false)),
+            Some(json!([])),
+            Some(json!({})),
+        ];
+        let unread_len = unread.len();
+        let mut key = 0u32;
+        for value in unread {
+            key += 1;
+            let id = format!("{key:04x}-0a0b0c");
+            let m = with_read_at(mail(&id, "src", "dest", "/w"), value);
+            insert_raw(&root.0, "inbox", &owner, &id, &m.to_string());
+        }
+        assert_eq!(count_unread(&root.0, "dest", true, false), unread_len);
+        assert!(has_unread(&root.0, "dest"));
+
+        let read = [
+            Some(json!("2026-01-01T00:00:00Z")),
+            Some(json!(1)),
+            Some(json!(0.5)),
+            Some(json!(true)),
+            Some(json!("0")),
+            Some(json!([0])),
+            Some(json!({"at": 0})),
+        ];
+        for value in read {
+            key += 1;
+            let id = format!("{key:04x}-0a0b0c");
+            let m = with_read_at(mail(&id, "src", "dest", "/w"), value);
+            insert_raw(&root.0, "inbox", &owner, &id, &m.to_string());
+        }
+        // Every acknowledged message stays out of the count.
+        assert_eq!(count_unread(&root.0, "dest", true, false), unread_len);
+        assert_eq!(count_unread(&root.0, "dest", true, true), 1);
+    }
+
+    #[test]
+    fn unread_scan_over_a_long_read_history_reads_only_the_unread_mail() {
+        let root = Root::active("unread-history");
+        let owner = paths::session_key("dest").unwrap();
+        let conn = rusqlite::Connection::open(root.0.join("rooms.db")).unwrap();
+        let mut insert = conn
+            .prepare("INSERT INTO mailbox_records VALUES (?1, ?2, ?3, ?4, 1)")
+            .unwrap();
+        let history = 500u32;
+        for i in 0..history {
+            let id = format!("{i:04x}-0a0b0c");
+            let m = with_read_at(
+                mail(&id, "src", "dest", "/w"),
+                Some(json!("2026-01-01T00:00:00Z")),
+            );
+            insert
+                .execute(rusqlite::params!["inbox", owner, id, m.to_string()])
+                .unwrap();
+        }
+        drop(insert);
+        assert_eq!(count_unread(&root.0, "dest", true, false), 0);
+        assert!(!has_unread(&root.0, "dest"));
+
+        // One new message, sorted after the whole read history, is the only one counted.
+        let fresh = mail("ffff-ffffff", "src", "dest", "/w");
+        insert_raw(&root.0, "inbox", &owner, "ffff-ffffff", &fresh.to_string());
+        assert_eq!(count_unread(&root.0, "dest", true, false), 1);
+        assert!(has_unread(&root.0, "dest"));
+        // The read history itself is untouched by the scan.
+        let stored: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mailbox_records WHERE collection='inbox'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, i64::from(history) + 1);
     }
 
     /// End-to-end against the real `bin/mailbox-records.mjs`, opt-in because it needs the

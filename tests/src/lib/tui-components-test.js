@@ -454,4 +454,46 @@ describe("terminal presentation components", () => {
     expect(plain(elided.lines[0])).toBe("Ent…");
     expect(elided.targets[0]).toMatchObject({ id: "open", x: 1, y: 1, width: 4 });
   });
+
+  it("memoizes unchanged preview frames and invalidates them when diff text changes", () => {
+    const view = new HordeView(
+      { id: "preview", conductor: {}, agents: [] },
+      { tier: "unicode", color: false, height: 24 },
+    );
+    const text = [
+      "diff --git a/a.txt b/a.txt",
+      "--- a/a.txt",
+      "+++ b/a.txt",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+    ].join("\n");
+    view.setPreview({
+      agentId: "worker",
+      title: "worker",
+      kind: "diff",
+      text,
+      files: [{ path: "a.txt", added: 1, removed: 1 }],
+      marks: [],
+      loading: false,
+    });
+    const first = view.previewPanelLines(80, 16);
+    const firstDiffCache = view.diffPreviewCache;
+    const second = view.previewPanelLines(80, 16);
+    expect(second).toBe(first);
+    expect(view.diffPreviewCache).toBe(firstDiffCache);
+
+    view.setPreview({
+      agentId: "worker",
+      title: "worker",
+      kind: "diff",
+      text: `${text}\n+newer`,
+      files: [{ path: "a.txt", added: 2, removed: 1 }],
+      marks: [],
+      loading: false,
+    });
+    const third = view.previewPanelLines(80, 16);
+    expect(third).not.toBe(first);
+    expect(plain(third.join("\n"))).toContain("+newer");
+  });
 });

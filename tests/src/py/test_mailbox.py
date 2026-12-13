@@ -886,6 +886,39 @@ class MailboxTests(unittest.TestCase):
         payload = {"hook_event_name": event, "session_id": session, "cwd": str(self.repository), **extra}
         return run_mailbox_hook(payload, harness="claude", base=self.base, pid=os.getpid())
 
+    def test_kiro_startup_introduces_the_registered_peer_and_its_coordination_tools(self):
+        session = "kiro-session-3333"
+        result = subprocess.run(
+            [str(find_ork_fast_bin()), "mailbox-hook", "--harness", "kiro"],
+            input=json.dumps({"hook_event_name": "SessionStart", "session_id": session, "cwd": str(self.repository)}),
+            env=build_test_env(base=self.base),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        peer = MAILBOX.load(MAILBOX.peer_path(self.base, session))
+        self.assertEqual(peer["harness"], "kiro")
+        self.assertIn(peer["name"], result.stdout)
+        self.assertIn(session, result.stdout)
+        for tool in ("focus", "peers", "workboard"):
+            self.assertIn(tool, result.stdout)
+
+    def test_claude_model_switch_updates_peer_without_changing_turn_state(self):
+        session = self.claude["session"]
+        self.lifecycle(session, "UserPromptSubmit", model="claude-opus-5-5", effort="high")
+        before = MAILBOX.load(MAILBOX.peer_path(self.base, session))
+        self.lifecycle(
+            session, "PostModelSwitch", source="command", to_model="claude-sonnet-5", requested_model="sonnet"
+        )
+        after = MAILBOX.load(MAILBOX.peer_path(self.base, session))
+        self.assertEqual(
+            (after["model"], after["sessionModel"], after["state"]), ("claude-sonnet-5", "claude-sonnet-5", "busy")
+        )
+        self.assertIn("-sonnet-5-", after["name"])
+        self.assertEqual(after["person"], before["person"])
+        self.assertEqual(MAILBOX.resolve(self.base, before["name"], sender=self.codex)["session"], session)
+
     def test_claude_remote_control_titles_follow_orkest_session_names(self):
         with mock.patch.dict(os.environ, {"ORKEST_TERMINAL_HARNESS": "claude"}):
             titles = []
@@ -903,6 +936,21 @@ class MailboxTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ORKEST_TERMINAL_HARNESS": ""}):
             raw = self.lifecycle("claude-raw-33", "SessionStart", source="startup")
             self.assertNotIn("sessionTitle", raw["hookSpecificOutput"])
+
+    def test_claude_model_switch_refreshes_the_orkest_title_on_the_next_prompt(self):
+        with mock.patch.dict(os.environ, {"ORKEST_TERMINAL_HARNESS": "claude"}):
+            session = self.claude["session"]
+            start = self.lifecycle(session, "SessionStart", source="startup", model="claude-opus-5-5")
+            title = start["hookSpecificOutput"]["sessionTitle"]
+            self.lifecycle(session, "PostModelSwitch", source="command", to_model="claude-sonnet-5")
+
+            custom = self.lifecycle(session, "UserPromptSubmit", session_title="My project")
+            self.assertNotIn("sessionTitle", (custom or {}).get("hookSpecificOutput", {}))
+            refresh = self.lifecycle(session, "UserPromptSubmit", session_title=title)
+            refreshed_title = refresh["hookSpecificOutput"]["sessionTitle"]
+            self.assertIn("-sonnet-5-", refreshed_title)
+            current = self.lifecycle(session, "UserPromptSubmit", session_title=refreshed_title)
+            self.assertNotIn("sessionTitle", (current or {}).get("hookSpecificOutput", {}))
 
     def test_a_session_that_ends_unread_tells_its_senders(self):
         sent = MAILBOX.send(self.base, sender=self.codex, to=self.claude["name"], text="Can you check the parser?")
@@ -1504,6 +1552,40 @@ class MailboxTests(unittest.TestCase):
             run_mailbox_hook({**payload, "hook_event_name": "SessionEnd"}, base=self.base, pid=os.getpid())
         )
         self.assertFalse(MAILBOX.peer_path(self.base, "claude-session-5555").exists())
+
+    def test_a_read_only_read_is_not_delivered_again_by_preinvocation(self):
+        session = self.claude["session"]
+        self.lifecycle(session, "UserPromptSubmit")
+        first = MAILBOX.send(self.base, sender=self.codex, to=self.claude["name"], text="surfaced request")
+        module = RUNNER.bundled_module("mailbox_mcp")
+        server = module.Server(base=self.base, environ={})
+        server.identify({"name": "codex-mcp-client"})
+        shown = server.call("inbox", {"markRead": False}, {"sessionId": session})
+        self.assertIn("surfaced request", shown)
+        self.assertEqual(MAILBOX.load(MAILBOX.peer_path(self.base, session))["surfacedUnreadIds"], [first["id"]])
+        # Shown by the tool, still unread in the store, and skipped by the same turn's hook.
+        self.assertEqual([m["id"] for m in MAILBOX.messages(self.base, session)], [first["id"]])
+        skipped = json.dumps(self.lifecycle(session, "PreInvocation") or {})
+        self.assertNotIn("surfaced request", skipped)
+        self.assertEqual([m["id"] for m in MAILBOX.messages(self.base, session)], [first["id"]])
+        # Brand-new mail still arrives, and the surfaced message is not repeated with it.
+        MAILBOX.send(self.base, sender=self.codex, to=self.claude["name"], text="brand new")
+        delivered = json.dumps(self.lifecycle(session, "PreInvocation"))
+        self.assertIn("brand new", delivered)
+        self.assertNotIn("surfaced request", delivered)
+        # An expired TTL surfaces the still-unacked message again.
+        MAILBOX.annotate(self.base, session, surfacedAt=MAILBOX.stamp(MAILBOX.now() - dt.timedelta(seconds=200)))
+        expired = json.dumps(self.lifecycle(session, "PreInvocation"))
+        self.assertIn("surfaced request", expired)
+        # SessionStart clears the surfaced cursor and recovers unacked mail.
+        recovery = MAILBOX.send(self.base, sender=self.codex, to=self.claude["name"], text="start recovery")
+        server.call("inbox", {"markRead": False}, {"sessionId": session})
+        surfaced = MAILBOX.load(MAILBOX.peer_path(self.base, session))["surfacedUnreadIds"]
+        # The expired message was already claimed. A fresh page must not revive its suppression.
+        self.assertEqual(surfaced, [recovery["id"]])
+        fresh = json.dumps(self.lifecycle(session, "SessionStart") or {})
+        self.assertIn("start recovery", fresh)
+        self.assertNotIn("surfacedUnreadIds", MAILBOX.load(MAILBOX.peer_path(self.base, session)))
 
     def test_antigravity_environment_and_payloads_are_detected(self):
         with mock.patch.dict(os.environ, {}, clear=True):

@@ -390,10 +390,15 @@ pub fn roster_key(me: &Value, mates: &[Value]) -> Vec<String> {
     let mut key: Vec<String> = mates
         .iter()
         .map(|peer| {
-            let sid = peer.get("session").and_then(Value::as_str).unwrap_or("");
+            // A colon is legal in session IDs and separates the channel suffix.
+            let sid = peer
+                .get("session")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .replace(':', "%3A");
             let ch = memberships(peer);
             if ch.is_empty() {
-                sid.to_string()
+                sid
             } else {
                 format!("{sid}:{}", ch.join(","))
             }
@@ -427,6 +432,80 @@ pub fn join_hint(me: &Value, others: &[Value]) -> String {
          your task with the peer mailbox `focus` tool (`channels=[...]`) or `mailbox join <channel>`, so the others \
          stay quiet.",
         listed.join(", ")
+    )
+}
+
+fn colleague_line(rows: &[Value], me: &Value, peer: &Value) -> String {
+    let checkout = peer
+        .get("checkout")
+        .or_else(|| peer.get("cwd"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut worktree = Path::new(checkout)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(checkout)
+        .to_string();
+    let has_name_collision = rows.iter().any(|p| {
+        let p_checkout = p
+            .get("checkout")
+            .or_else(|| p.get("cwd"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let p_name = Path::new(p_checkout)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(p_checkout);
+        p_checkout != checkout && p_name == worktree
+    });
+    if has_name_collision {
+        worktree = checkout.to_string();
+    }
+    let my_checkout = me.get("checkout").and_then(Value::as_str);
+    let where_str =
+        if my_checkout.is_some() && peer.get("checkout").and_then(Value::as_str) == my_checkout {
+            "same checkout".to_string()
+        } else {
+            format!("worktree {worktree}")
+        };
+    let role = if peer.get("delegatedRun").is_some_and(paths::is_truthy_json) {
+        ", a delegated run worker"
+    } else {
+        ""
+    };
+    let (native_addr, native_tool) = native_route(
+        peer,
+        me.get("harness").and_then(Value::as_str),
+        me.get("accountHome").and_then(Value::as_str),
+    );
+    let native_hint = if !native_tool.is_empty() {
+        format!(" [same harness: use {native_tool} with native address {native_addr}]")
+    } else {
+        let cross = account_route(
+            peer,
+            me.get("harness").and_then(Value::as_str),
+            me.get("accountHome").and_then(Value::as_str),
+        );
+        if cross.is_empty() {
+            String::new()
+        } else {
+            format!(" [{cross}]")
+        }
+    };
+    let channels = memberships(peer);
+    let tags = if channels.is_empty() {
+        String::new()
+    } else {
+        format!(" in channel {}", channels.join(", "))
+    };
+    let sid = peer.get("session").and_then(Value::as_str).unwrap_or("");
+    let harness = peer.get("harness").and_then(Value::as_str).unwrap_or("");
+    let state = peer.get("state").and_then(Value::as_str).unwrap_or("");
+    let repo = identity::repository_name(peer);
+    let branch = peer.get("branch").and_then(Value::as_str).unwrap_or("?");
+    format!(
+        "- {} [id: {sid}] ({harness}, {state}{role}{tags}) repo {repo} on {branch}, {where_str}{native_hint}",
+        peer_display_label(peer)
     )
 }
 
@@ -474,78 +553,122 @@ pub fn describe_colleagues(
          to agree on a split first ({RULE}). Say what you are working on with the peer \
          mailbox `focus` tool so they can see it too. {NAME_RULE} (for example `{first_name}`)."
     )];
-
-    let my_checkout = me.get("checkout").and_then(Value::as_str);
-    let my_harness = me.get("harness").and_then(Value::as_str);
-    let my_account = me.get("accountHome").and_then(Value::as_str);
-
-    for peer in rows {
-        let checkout = peer
-            .get("checkout")
-            .or_else(|| peer.get("cwd"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let mut worktree = Path::new(checkout)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(checkout)
-            .to_string();
-        let has_name_collision = rows.iter().any(|p| {
-            let p_checkout = p
-                .get("checkout")
-                .or_else(|| p.get("cwd"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let p_name = Path::new(p_checkout)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(p_checkout);
-            p_checkout != checkout && p_name == worktree
-        });
-        if has_name_collision {
-            worktree = checkout.to_string();
-        }
-        let where_str = if my_checkout.is_some()
-            && peer.get("checkout").and_then(Value::as_str) == my_checkout
-        {
-            "same checkout".to_string()
-        } else {
-            format!("worktree {worktree}")
-        };
-        let role = if peer.get("delegatedRun").is_some_and(paths::is_truthy_json) {
-            ", a delegated run worker"
-        } else {
-            ""
-        };
-        let (native_addr, native_tool) = native_route(peer, my_harness, my_account);
-        let native_hint = if !native_tool.is_empty() {
-            format!(" [same harness: use {native_tool} with native address {native_addr}]")
-        } else {
-            let cross = account_route(peer, my_harness, my_account);
-            if cross.is_empty() {
-                String::new()
-            } else {
-                format!(" [{cross}]")
-            }
-        };
-        let channels = memberships(peer);
-        let tags = if channels.is_empty() {
-            String::new()
-        } else {
-            format!(" in channel {}", channels.join(", "))
-        };
-        let sid = peer.get("session").and_then(Value::as_str).unwrap_or("");
-        let harness = peer.get("harness").and_then(Value::as_str).unwrap_or("");
-        let state = peer.get("state").and_then(Value::as_str).unwrap_or("");
-        let repo = identity::repository_name(peer);
-        let branch = peer.get("branch").and_then(Value::as_str).unwrap_or("?");
-        lines.push(format!(
-            "- {} [id: {sid}] ({harness}, {state}{role}{tags}) repo {repo} on {branch}, {where_str}{native_hint}",
-            peer_display_label(peer)
-        ));
-    }
+    lines.extend(rows.iter().map(|peer| colleague_line(rows, me, peer)));
     if !teams.is_empty() {
         lines.push(teams);
+    }
+    lines.join("\n")
+}
+
+fn seen_roster(seen: &[String]) -> (BTreeMap<String, String>, String) {
+    let mut sessions = BTreeMap::new();
+    let mut own = String::new();
+    for entry in seen {
+        if let Some(channels) = entry.strip_prefix('#') {
+            own = channels.to_string();
+        } else if let Some((session, channels)) = entry.split_once(':') {
+            sessions.insert(session.replace("%3A", ":"), channels.to_string());
+        } else {
+            sessions.insert(entry.replace("%3A", ":"), String::new());
+        }
+    }
+    (sessions, own)
+}
+
+/// Mid-session peer churn as a compact delta: only joined, changed and departed peers, no full roster.
+#[must_use]
+pub fn describe_colleague_delta(
+    rows: &[Value],
+    me: &Value,
+    elsewhere: &BTreeMap<String, usize>,
+    seen: &[String],
+) -> String {
+    let (previous, previous_channels) = seen_roster(seen);
+    let current: BTreeMap<String, String> = rows
+        .iter()
+        .map(|peer| {
+            (
+                peer.get("session")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                memberships(peer).join(","),
+            )
+        })
+        .collect();
+    let session_of = |peer: &Value| {
+        peer.get("session")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let joined: Vec<&Value> = rows
+        .iter()
+        .filter(|peer| !previous.contains_key(&session_of(peer)))
+        .collect();
+    let changed: Vec<&Value> = rows
+        .iter()
+        .filter(|peer| {
+            let sid = session_of(peer);
+            previous.get(&sid).is_some_and(|channels| {
+                channels.trim() != current.get(&sid).map_or("", String::as_str)
+            })
+        })
+        .collect();
+    let left: Vec<&String> = previous
+        .keys()
+        .filter(|session| !current.contains_key(*session))
+        .collect();
+    let mine = memberships(me).join(",");
+    if joined.is_empty() && changed.is_empty() && left.is_empty() && mine == previous_channels {
+        return String::new();
+    }
+    let mut lines = vec![format!(
+        "Peer roster changed: {} joined, {} changed, {} left.",
+        joined.len(),
+        changed.len(),
+        left.len()
+    )];
+    lines.extend(
+        joined
+            .iter()
+            .map(|peer| format!("- joined {}", &colleague_line(rows, me, peer)[2..])),
+    );
+    lines.extend(
+        changed
+            .iter()
+            .map(|peer| format!("- changed {}", &colleague_line(rows, me, peer)[2..])),
+    );
+    lines.extend(left.iter().map(|session| format!("- left {session}")));
+    if mine != previous_channels {
+        let label = if mine.is_empty() { "none" } else { &mine };
+        lines.push(format!(
+            "Your channels are now {label}; sessions outside them are not listed."
+        ));
+    }
+    let others: Vec<String> = {
+        let mut sorted: Vec<(&String, &usize)> = elsewhere.iter().collect();
+        sorted.sort_by(|a, b| {
+            a.0.is_empty()
+                .cmp(&b.0.is_empty())
+                .then_with(|| a.0.cmp(b.0))
+        });
+        sorted
+            .into_iter()
+            .map(|(name, count)| {
+                if name.is_empty() {
+                    format!("{count} without a channel")
+                } else {
+                    format!("{count} in {name}")
+                }
+            })
+            .collect()
+    };
+    if !others.is_empty() && joined.is_empty() && changed.is_empty() && left.is_empty() {
+        lines.push(format!(
+            "Other sessions in this project: {}; they are not listed here.",
+            others.join(", ")
+        ));
     }
     lines.join("\n")
 }
@@ -943,6 +1066,39 @@ pub fn mark_one(base: &Path, session: &str, id: &str) -> Option<bool> {
     Some(true)
 }
 
+pub const SURFACED_UNREAD_SECS: i64 = 120;
+
+/// Unread ids that a read-only `wait`/`inbox` (`markRead:false`) already showed in this turn.
+#[must_use]
+pub fn surfaced_unread_ids(peer: &Value) -> HashSet<String> {
+    let Some(at) = peer
+        .get("surfacedAt")
+        .and_then(Value::as_str)
+        .and_then(paths::parse_iso8601_utc_secs)
+    else {
+        return HashSet::new();
+    };
+    if !(0..=SURFACED_UNREAD_SECS).contains(&(paths::utc_now_secs() - at)) {
+        return HashSet::new();
+    }
+    peer.get("surfacedUnreadIds")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Forget surfaced ids at a fresh turn boundary so unacknowledged mail is delivered again.
+pub fn clear_surfaced(base: &Path, session: &str) -> Option<Value> {
+    mailbox_records::update_peer(base, session, |obj| {
+        obj.remove("surfacedUnreadIds").is_some() | obj.remove("surfacedAt").is_some()
+    })
+}
+
 #[must_use]
 pub fn reads_at_stop(message: &Value) -> bool {
     if message
@@ -970,12 +1126,19 @@ pub fn take(base: &Path, session: &str, reads_at_stop_only: bool, limit: usize) 
     if paths::session_key(session).is_err() {
         return Vec::new();
     }
+    // A markRead:false wait/inbox in this same turn already showed these ids: leave them
+    // unread (durable recovery) but do not inject the same text again.
+    let surfaced = mailbox_records::read_peer(base, session)
+        .filter(paths::valid_peer)
+        .map(|peer| surfaced_unread_ids(&peer))
+        .unwrap_or_default();
     let mut taken = Vec::new();
     let mut attempted = HashSet::new();
     while taken.len() < limit {
         let unread: Vec<Value> = incoming(base, session, "project")
             .into_iter()
             .filter(|m| !reads_at_stop_only || reads_at_stop(m))
+            .filter(|m| m["id"].as_str().is_none_or(|id| !surfaced.contains(id)))
             .filter(|m| m["id"].as_str().is_some_and(|id| !attempted.contains(id)))
             .take(limit - taken.len())
             .collect();
@@ -1029,7 +1192,11 @@ fn sanitize_peer_message_tags(body: &str) -> String {
 }
 
 #[must_use]
-pub fn render_message(message: &Value, recipient: Option<&str>) -> String {
+pub fn render_message(
+    message: &Value,
+    recipient: Option<&str>,
+    coordinator_room: Option<&str>,
+) -> String {
     let sender = message.get("from").unwrap_or(&Value::Null);
     let addressed = message.get("to").unwrap_or(&Value::Null);
     let msg_id = message.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1082,17 +1249,30 @@ pub fn render_message(message: &Value, recipient: Option<&str>) -> String {
             xml_escape(post_id)
         ));
     }
+    if let Some(room) = coordinator_room {
+        attributes.push_str(&format!(" coordinator-room=\"{}\"", xml_escape(room)));
+    }
     let text = message.get("text").and_then(Value::as_str).unwrap_or("");
     let body = sanitize_peer_message_tags(text);
     format!("<peer-message {attributes}>\n{body}\n</peer-message>")
 }
 
 #[must_use]
-pub fn render_all(found: &[Value], recipient: Option<&str>) -> String {
+pub fn render_all(
+    found: &[Value],
+    recipient: Option<&str>,
+    roles: &BTreeMap<String, String>,
+) -> String {
     if found.is_empty() {
         return String::new();
     }
-    let blocks: Vec<String> = found.iter().map(|m| render_message(m, recipient)).collect();
+    let blocks: Vec<String> = found
+        .iter()
+        .map(|message| {
+            let room = message["id"].as_str().and_then(|id| roles.get(id));
+            render_message(message, recipient, room.map(String::as_str))
+        })
+        .collect();
     let mut hint = String::from(
         "Reply only when an answer or action is needed, using send(to=sender, replyTo=id). \
          Use wake=false for FYI or progress updates. Do not send standalone acknowledgement-only replies. \
@@ -1108,6 +1288,10 @@ pub fn render_all(found: &[Value], recipient: Option<&str>) -> String {
              send(channel=<that channel>, replyTo=id), or only its sender with send(to=sender, replyTo=id); channel \
              posts always go through the peer mailbox.",
         );
+    }
+    if !roles.is_empty() {
+        hint.insert(0, '\n');
+        hint.insert_str(0, crate::mailbox_coordination::NOTICE);
     }
     format!("{}\n\n{NOTICE}\n{hint}", blocks.join("\n\n"))
 }
@@ -4652,13 +4836,47 @@ fn clear_os_errno() {
     }
 }
 
+/// One file of the runtime manifest: the folder-relative path that enters the digest, and the
+/// canonical file the digest reads only when the revision cache misses.
+struct RevisionFile {
+    root: usize,
+    rel: PathBuf,
+    rel_str: String,
+    path: PathBuf,
+    row: Value,
+}
+
+/// A manifest entry: the stamp row the cache is keyed by, and the file to read on a miss.
+fn revision_file(
+    folder: &str,
+    rel_sub: &Path,
+    root: usize,
+    path: PathBuf,
+    meta: &fs::Metadata,
+) -> RevisionFile {
+    let rel = PathBuf::from(folder).join(rel_sub);
+    let rel_str = rel.to_string_lossy().into_owned();
+    let mut row = stat_stamp_json(meta);
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert("path".to_string(), Value::String(rel_str.clone()));
+    }
+    RevisionFile {
+        root,
+        rel,
+        rel_str,
+        path,
+        row,
+    }
+}
+
+/// Walk one runtime folder and record every file's stamp, without opening one file.
 fn collect_dir_files_recursive_fd(
-    canon_dir_fd: BorrowedFd<'_>,
     canon_dir: &Path,
     dir_fd: BorrowedFd<'_>,
     rel_dir: &Path,
     folder: &str,
-    entries: &mut Vec<(PathBuf, File, Value)>,
+    root: usize,
+    entries: &mut Vec<RevisionFile>,
     cacheable: &mut bool,
 ) {
     use std::ffi::{CStr, OsStr};
@@ -4714,27 +4932,19 @@ fn collect_dir_files_recursive_fd(
             let link_path = canon_dir.join(&rel_sub);
             match fs::canonicalize(&link_path) {
                 Ok(target_canon) if target_canon.starts_with(canon_dir) => {
-                    let Some(file) =
-                        open_regular_within_canon_dir(canon_dir_fd, canon_dir, &target_canon)
-                    else {
-                        *cacheable = false;
+                    if Path::new(name_os).extension().and_then(|e| e.to_str()) == Some("pyc") {
                         continue;
-                    };
-                    let Ok(meta) = file.metadata() else {
-                        *cacheable = false;
-                        continue;
-                    };
-                    if Path::new(name_os).extension().and_then(|e| e.to_str()) != Some("pyc") {
-                        let rel = PathBuf::from(folder).join(&rel_sub);
-                        let mut row = stat_stamp_json(&meta);
-                        if let Some(obj) = row.as_object_mut() {
-                            obj.insert(
-                                "path".to_string(),
-                                Value::String(rel.to_string_lossy().into_owned()),
-                            );
-                        }
-                        entries.push((rel, file, row));
                     }
+                    // The stamp is the link target's, as Python's `path.stat()` reports it.
+                    let Ok(meta) = fs::metadata(&target_canon) else {
+                        *cacheable = false;
+                        continue;
+                    };
+                    if !meta.file_type().is_file() {
+                        *cacheable = false;
+                        continue;
+                    }
+                    entries.push(revision_file(folder, &rel_sub, root, target_canon, &meta));
                 }
                 _ => {
                     *cacheable = false;
@@ -4764,11 +4974,11 @@ fn collect_dir_files_recursive_fd(
                 continue;
             }
             collect_dir_files_recursive_fd(
-                canon_dir_fd,
                 canon_dir,
                 sub_owned.as_fd(),
                 &rel_sub,
                 folder,
+                root,
                 entries,
                 cacheable,
             );
@@ -4776,19 +4986,8 @@ fn collect_dir_files_recursive_fd(
             if Path::new(name_os).extension().and_then(|e| e.to_str()) == Some("pyc") {
                 continue;
             }
-            let file_fd = unsafe {
-                libc::openat(
-                    dir_fd.as_raw_fd(),
-                    c_name.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
-            if file_fd < 0 {
-                *cacheable = false;
-                continue;
-            }
-            let file = unsafe { File::from_raw_fd(file_fd) };
-            let Ok(meta) = file.metadata() else {
+            let path = canon_dir.join(&rel_sub);
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 *cacheable = false;
                 continue;
             };
@@ -4796,22 +4995,25 @@ fn collect_dir_files_recursive_fd(
                 *cacheable = false;
                 continue;
             }
-            let rel = PathBuf::from(folder).join(&rel_sub);
-            let mut row = stat_stamp_json(&meta);
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert(
-                    "path".to_string(),
-                    Value::String(rel.to_string_lossy().into_owned()),
-                );
-            }
-            entries.push((rel, file, row));
+            entries.push(revision_file(folder, &rel_sub, root, path, &meta));
         } else {
             *cacheable = false;
         }
     }
 }
 
-pub(crate) fn current_runtime_revision(base: &Path) -> Option<String> {
+/// The runtime sources' folder roots and every file's stat stamp, collected without reading a
+/// single source byte: directory entries are classified with `fstatat(..., AT_SYMLINK_NOFOLLOW)`,
+/// so a cache hit never opens the files the digest covers.
+struct RuntimeManifest {
+    roots: Value,
+    files: Value,
+    entries: Vec<RevisionFile>,
+    dirs: Vec<(PathBuf, OwnedFd)>,
+    scripts_canon: PathBuf,
+}
+
+fn runtime_manifest() -> Option<RuntimeManifest> {
     let scripts_dir = paths::scripts_root()?;
     let scripts_canon = fs::canonicalize(&scripts_dir).unwrap_or(scripts_dir);
     let skill = scripts_canon.parent()?;
@@ -4838,9 +5040,9 @@ pub(crate) fn current_runtime_revision(base: &Path) -> Option<String> {
         )
     };
 
-    let mut roots_json = Vec::with_capacity(REVISION_FOLDERS.len());
-    let mut files_meta = Vec::new();
-    let mut file_handles: Vec<(String, File)> = Vec::new();
+    let mut roots = Vec::with_capacity(REVISION_FOLDERS.len());
+    let mut entries = Vec::new();
+    let mut dirs: Vec<(PathBuf, OwnedFd)> = Vec::new();
     let mut cacheable = true;
 
     for &folder in REVISION_FOLDERS {
@@ -4851,53 +5053,70 @@ pub(crate) fn current_runtime_revision(base: &Path) -> Option<String> {
             _ => node_runtime.join(folder),
         };
         if !dir.is_dir() {
-            roots_json.push(json!({"name": folder, "path": Value::Null}));
+            roots.push(json!({"name": folder, "path": Value::Null}));
             continue;
         }
         let canon_dir = fs::canonicalize(&dir).ok()?;
         let Ok(canon_dir_fd) = open_dir_any_uid(&canon_dir) else {
             return None;
         };
-        roots_json.push(json!({"name": folder, "path": canon_dir.to_string_lossy()}));
+        roots.push(json!({"name": folder, "path": canon_dir.to_string_lossy()}));
+        let root = dirs.len();
+        dirs.push((canon_dir.clone(), canon_dir_fd));
+        let dir_fd = &dirs[root].1;
         let mut dir_entries = Vec::new();
         collect_dir_files_recursive_fd(
-            canon_dir_fd.as_fd(),
             &canon_dir,
-            canon_dir_fd.as_fd(),
+            dir_fd.as_fd(),
             Path::new(""),
             folder,
+            root,
             &mut dir_entries,
             &mut cacheable,
         );
-        dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (rel, file, row) in dir_entries {
-            file_handles.push((rel.to_string_lossy().into_owned(), file));
-            files_meta.push(row);
-        }
+        dir_entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+        entries.extend(dir_entries);
     }
 
     if !cacheable {
         return None;
     }
+    let files = Value::Array(entries.iter().map(|e| e.row.clone()).collect());
+    Some(RuntimeManifest {
+        roots: Value::Array(roots),
+        files,
+        entries,
+        dirs,
+        scripts_canon,
+    })
+}
 
-    let scripts_hash = sha256::sha256_hex(scripts_canon.to_string_lossy().as_bytes());
-    let cache_path = identity::daemon_base(base).join(format!("revision-{scripts_hash}.json"));
-    if let Some(raw) = read_private_file_capped(&cache_path, 2 * 1024 * 1024)
-        && let Ok(cached) = serde_json::from_slice::<Value>(&raw)
-        && cached.get("schema").and_then(Value::as_str) == Some(REVISION_CACHE_SCHEMA)
-        && let Some(rev) = cached.get("revision").and_then(Value::as_str)
-        && rev.len() == 16
-        && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && cached.get("roots").and_then(Value::as_array) == Some(&roots_json)
-        && cached.get("files").and_then(Value::as_array) == Some(&files_meta)
-    {
-        return Some(rev.to_string());
+const REVISION_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// The cached revision, only when its schema, roots and file stamps match the walk just made.
+fn read_revision_cache(cache_path: &Path, roots: &Value, files: &Value) -> Option<String> {
+    let raw = read_private_file_capped(cache_path, REVISION_CACHE_MAX_BYTES)?;
+    let cached = serde_json::from_slice::<Value>(&raw).ok()?;
+    if cached.get("schema").and_then(Value::as_str) != Some(REVISION_CACHE_SCHEMA) {
+        return None;
     }
+    let revision = cached.get("revision").and_then(Value::as_str)?;
+    let shaped = revision.len() == 16
+        && revision
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let same_inputs = cached.get("roots") == Some(roots) && cached.get("files") == Some(files);
+    (shaped && same_inputs).then(|| revision.to_string())
+}
 
+/// SHA-256 over each file's folder-relative path and bytes, read in manifest order.
+fn revision_digest(manifest: &RuntimeManifest) -> Option<String> {
     let mut hasher = sha256::Sha256::new();
     let mut buf = [0u8; 8192];
-    for (rel, mut file) in file_handles {
-        hasher.update(rel.as_bytes());
+    for entry in &manifest.entries {
+        let (canon_dir, dir_fd) = manifest.dirs.get(entry.root)?;
+        let mut file = open_regular_within_canon_dir(dir_fd.as_fd(), canon_dir, &entry.path)?;
+        hasher.update(entry.rel_str.as_bytes());
         loop {
             match file.read(&mut buf) {
                 Ok(0) => break,
@@ -4908,8 +5127,91 @@ pub(crate) fn current_runtime_revision(base: &Path) -> Option<String> {
         }
     }
     let digest = hasher.finalize();
-    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    Some(hex)
+    Some(digest.iter().take(8).map(|b| format!("{b:02x}")).collect())
+}
+
+/// Create or confirm the private daemon directory that holds the cache, as Python does.
+fn ensure_private_cache_dir(dir: &Path) -> io::Result<()> {
+    let uid = unsafe { libc::getuid() };
+    let usable =
+        |meta: &fs::Metadata| !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !usable(&meta) {
+                return Err(io::Error::new(ErrorKind::PermissionDenied, "cache dir"));
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) => return Err(e),
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if usable(&meta) => Ok(()),
+        _ => Err(io::Error::new(ErrorKind::PermissionDenied, "cache dir")),
+    }
+}
+
+/// Write the cache as Python does: a private temp file beside it, flushed, then renamed over it.
+fn write_revision_cache(cache_path: &Path, roots: &Value, files: &Value, revision: &str) {
+    let Some(dir) = cache_path.parent() else {
+        return;
+    };
+    if ensure_private_cache_dir(dir).is_err() {
+        return;
+    }
+    let payload = json!({
+        "schema": REVISION_CACHE_SCHEMA,
+        "roots": roots,
+        "files": files,
+        "revision": revision,
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let nonce: String = paths::random_bytes(8)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let temporary = dir.join(format!(".revision-{nonce}"));
+    let Ok(mut file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temporary)
+    else {
+        return;
+    };
+    let written = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temporary, cache_path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+}
+
+pub(crate) fn current_runtime_revision(base: &Path) -> Option<String> {
+    let manifest = runtime_manifest()?;
+    let scripts_hash = sha256::sha256_hex(manifest.scripts_canon.to_string_lossy().as_bytes());
+    let cache_path = identity::daemon_base(base).join(format!("revision-{scripts_hash}.json"));
+    if let Some(revision) = read_revision_cache(&cache_path, &manifest.roots, &manifest.files) {
+        return Some(revision);
+    }
+    let revision = revision_digest(&manifest)?;
+    // Python writes the cache only when a second manifest agrees with the first, so a source
+    // that changed while it was hashed never leaves a stamp that hides the next change.
+    if let Some(post) = runtime_manifest()
+        && post.roots == manifest.roots
+        && post.files == manifest.files
+        && post.scripts_canon == manifest.scripts_canon
+    {
+        write_revision_cache(&cache_path, &post.roots, &post.files, &revision);
+    }
+    Some(revision)
 }
 
 fn remaining_budget(deadline: Instant) -> Option<Duration> {
@@ -5115,8 +5417,13 @@ pub fn probe_http_daemon(base: &Path) -> HttpProbeOutcome {
             .and_then(Value::as_str)
             .is_none_or(|id| !store_ids.iter().any(|s| s == id))
         || health.get("runtimeRevision").and_then(Value::as_str) != Some(live_rev.as_str())
-        || health.get("activeWaits").and_then(Value::as_u64) != Some(0)
     {
+        return HttpProbeOutcome::NeedsFullCheck;
+    }
+    // A daemon serving waits is healthy and busy, not stale: forcing a full check here would
+    // spawn Python on every hook. A legacy daemon that reports no `activeWaits` cannot be told
+    // apart from a stale one, so it keeps the full check.
+    if health.get("activeWaits").and_then(Value::as_u64).is_none() {
         return HttpProbeOutcome::NeedsFullCheck;
     }
 
@@ -5414,6 +5721,17 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
+    #[test]
+    fn roster_preserves_colons_in_session_ids() {
+        let peers = [
+            json!({"session":"host:one"}),
+            json!({"session":"host:two","channels":["docs"]}),
+        ];
+        let (sessions, _) = seen_roster(&roster_key(&json!({}), &peers));
+        assert_eq!(sessions["host:one"], "");
+        assert_eq!(sessions["host:two"], "docs");
+    }
+
     static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
     static AGENT_ENV_SCRUB: std::sync::Once = std::sync::Once::new();
 
@@ -5598,6 +5916,49 @@ pub(crate) mod tests {
         fs::write(scripts.join("mailbox_daemon.py"), "# stub\n").unwrap();
         fs::write(lib.join("chief.mjs"), "// stub\n").unwrap();
         scripts
+    }
+
+    #[test]
+    fn test_runtime_revision_cache_written_on_a_miss_and_reused_on_a_hit() {
+        let _lock = lock_test_env();
+        let td = TestDir::new("ork-revision-cache");
+        let cache_dir = td.path.join("orchestrate");
+        let base = cache_dir.join("mailbox-v1");
+        fs::create_dir_all(&base).unwrap();
+        let scripts = setup_minimal_scripts_dir(&td.path);
+        let mut env = EnvGuard::new();
+        env.set("ORKEST_SCRIPTS_DIR", &scripts);
+        env.set("ORCHESTRATE_HOME", &cache_dir);
+
+        let first = current_runtime_revision(&base).unwrap();
+        let scripts_canon = fs::canonicalize(&scripts).unwrap();
+        let scripts_hash = sha256::sha256_hex(scripts_canon.to_string_lossy().as_bytes());
+        let cache_path = identity::daemon_base(&base).join(format!("revision-{scripts_hash}.json"));
+        // The miss wrote the same schema the Python daemon reads back.
+        let cached: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(cached["schema"], REVISION_CACHE_SCHEMA);
+        assert_eq!(cached["revision"], first);
+        assert!(cached["files"].as_array().is_some_and(|f| !f.is_empty()));
+
+        // The next call answers from the cache with no source read.
+        assert_eq!(
+            current_runtime_revision(&base).as_deref(),
+            Some(first.as_str())
+        );
+
+        // A changed source stamp invalidates the cache and rewrites it.
+        let daemon = scripts_canon.join("mailbox_daemon.py");
+        let mut text = fs::read_to_string(&daemon).unwrap();
+        text.push_str("# cache invalidation probe\n");
+        fs::write(&daemon, text).unwrap();
+        let second = current_runtime_revision(&base).unwrap();
+        assert_ne!(second, first);
+        let cached: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(cached["revision"], second);
+        assert_eq!(
+            current_runtime_revision(&base).as_deref(),
+            Some(second.as_str())
+        );
     }
 
     fn spawn_single_http_server(
@@ -6054,18 +6415,6 @@ pub(crate) mod tests {
                     override_url: None,
                     store_id: store_id.clone(),
                     rev: "0000000000000000".to_string(),
-                    active_waits: Some(0),
-                },
-            ),
-            (
-                "active_waits_nonzero",
-                NegResp::Json {
-                    status: "200 OK",
-                    pid: 100,
-                    instance: "i1",
-                    override_url: None,
-                    store_id: store_id.clone(),
-                    rev: rev.clone(),
                     active_waits: Some(1),
                 },
             ),
@@ -6190,6 +6539,49 @@ pub(crate) mod tests {
                 probe_http_daemon(&base),
                 HttpProbeOutcome::NeedsFullCheck,
                 "case {label} must fall back"
+            );
+            h.join().unwrap();
+        }
+
+        // A daemon of this exact revision that is serving waits is healthy and busy, not stale:
+        // the hook keeps its current HTTP path instead of spawning Python.
+        for waits in [1, 7] {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let p = l.local_addr().unwrap().port();
+            let u = format!("http://127.0.0.1:{p}/mcp");
+            let body = serde_json::to_string(&json!({
+                "pid": 100,
+                "instance": "i1",
+                "url": u,
+                "storeId": store_id,
+                "runtimeRevision": rev,
+                "activeWaits": waits,
+            }))
+            .unwrap();
+            let resp = http_json_response("200 OK", &body, "");
+            let h = thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(&resp);
+                }
+            });
+            write_private_file(
+                &db.join("state.json"),
+                serde_json::to_string(&json!({
+                    "pid": 100,
+                    "instance": "i1",
+                    "url": u,
+                    "storeId": store_id,
+                    "runtimeRevision": rev,
+                }))
+                .unwrap()
+                .as_bytes(),
+            );
+            assert_eq!(
+                probe_http_daemon(&base),
+                HttpProbeOutcome::CurrentHttp,
+                "activeWaits {waits} must stay current"
             );
             h.join().unwrap();
         }

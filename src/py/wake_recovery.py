@@ -34,7 +34,7 @@ PARKED = frozenset(mailbox.ANTIGRAVITY_NO_CONTINUE)
 # Markers lifted once the accept window passes. Not Antigravity's: its notice waits in the language
 # server's WHEN_IDLE queue, which can hold it for minutes, and `mailbox_wake.wake_gemini` reads the
 # trajectory to decide whether it ran. Lifting it here resubmitted a duplicate on every retry.
-MARKERS = ("claude-wake.json",)
+MARKERS = ("claude-wake.json", "kiro-wake.json")
 # Phases after which a notice may already be on its way: wait out the accept window before sending again.
 MAYBE_SENT = {"submitted", "unknown"}
 

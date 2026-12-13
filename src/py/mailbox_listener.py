@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import queue
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
 import peer_mailbox as mailbox
 from mailbox_wake import notification
+
+# An idle listener must feel instant and still cost nothing: the queue poll backs off once nothing has
+# happened, and the wake directory is re-listed only when it changes, or on this interval at the latest.
+POLL_FAST_SECONDS = 0.05
+POLL_IDLE_SECONDS = 0.5
+IDLE_TICKS_BEFORE_BACKOFF = 4
+WAKE_RESCAN_SECONDS = 5.0
 
 
 def wake_directory(base: Path, session: str) -> Path:
@@ -48,6 +57,9 @@ class StreamingSession:
         self.busy = False
         self.ready = False
         self.native_session: str | None = None
+        # Wake markers already delivered, by name and mtime: an idle tick must not re-parse a finished file.
+        self.handled_wakes: dict[str, int] = {}
+        self.wake_listing: tuple[int | None, float, list[Path]] = (None, 0.0, [])
 
     def observe(self, event: dict) -> None:
         kind = event.get("type") or event.get("event")
@@ -113,15 +125,55 @@ class StreamingSession:
         self.busy = True
         self.presence()
 
+    def wake_markers(self) -> list[Path]:
+        """This session's wake files, re-listed only when the directory changed or the rescan interval passed."""
+        directory = wake_directory(self.base, self.session)
+        try:
+            changed = directory.stat().st_mtime_ns
+        except OSError:
+            self.wake_listing = (None, 0.0, [])
+            return []
+        known, listed_at, markers = self.wake_listing
+        if known == changed and time.monotonic() - listed_at < WAKE_RESCAN_SECONDS:
+            return markers
+        try:
+            markers = sorted(directory.glob("*.json"))
+        except OSError:
+            markers = []
+        self.wake_listing = (changed, time.monotonic(), markers)
+        return markers
+
+    def undelivered_wakes(self) -> list[tuple[Path, dict, int]]:
+        """Wake markers not yet announced, with their mtime; a marker already handled is never re-read."""
+        found = []
+        for path in self.wake_markers():
+            try:
+                changed = path.stat().st_mtime_ns
+            except OSError:
+                continue
+            if self.handled_wakes.get(path.name) == changed:
+                continue
+            item = mailbox.load(path)
+            if not item or item.get("deliveredAt"):
+                self.handled_wakes[path.name] = changed
+                continue
+            found.append((path, item, changed))
+        return found
+
     def deliver_mail(self) -> bool:
         if self.busy or not self.ready:
             return False
+        candidates = self.undelivered_wakes()
+        if not candidates:
+            return False
         unread = {message["id"] for message in mailbox.incoming(self.base, self.session)}
         markers = []
-        for path in sorted(wake_directory(self.base, self.session).glob("*.json")):
-            item = mailbox.load(path)
-            if item and not item.get("deliveredAt") and item.get("id") in unread:
+        for path, item, changed in candidates:
+            if item.get("id") in unread:
                 markers.append((path, item))
+            else:
+                # The mail was read elsewhere, so this marker can never become a notice.
+                self.handled_wakes[path.name] = changed
         if not markers:
             return False
         # Coalesce notices. The model reads the real mailbox; notification submission never claims mail.
@@ -129,6 +181,8 @@ class StreamingSession:
         for path, item in markers:
             item["deliveredAt"] = mailbox.stamp()
             mailbox.write(path, item)
+            with contextlib.suppress(OSError):
+                self.handled_wakes[path.name] = path.stat().st_mtime_ns
         return True
 
 
@@ -165,11 +219,16 @@ def listen(engine: str, prompt: str | None, stay_open: bool, arguments: list[str
             # Claude emits init only after the first user input. An explicit prompt starts it; otherwise
             # its transport can accept the first mailbox notice without waiting for a handshake event.
             receiver.ready = engine == "claude"
+            quiet = 0
             while process.poll() is None:
+                timeout = POLL_IDLE_SECONDS if quiet >= IDLE_TICKS_BEFORE_BACKOFF else POLL_FAST_SECONDS
                 try:
-                    source, line = events.get(timeout=0.1)
+                    source, line = events.get(timeout=timeout)
                 except queue.Empty:
                     source, line = "tick", ""
+                    quiet += 1
+                else:
+                    quiet = 0
                 if source == "output":
                     if line is None:
                         break

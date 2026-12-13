@@ -1027,6 +1027,66 @@ class MailboxWakeTests(unittest.TestCase):
             self.assertTrue(any("send-keys" in cmd and "-l" in cmd for cmd in commands))
             self.assertTrue(any("send-keys" in cmd and cmd[-1] == "Enter" for cmd in commands))
 
+    def test_kiro_wake_preserves_a_draft_and_coalesces_mail_at_an_empty_prompt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary) / "mailbox-v1"
+            subprocess.run(["git", "init", "-q", temporary], check=True)
+            sender = peer_mailbox.register(base, session="sender", harness="codex", cwd=temporary)
+            target = peer_mailbox.register(base, session="kiro-pane", harness="kiro", cwd=temporary, state="idle")
+            peer_mailbox.annotate(base, "kiro-pane", cwdSource="hook", terminalServer="orkest-label-0123456789ab")
+            screen = "› still writing a prompt\n"
+            bound_session = "kiro-pane"
+            submitted = []
+            run = subprocess.run
+
+            def fake_tmux(command, **kwargs):
+                if command[0] != "tmux":
+                    return run(command, **kwargs)
+                match command[3]:
+                    case "list-panes":
+                        output = f"%7\t{bound_session}\t0\n"
+                    case "display-message":
+                        output = "0\n"
+                    case "capture-pane":
+                        output = screen
+                    case "send-keys":
+                        if command[-1] == "Enter":
+                            submitted.append(command[7])
+                        output = ""
+                    case _:
+                        raise AssertionError(f"Unexpected terminal command {command}")
+                return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+            with (
+                patch.object(mailbox_wake.shutil, "which", return_value="/usr/bin/tmux"),
+                patch.object(mailbox_wake.subprocess, "run", side_effect=fake_tmux),
+            ):
+                draft = peer_mailbox.send(base, sender=sender, to=target["name"], text="while typing", wake=True)
+                self.assertEqual((draft["wake"]["status"], draft["wake"]["phase"]), ("queued", "not-sent"))
+                screen = "Trust All Tools\n› No, exit\n  Yes, I accept\n"
+                consent = peer_mailbox.send(base, sender=sender, to=target["name"], text="at consent", wake=True)
+                self.assertEqual(consent["wake"]["phase"], "not-sent")
+                screen = "›  ask a question or describe a task ↵\n"
+                bound_session = "another-session"
+                reused = peer_mailbox.send(base, sender=sender, to=target["name"], text="wrong pane", wake=True)
+                self.assertEqual(reused["wake"]["phase"], "not-sent")
+                self.assertEqual(submitted, [])
+
+                bound_session = "kiro-pane"
+                sent = peer_mailbox.send(base, sender=sender, to=target["name"], text="while idle", wake=True)
+                duplicate = peer_mailbox.send(
+                    base, sender=sender, to=target["name"], text="already notified", wake=True
+                )
+
+            self.assertEqual(
+                (sent["wake"]["status"], sent["wake"]["phase"], sent["wake"]["transport"]),
+                ("scheduled", "submitted", "tmux-pane"),
+            )
+            self.assertEqual(duplicate["wake"]["phase"], "not-sent")
+            self.assertEqual(len(submitted), 1)
+            self.assertIn(sent["id"], submitted[0])
+            self.assertEqual(len(peer_mailbox.incoming(base, "kiro-pane")), 5)
+
     def test_herdr_wake_refuses_reused_pane_and_does_not_retry_uncertain_prompt_in_tmux(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary) / "mailbox-v1"

@@ -2978,6 +2978,19 @@ class ClaudeOutputParsingTests(unittest.TestCase):
                 report, session, status, error = RUNNER.parse_claude_output(text)
                 self.assertEqual((report, session, status, error), (self.REPORT, "s-1", "success", None))
 
+    def test_helpers_accept_one_preparsed_event_list(self) -> None:
+        text = json.dumps([{"type": "system", "subtype": "init", "session_id": "s-1"}, self.result_event()])
+        events = RUNNER.parse_engine_events("claude", text)
+        self.assertEqual(events, RUNNER.bundled_module("usage").claude_events(text))
+        self.assertEqual(RUNNER.parse_claude_output("ignored", events), (self.REPORT, "s-1", "success", None))
+        self.assertIsNone(RUNNER.provider_terminal_error("claude", "ignored", events))
+        self.assertFalse(RUNNER.structured_quota_signal("claude", "ignored", events))
+        usage = RUNNER.bundled_module("usage")
+        self.assertEqual(
+            usage.normalize_usage("claude", "ignored", parsed=events), usage.normalize_usage("claude", text)
+        )
+        self.assertEqual(usage.latest_cost("claude", "ignored", events), usage.latest_cost("claude", text))
+
     def test_no_result_stays_empty(self) -> None:
         for text in ("", "not json", json.dumps([{"type": "system", "subtype": "init", "session_id": "s-1"}])):
             with self.subTest(text=text[:20]):
@@ -4189,6 +4202,25 @@ class SteeringUnitTests(unittest.TestCase):
         self.assertIn("read-only", read_only)
         self.assertNotIn("net change", read_only)
 
+    def test_resumed_brief_keeps_the_report_shape_without_the_full_contract(self) -> None:
+        resumed = RUNNER.steering_brief(
+            "Try the cache first.",
+            steer_id=2,
+            allowed_paths=["src"],
+            verify_commands=["make test"],
+            expect_changes=True,
+            resumed=True,
+        )
+        self.assertIn("EXECUTION AND REPORT CONTRACT", resumed)
+        self.assertIn("RISKS OR BLOCKERS", resumed)
+        self.assertIn("Preserve unrelated edits", resumed)
+        self.assertIn("Stop as BLOCKED", resumed)
+        self.assertNotIn(RUNNER.REPORT_CONTRACT, resumed)
+        self.assertLess(len(resumed), 2000)
+        reminder = RUNNER.bundled_module("job_steering").resumed_run_instructions()
+        self.assertIn("original brief still apply", reminder)
+        self.assertNotIn("mailbox ask", reminder)
+
     def test_claude_fresh_runs_name_their_session_and_resumes_do_not(self) -> None:
         common = dict(
             executable="claude",
@@ -4667,6 +4699,23 @@ class ProcessAndResumeRegressionTests(unittest.TestCase):
         self.assertIsNotNone(RUNNER.classify_model_availability_failure("", "unknown model requested"))
         self.assertIsNone(RUNNER.classify_model_availability_failure("SyntaxError: unexpected token", None))
         self.assertIsNone(RUNNER.classify_model_availability_failure("test suite failed with exit code 1", "failed"))
+
+    def test_catalog_failure_rejects_ordinary_product_catalog_prose(self) -> None:
+        for ordinary in (
+            "Error: product catalog failed to load",
+            "the catalog service returned 500",
+            "CatalogTests.test_listing failed",
+        ):
+            with self.subTest(ordinary=ordinary):
+                self.assertIsNone(RUNNER.classify_model_availability_failure(ordinary, None))
+        for genuine in (
+            "model catalog request failed",
+            "catalog unavailable for this account",
+            "gpt-99 is not in catalog",
+            "model missing from catalog",
+        ):
+            with self.subTest(genuine=genuine):
+                self.assertIsNotNone(RUNNER.classify_model_availability_failure(genuine, None))
 
     def test_prune_state_preserves_worktree_lock_inodes_and_removes_stale_mailbox_run_files(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agent-prune-") as directory:

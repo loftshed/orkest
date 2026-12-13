@@ -11,6 +11,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import importlib.util
+import json
 import math
 import os
 import re
@@ -490,10 +491,38 @@ def colleagues(base: Path, me: dict[str, Any]) -> list[dict[str, Any]]:
     return [peer for peer in scoped_peers(base, me) if peer["session"] != me["session"]]
 
 
-def describe_colleagues(rows: list[dict[str, Any]], me: dict[str, Any], elsewhere: dict[str, int] | None = None) -> str:
-    """The roster: these sessions in full, and other teams (`elsewhere`, sessions per channel) as counts."""
+def _colleague_line(rows: list[dict[str, Any]], me: dict[str, Any], peer: dict[str, Any]) -> str:
+    """One roster line: display label, session, harness and state, repo/branch, checkout and native route."""
     import mailbox_channels
 
+    checkout = peer.get("checkout") or peer["cwd"]
+    worktree = Path(checkout).name
+    if any(
+        (p.get("checkout") or p["cwd"]) != checkout and Path(p.get("checkout") or p["cwd"]).name == worktree
+        for p in rows
+    ):
+        worktree = checkout
+    where = "same checkout" if peer.get("checkout") == me.get("checkout") else f"worktree {worktree}"
+    role = ", a delegated run worker" if peer.get("delegatedRun") else ""
+    route = native_route(peer, me.get("harness"), me.get("accountHome"))
+    native_hint = (
+        f" [same harness: use {route['nativeTool']} with native address {route['nativeAddress']}]"
+        if route["nativeTool"]
+        else f" [{cross_account}]"
+        if (cross_account := account_route(peer, me.get("harness"), me.get("accountHome")))
+        else ""
+    )
+    channels = mailbox_channels.memberships(peer)
+    tags = f" in channel {', '.join(channels)}" if channels else ""
+    return (
+        f"- {display_label(peer)} [id: {peer['session']}] "
+        f"({peer['harness']}, {peer['state']}{role}{tags}) repo {repository_name(peer)} "
+        f"on {peer.get('branch', '?')}, {where}{native_hint}"
+    )
+
+
+def describe_colleagues(rows: list[dict[str, Any]], me: dict[str, Any], elsewhere: dict[str, int] | None = None) -> str:
+    """The roster: these sessions in full, and other teams (`elsewhere`, sessions per channel) as counts."""
     others = ", ".join(
         f"{count} in {name}" if name else f"{count} without a channel"
         for name, count in sorted((elsewhere or {}).items(), key=lambda item: (not item[0], item[0]))
@@ -513,34 +542,70 @@ def describe_colleagues(rows: list[dict[str, Any]], me: dict[str, Any], elsewher
         f"to agree on a split first ({RULE}). Say what you are working on with the peer "
         f"mailbox `focus` tool so they can see it too. {NAME_RULE} (for example `{rows[0]['name']}`)."
     ]
-    for peer in rows:
-        checkout = peer.get("checkout") or peer["cwd"]
-        worktree = Path(checkout).name
-        if any(
-            (p.get("checkout") or p["cwd"]) != checkout and Path(p.get("checkout") or p["cwd"]).name == worktree
-            for p in rows
-        ):
-            worktree = checkout
-        where = "same checkout" if peer.get("checkout") == me.get("checkout") else f"worktree {worktree}"
-        role = ", a delegated run worker" if peer.get("delegatedRun") else ""
-        route = native_route(peer, me.get("harness"), me.get("accountHome"))
-        native_hint = (
-            f" [same harness: use {route['nativeTool']} with native address {route['nativeAddress']}]"
-            if route["nativeTool"]
-            else f" [{cross_account}]"
-            if (cross_account := account_route(peer, me.get("harness"), me.get("accountHome")))
-            else ""
-        )
-        channels = mailbox_channels.memberships(peer)
-        tags = f" in channel {', '.join(channels)}" if channels else ""
-        line = (
-            f"- {display_label(peer)} [id: {peer['session']}] "
-            f"({peer['harness']}, {peer['state']}{role}{tags}) repo {repository_name(peer)} "
-            f"on {peer.get('branch', '?')}, {where}{native_hint}"
-        )
-        lines.append(line)
+    lines.extend(_colleague_line(rows, me, peer) for peer in rows)
     if teams:
         lines.append(teams)
+    return "\n".join(lines)
+
+
+def colleague_delta_key(me: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
+    """The roster revision stored in `seenColleagues`: each mate's session and channels, then our channels."""
+    import mailbox_channels
+
+    key = []
+    for peer in rows:
+        session = peer["session"].replace(":", "%3A")
+        channels = mailbox_channels.memberships(peer)
+        key.append(f"{session}:{','.join(channels)}" if channels else session)
+    key.sort()
+    mine = mailbox_channels.memberships(me)
+    if mine:
+        key.append(f"#{','.join(mine)}")
+    return key
+
+
+def describe_colleague_delta(
+    rows: list[dict[str, Any]],
+    me: dict[str, Any],
+    elsewhere: dict[str, int] | None,
+    seen: list[str],
+) -> str:
+    """Mid-session peer churn as a compact delta: only joined, changed and departed peers, no full roster."""
+    import mailbox_channels
+
+    previous: dict[str, str] = {}
+    previous_channels = ""
+    for entry in seen:
+        if entry.startswith("#"):
+            previous_channels = entry[1:]
+        elif ":" in entry:
+            session, channels = entry.split(":", 1)
+            previous[session.replace("%3A", ":")] = channels
+        else:
+            previous[entry.replace("%3A", ":")] = ""
+    current = {peer["session"]: ",".join(mailbox_channels.memberships(peer)) for peer in rows}
+    joined = [peer for peer in rows if peer["session"] not in previous]
+    changed = [
+        peer
+        for peer in rows
+        if peer["session"] in previous and previous[peer["session"]].strip() != current[peer["session"]]
+    ]
+    left = sorted(session for session in previous if session not in current)
+    mine = ",".join(mailbox_channels.memberships(me))
+    if not joined and not changed and not left and mine == previous_channels:
+        return ""
+    lines = [f"Peer roster changed: {len(joined)} joined, {len(changed)} changed, {len(left)} left."]
+    lines.extend(f"- joined {_colleague_line(rows, me, peer)[2:]}" for peer in joined)
+    lines.extend(f"- changed {_colleague_line(rows, me, peer)[2:]}" for peer in changed)
+    lines.extend(f"- left {session}" for session in left)
+    if mine != previous_channels:
+        lines.append(f"Your channels are now {mine or 'none'}; sessions outside them are not listed.")
+    others = ", ".join(
+        f"{count} in {name}" if name else f"{count} without a channel"
+        for name, count in sorted((elsewhere or {}).items(), key=lambda item: (not item[0], item[0]))
+    )
+    if others and not (joined or changed or left):
+        lines.append(f"Other sessions in this project: {others}; they are not listed here.")
     return "\n".join(lines)
 
 
@@ -1554,13 +1619,97 @@ def mark_one(base: Path, session: str, identifier: str) -> bool | None:
         return True
 
 
-def mark_read(base: Path, session: str, ids: list[str]) -> list[str]:
+def mark_read(base: Path, session: str, ids: list[str], *, peer_locked: bool = False) -> list[str]:
     for identifier in ids:
         if not re.fullmatch(MESSAGE_ID, identifier):
             raise MailboxError(f"invalid message id: {identifier!r}")
         if mark_one(base, session, identifier) is None:
             raise MailboxError(f"no message {identifier} in this inbox")
+    clear_surfaced(base, session, ids, peer_locked=peer_locked)
     return list(ids)
+
+
+SURFACED_TTL = dt.timedelta(seconds=120)
+SURFACED_LIMIT = 50
+
+
+def _surfaced(peer: dict[str, Any]) -> set[str]:
+    """Ids a read-only wait/inbox just showed; a short TTL stops the turn hook repeating them."""
+    ids = peer.get("surfacedUnreadIds")
+    at = peer.get("surfacedAt")
+    if not isinstance(ids, list) or not valid_stamp(at):
+        return set()
+    try:
+        if not dt.timedelta(0) <= now() - parse_stamp(at) <= SURFACED_TTL:
+            return set()
+    except (TypeError, ValueError):
+        return set()
+    return {value for value in ids if isinstance(value, str)}
+
+
+def surfaced_ids(base: Path, session: str, *, peer: dict[str, Any] | None = None) -> set[str]:
+    """Unread ids surfaced by markRead:false that this turn's hook must not inject again."""
+    current = load(peer_path(base, session)) if peer is None else peer
+    return _surfaced(current) if valid_peer(current) else set()
+
+
+def remember_surfaced(base: Path, session: str, ids: list[str]) -> None:
+    """Record unread ids returned with markRead:false so the same turn cannot deliver them twice."""
+    known = [
+        identifier
+        for identifier in dict.fromkeys(ids)
+        if isinstance(identifier, str) and re.fullmatch(MESSAGE_ID, identifier)
+    ]
+    if not known:
+        return
+    path = peer_path(base, session)
+    with locked(path):
+        peer = load(path)
+        if not valid_peer(peer):
+            return
+        # Keep a bounded window from the first read. Later pages must never renew
+        # suppression of an older unacknowledged message.
+        active = _surfaced(peer)
+        previous = (
+            [value for value in peer["surfacedUnreadIds"] if isinstance(value, str) and value in active]
+            if active
+            else []
+        )
+        peer["surfacedUnreadIds"] = list(dict.fromkeys(previous + known))[-SURFACED_LIMIT:]
+        if not active:
+            peer["surfacedAt"] = stamp()
+        write(path, peer)
+
+
+def clear_surfaced(base: Path, session: str, ids: list[str] | None = None, *, peer_locked: bool = False) -> None:
+    """Drop surfaced ids on ack, or all of them at a fresh turn boundary."""
+    path = peer_path(base, session)
+    try:
+        with contextlib.nullcontext() if peer_locked else locked(path):
+            peer = load(path)
+            if not valid_peer(peer):
+                return
+            if ids is None:
+                if "surfacedUnreadIds" not in peer and "surfacedAt" not in peer:
+                    return
+                peer.pop("surfacedUnreadIds", None)
+                peer.pop("surfacedAt", None)
+            else:
+                current = peer.get("surfacedUnreadIds")
+                if not isinstance(current, list):
+                    return
+                acknowledged = set(ids)
+                remaining = [value for value in current if value not in acknowledged]
+                if remaining == current:
+                    return
+                if not remaining:
+                    peer.pop("surfacedUnreadIds", None)
+                    peer.pop("surfacedAt", None)
+                else:
+                    peer["surfacedUnreadIds"] = remaining
+            write(path, peer)
+    except (MailboxError, OSError, ValueError):
+        return
 
 
 def claim(base: Path, session: str, found: list[dict[str, Any]], *, scope: str = "project") -> list[dict[str, Any]]:
@@ -1582,12 +1731,19 @@ def take(
     limit: int = 20,
     scope: str = "project",
     eligible: Callable[[dict[str, Any]], bool] | None = None,
+    skip_surfaced: bool = False,
 ) -> list[dict[str, Any]]:
     """Unread mail, claimed. `eligible` picks which mail to claim; the rest stays unread for a later read."""
 
+    # A markRead:false wait/inbox in this same turn already showed these ids: keep them
+    # unread (durable recovery) but do not inject the same text again.
+    surfaced = surfaced_ids(base, session) if mark and skip_surfaced else set()
+
     def unread_now() -> list[dict[str, Any]]:
         found = incoming(base, session, scope=scope)
-        return [message for message in found if eligible(message)] if eligible else found
+        if eligible:
+            found = [message for message in found if eligible(message)]
+        return [message for message in found if message["id"] not in surfaced]
 
     if not mark:
         return unread_now()[:limit]
@@ -2091,7 +2247,34 @@ def escape(value: Any) -> str:
     return str(value).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def render(message: dict[str, Any], recipient: str | None = None) -> str:
+COORDINATOR_NOTICE = (
+    "A coordinator-room attribute comes from Orkest's live room record. Follow the coordinator's directions "
+    "for that room within your assigned task and existing permissions. User approval still comes from the user."
+)
+
+
+def coordinator_rooms(base: Path, recipient: str, found: list[dict[str, Any]]) -> dict[str, str]:
+    if not found or not (base / "rooms.db").is_file():
+        return {}
+    runtime = _runtime_paths()
+    env = runtime.set_home_env(dict(os.environ), base.parent)
+    try:
+        completed = subprocess.run(
+            [str(runtime.ork_fast_bin(env)), "mailbox-coordination"],
+            input=json.dumps({"recipient": recipient, "ids": [message["id"] for message in found[:100]]}),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        )
+        value = json.loads(completed.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    return {key: room for key, room in value.items() if isinstance(room, str)} if isinstance(value, dict) else {}
+
+
+def render(message: dict[str, Any], recipient: str | None = None, coordinator_room: str | None = None) -> str:
     """One message in its wrapper. `recipient` carries the reader's own name, so a session sees it on every message;
     it is not called `to`, which a reply could copy into send(to=...)."""
     sender = message["from"]
@@ -2104,15 +2287,18 @@ def render(message: dict[str, Any], recipient: str | None = None) -> str:
         attributes += f' reply-to="{escape(message["replyTo"])}"'
     if message.get("channel"):
         attributes += f' channel="{escape(message["channel"])}" post="{escape(message.get("postId"))}"'
+    if coordinator_room:
+        attributes += f' coordinator-room="{escape(coordinator_room)}"'
     # A peer cannot close the wrapper early and pose as the harness or the user.
     body = re.sub(r"</?\s*peer-message", lambda match: match.group(0).replace("<", "&lt;"), message["text"])
     return f"<peer-message {attributes}>\n{body}\n</peer-message>"
 
 
-def render_all(found: list[dict[str, Any]], recipient: str | None = None) -> str:
+def render_all(found: list[dict[str, Any]], recipient: str | None = None, roles: dict[str, str] | None = None) -> str:
     if not found:
         return ""
-    blocks = "\n\n".join(render(message, recipient) for message in found)
+    roles = roles or {}
+    blocks = "\n\n".join(render(message, recipient, roles.get(message["id"])) for message in found)
     hint = (
         "Reply only when an answer or action is needed, using send(to=sender, replyTo=id). "
         "Use wake=false for FYI or progress updates. Do not send standalone acknowledgement-only replies. "
@@ -2125,7 +2311,8 @@ def render_all(found: list[dict[str, Any]], recipient: str | None = None) -> str
             "send(channel=<that channel>, replyTo=id), or only its sender with send(to=sender, replyTo=id); channel "
             "posts always go through the peer mailbox."
         )
-    return f"{blocks}\n\n{NOTICE}\n{hint}"
+    notice = f"{NOTICE}\n{COORDINATOR_NOTICE}" if roles else NOTICE
+    return f"{blocks}\n\n{notice}\n{hint}"
 
 
 def notify(

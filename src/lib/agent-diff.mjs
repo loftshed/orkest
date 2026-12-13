@@ -7,6 +7,10 @@ const MAX_DIFF_LINES = 4000;
 const MAX_DIFF_FILES = 500;
 const GIT_TIMEOUT_MS = 5000;
 const GIT_STATUS_MAX_BUFFER = 4 * 1024 * 1024;
+const GIT_BATCH_MAX_BUFFER = 8 * 1024 * 1024;
+// Tracked paths are diffed in batches so a view with hundreds of files no
+// longer spawns one `git diff` process per file.
+const DIFF_CHUNK_SIZE = 50;
 
 function titleFor(agent) {
   return String(agent?.progress?.name || agent?.name || agent?.id || "Agent");
@@ -40,6 +44,112 @@ function validGitPath(value) {
 
 function literalPathspec(value) {
   return `:(literal)${value}`;
+}
+
+const GIT_ESCAPE_SEQUENCES = {
+  a: "\u{7}",
+  b: "\b",
+  t: "\t",
+  n: "\n",
+  v: "\v",
+  f: "\f",
+  r: "\r",
+  '"': '"',
+  "\\": "\\",
+};
+
+function unquoteGitPath(raw) {
+  const text = String(raw || "").trimEnd();
+  if (!text.startsWith('"')) return text;
+  let value = "";
+  for (let index = 1; index < text.length; index++) {
+    const char = text[index];
+    if (char === '"') break;
+    if (char !== "\\") {
+      value += char;
+      continue;
+    }
+    const next = text[++index];
+    if (Object.hasOwn(GIT_ESCAPE_SEQUENCES, next)) {
+      value += GIT_ESCAPE_SEQUENCES[next];
+    } else if (/[0-7]/u.test(next || "")) {
+      let octal = next;
+      while (octal.length < 3 && /[0-7]/u.test(text[index + 1] || "")) {
+        octal += text[++index];
+      }
+      value += String.fromCodePoint(Number.parseInt(octal, 8));
+    } else if (next !== undefined) {
+      value += next;
+    }
+  }
+  return value;
+}
+
+function quotedTokenEnd(text, start) {
+  for (let index = start + 1; index < text.length; index++) {
+    if (text[index] === "\\") {
+      index++;
+      continue;
+    }
+    if (text[index] === '"') return index + 1;
+  }
+  return text.length;
+}
+
+function diffHeaderPath(line) {
+  const rest = line.slice("diff --git ".length);
+  if (rest.startsWith('"')) {
+    const firstEnd = quotedTokenEnd(rest, 0);
+    const first = unquoteGitPath(rest.slice(0, firstEnd));
+    let secondStart = firstEnd;
+    while (rest[secondStart] === " ") secondStart++;
+    let second;
+    if (rest[secondStart] === '"') {
+      second = unquoteGitPath(rest.slice(secondStart, quotedTokenEnd(rest, secondStart)));
+    } else {
+      second = unquoteGitPath(rest.slice(secondStart));
+    }
+    if (first.startsWith("a/") && second.startsWith("b/") && first.slice(2) === second.slice(2)) {
+      return first.slice(2);
+    }
+    return first.startsWith("a/") ? first.slice(2) : null;
+  }
+  // Unquoted headers keep spaces in the path, so find the ` b/` split whose
+  // two sides describe the same path.
+  for (let index = rest.indexOf(" b/"); index !== -1; index = rest.indexOf(" b/", index + 1)) {
+    const left = rest.slice(0, index);
+    const right = rest.slice(index + 1);
+    if (left.startsWith("a/") && right.startsWith("b/") && left.slice(2) === right.slice(2)) {
+      return left.slice(2);
+    }
+  }
+  return null;
+}
+
+/** Split one batched `git diff` into per-path sections keyed by repository-relative path. */
+function splitDiffSections(output) {
+  const sections = new Map();
+  const lines = String(output || "").split("\n");
+  let currentPath = null;
+  let currentLines = null;
+  // A type change has separate deletion and creation sections for the same path.
+  const save = () => {
+    if (currentPath === null) return;
+    const previous = sections.get(currentPath);
+    const section = currentLines.join("\n");
+    sections.set(currentPath, previous ? `${previous}\n${section}` : section);
+  };
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      save();
+      currentPath = diffHeaderPath(line);
+      currentLines = [line];
+      continue;
+    }
+    if (currentLines) currentLines.push(line);
+  }
+  save();
+  return sections;
 }
 
 function runGit(exec, cwd, args, { allowDiffExit = false, maxBuffer = MAX_DIFF_BYTES + 1 } = {}) {
@@ -131,6 +241,7 @@ function diffCounts(diff) {
   let removed = 0;
   let isInHunk = false;
   for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) isInHunk = false;
     if (line.startsWith("@@")) {
       isInHunk = true;
       continue;
@@ -274,64 +385,117 @@ export async function readAgentDiff(agent, { exec = execFile, readFile = readTex
   let stoppedAt = paths.length;
   let isCommandTruncated = false;
   let collectedBytes = 0;
+  let collectedLines = 0;
 
-  for (const [index, filePath] of paths.entries()) {
-    const isUntracked = statusByPath.get(filePath) === "??";
-    const args = isUntracked
-      ? [
-          "--no-pager",
-          "diff",
-          "--no-index",
-          "--no-color",
-          "--no-ext-diff",
-          "--no-textconv",
-          "--unified=3",
-          "--",
-          "/dev/null",
-          filePath,
-        ]
-      : [
-          "--no-pager",
-          "diff",
-          "--no-color",
-          "--no-ext-diff",
-          "--no-textconv",
-          "--no-renames",
-          "--unified=3",
-          "HEAD",
-          "--",
-          literalPathspec(filePath),
-        ];
+  const trackedDiffArgs = (group) => [
+    "-c",
+    "core.quotePath=false",
+    "--no-pager",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "HEAD",
+    "--",
+    ...group.map(literalPathspec),
+  ];
+  const untrackedArgs = (filePath) => [
+    "--no-pager",
+    "diff",
+    "--no-index",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--unified=3",
+    "--",
+    "/dev/null",
+    filePath,
+  ];
+  const readUntrackedDiff = async (filePath) => {
     let response;
-    if (isUntracked) {
-      try {
-        const symlinkDiff = await untrackedSymlinkDiff(repository, filePath);
-        if (symlinkDiff !== null) response = { output: symlinkDiff, isTruncated: false };
-      } catch {
-        return unavailable(agent, "The worker diff includes a path through a symlink.");
-      }
+    try {
+      const symlinkDiff = await untrackedSymlinkDiff(repository, filePath);
+      if (symlinkDiff !== null) response = { output: symlinkDiff, isTruncated: false };
+    } catch {
+      return { error: "The worker diff includes a path through a symlink." };
     }
     try {
-      response ??= await runGit(exec, repository, args, { allowDiffExit: isUntracked });
+      response ??= await runGit(exec, repository, untrackedArgs(filePath), {
+        allowDiffExit: true,
+      });
     } catch {
-      return unavailable(agent, "The worker diff could not be read.");
+      return { error: "The worker diff could not be read." };
     }
-    isCommandTruncated ||= response.isTruncated;
-    const diff = response.output;
-    const counts = response.isTruncated ? { added: null, removed: null } : diffCounts(diff);
-    files[index] = { path: filePath, ...counts };
-    if (diff) {
-      if (diffs.length > 0) diffs.push("");
-      diffs.push(diff.replace(/\n+$/u, ""));
-      collectedBytes += Buffer.byteLength(diff, "utf8");
+    return { response };
+  };
+
+  let isReachedCap = false;
+  for (
+    let chunkStart = 0;
+    chunkStart < paths.length && !isReachedCap;
+    chunkStart += DIFF_CHUNK_SIZE
+  ) {
+    const group = paths.slice(chunkStart, chunkStart + DIFF_CHUNK_SIZE);
+    const trackedGroup = group.filter((filePath) => statusByPath.get(filePath) !== "??");
+    let batchResponse = null;
+    let sections = new Map();
+    let truncatedPath = null;
+    if (trackedGroup.length > 0) {
+      try {
+        batchResponse = await runGit(exec, repository, trackedDiffArgs(trackedGroup), {
+          maxBuffer: GIT_BATCH_MAX_BUFFER,
+        });
+      } catch {
+        return unavailable(agent, "The worker diff could not be read.");
+      }
+      sections = splitDiffSections(batchResponse.output);
+      if (batchResponse.isTruncated) truncatedPath = sections.keys().toArray().at(-1) ?? null;
     }
-    if (
-      response.isTruncated ||
-      collectedBytes >= MAX_DIFF_BYTES ||
-      diff.split("\n").length >= MAX_DIFF_LINES
-    ) {
-      stoppedAt = index + 1;
-      break;
+
+    for (const [offset, filePath] of group.entries()) {
+      if (isReachedCap) continue;
+      const index = chunkStart + offset;
+      const isUntracked = statusByPath.get(filePath) === "??";
+      let response;
+      if (isUntracked) {
+        const result = await readUntrackedDiff(filePath);
+        if (result.error) return unavailable(agent, result.error);
+        response = result.response;
+      } else if (sections.has(filePath)) {
+        response = {
+          output: sections.get(filePath),
+          isTruncated: batchResponse.isTruncated && filePath === truncatedPath,
+        };
+      } else if (batchResponse?.output) {
+        // A header we could not split: fall back to one command for this path.
+        try {
+          response = await runGit(exec, repository, trackedDiffArgs([filePath]));
+        } catch {
+          return unavailable(agent, "The worker diff could not be read.");
+        }
+      } else {
+        response = { output: "", isTruncated: false };
+      }
+      isCommandTruncated ||= response.isTruncated;
+      const diff = response.output;
+      const counts = response.isTruncated ? { added: null, removed: null } : diffCounts(diff);
+      files[index] = { path: filePath, ...counts };
+      if (diff) {
+        if (diffs.length > 0) diffs.push("");
+        diffs.push(diff.replace(/\n+$/u, ""));
+        collectedBytes += Buffer.byteLength(diff, "utf8");
+        collectedLines += diff.split("\n").length;
+      }
+      const isCapped =
+        response.isTruncated ||
+        collectedBytes >= MAX_DIFF_BYTES ||
+        collectedLines >= MAX_DIFF_LINES;
+      stoppedAt = isCapped ? index + 1 : stoppedAt;
+      isReachedCap = isCapped;
     }
   }
 

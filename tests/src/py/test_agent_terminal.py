@@ -911,7 +911,8 @@ class TerminalTests(unittest.TestCase):
         ).stdout
         self.assertEqual(
             output,
-            f"snorfle | 7d — | — / — | repo : {self.home.name} | stage : not set | goal : not set | task : not set\n",
+            f"{f'snorfle | — / — | repo : {self.home.name} | stage : not set | goal : not set | task : not set':<196}"
+            "7d —\n",
         )
         self.assertIsNone(self.footer("claude"))
 

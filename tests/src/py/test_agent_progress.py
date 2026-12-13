@@ -334,6 +334,39 @@ class ProgressTests(unittest.TestCase):
                 self.assertIn("footer progress is stale", str(reminded))
                 self.assertEqual(progress.reminder(self.base, mailbox.load(mailbox.peer_path(self.base, session))), "")
 
+    def test_a_completed_report_is_quiet_until_new_work_starts(self):
+        self.report("complete")
+        peer = mailbox.load(mailbox.peer_path(self.base, self.peer["session"]))
+        self.assertEqual(progress.reminder(self.base, peer), "")
+        self.assertEqual(progress.reminder(self.base, peer), "")
+        item = work.mutate(
+            self.base,
+            peer,
+            action="create",
+            key="follow-up",
+            title="Ship export",
+            scope="Exporter",
+            acceptance="Rows match",
+        )["item"]
+        work.mutate(self.base, peer, action="claim", item=item["id"], revision=item["revision"])
+        self.assertIn("out of date", progress.reminder(self.base, peer))
+
+    def test_the_repeat_nudge_is_one_compact_line_after_the_start_tutorial(self):
+        peer = mailbox.load(mailbox.peer_path(self.base, self.peer["session"]))
+        tutorial = progress.reminder(self.base, peer, starting=True)
+        self.assertIn("Later, --stage testing", tutorial)
+        peer = mailbox.annotate(
+            self.base,
+            self.peer["session"],
+            progressReminderAt=mailbox.stamp(mailbox.now() - dt.timedelta(minutes=6)),
+        )
+        compact = progress.reminder(self.base, peer)
+        self.assertIn("Orkest footer progress is not recorded.", compact)
+        self.assertIn("--goal 'overall goal' --task 'current task' --stage working", compact)
+        self.assertNotIn("Later,", compact)
+        self.assertNotIn("\n", compact)
+        self.assertLess(len(compact), 300)
+
     def test_workforce_roles_normalize_aliases_persist_across_updates_and_clear(self):
         reported = progress.report(
             self.base,

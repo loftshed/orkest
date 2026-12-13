@@ -1037,6 +1037,8 @@ def ensure_running(base: Path, port: int = 0, *, startup_timeout: float = 15) ->
                     "daemon startup failed; check its private log or endpoint conflict; no unrelated process was stopped"
                 )
     with contextlib.suppress(OSError, RecursionError):
+        # Warm the revision cache outside the startup lock: callers compare it right after this returns,
+        # and a source hiccup here must never fail a daemon that is already live.
         runtime_revision_for(base)
     return live
 

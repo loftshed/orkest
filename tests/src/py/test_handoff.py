@@ -420,6 +420,21 @@ class HandoffTests(unittest.TestCase):
         self.set_lane("claude-a", stale=False)
         self.assertFalse(rest.resting(self.base, LEAD))
 
+    def test_early_stop_rechecks_on_snapshot_replacement(self) -> None:
+        def stop():
+            me = MAILBOX.load(MAILBOX.peer_path(self.base, LEAD))
+            HANDOFF.poll(self.base, me, at_stop=True, spawn=self.spawn)
+
+        with mock.patch.object(SUCCESSION, "cached_view", wraps=SUCCESSION.cached_view) as read:
+            stop()
+            stop()
+            self.assertEqual(read.call_count, 1)
+            replacement = self.root / "replacement.json"
+            replacement.write_text("{}")
+            replacement.replace(SUCCESSION.snapshot_path())
+            stop()
+            self.assertEqual(read.call_count, 2)
+
     def test_early_poll_excludes_stale_and_delegated_sessions_and_respects_the_threshold(self) -> None:
         self.set_lane("claude-a", status="available", usable=14)
         self.assertEqual(HANDOFF.poll(self.base, self.lead, at_stop=True, spawn=self.spawn), "")

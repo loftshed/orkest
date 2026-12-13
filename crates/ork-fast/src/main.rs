@@ -6,6 +6,7 @@ mod herdr_status;
 mod identity;
 mod lease;
 mod mailbox;
+mod mailbox_coordination;
 mod mailbox_lifecycle;
 mod mailbox_records;
 mod mailbox_swarm;
@@ -122,6 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             statusline::run(&args[2..], fallback_script.as_deref())?;
         }
         "statusline-mcp" => statusline_mcp::run()?,
+        "mailbox-coordination" => mailbox_coordination::run()?,
         "mailbox-hook" => {
             let mut harness_opt: Option<String> = None;
             let mut event_opt: Option<String> = None;

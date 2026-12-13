@@ -232,6 +232,7 @@ fn shorten_name(s: &str, width: usize) -> String {
 }
 
 pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(String, String)> {
+    const USAGE_GAP: usize = 2;
     let get_str = |key: &str| -> String {
         item.get(key)
             .and_then(Value::as_str)
@@ -240,11 +241,11 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
     };
 
     let usage = get_str("usage");
-    let usage_width = if line != 2 && !usage.is_empty() && display_width(&usage) + 15 <= width {
-        display_width(&usage) + display_width(" | ")
-    } else {
-        0
-    };
+    let usage_cols = display_width(&usage);
+    let show_usage = line != 2 && usage_cols > 0 && usage_cols + 9 <= width;
+    if show_usage {
+        width -= usage_cols + USAGE_GAP;
+    }
     let (keys, minima_limits, fixed_len): (Vec<&str>, Vec<usize>, usize) = if line == 1 {
         (
             vec!["name", "model", "effort", "repo"],
@@ -285,14 +286,13 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
         };
         if display_width(&detail)
             + fixed_len
-            + usage_width
             + values.iter().map(|v| display_width(v)).sum::<usize>()
             <= width
         {
             executor_detail = detail;
         }
     }
-    let fixed_len = fixed_len + display_width(&executor_detail) + usage_width;
+    let fixed_len = fixed_len + display_width(&executor_detail);
     let mut sizes: Vec<usize> = values.iter().map(|v| display_width(v)).collect();
     let minima: Vec<usize> = sizes
         .iter()
@@ -336,10 +336,6 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
         let effort = shorten(&values[2], sizes[2]);
         let repo = shorten(&values[3], sizes[3]);
         parts.push(("name".to_string(), name));
-        if usage_width > 0 {
-            parts.push(("separator".to_string(), " | ".to_string()));
-            parts.push(("usage".to_string(), usage));
-        }
         parts.push(("separator".to_string(), " | ".to_string()));
         parts.push(("model".to_string(), model));
         parts.push(("separator".to_string(), " / ".to_string()));
@@ -374,8 +370,28 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
             break;
         }
         let w = display_width(&v);
-        fitted.push((k, shorten(&v, width)));
-        width = width.saturating_sub(w);
+        if show_usage && (k == "separator" || k == "label") && w >= width {
+            break;
+        }
+        let clipped = w > width;
+        let text = shorten(&v, width);
+        width -= display_width(&text);
+        fitted.push((k, text));
+        if clipped {
+            break;
+        }
+    }
+    if show_usage {
+        while fitted
+            .last()
+            .is_some_and(|(key, _)| key == "label" || key == "separator")
+        {
+            if let Some((_, text)) = fitted.pop() {
+                width += display_width(&text);
+            }
+        }
+        fitted.push(("usage-gap".to_string(), " ".repeat(width + USAGE_GAP)));
+        fitted.push(("usage".to_string(), usage));
     }
     fitted
 }
@@ -418,7 +434,7 @@ fn stage_color(stage: &str, health: &str) -> Option<u32> {
     }
 }
 
-fn tty_columns_fd(fd: libc::c_int) -> Option<usize> {
+pub(crate) fn tty_columns_fd(fd: libc::c_int) -> Option<usize> {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
     if rc == 0 && ws.ws_col > 0 {
@@ -494,15 +510,16 @@ fn resolve_terminal_columns(width_opt: Option<usize>, payload: &Value) -> usize 
     80
 }
 
-fn identity_item(
+fn identity_item_for_line(
     base: &Path,
     session: &str,
     harness_opt: Option<&str>,
     payload: &Value,
+    line: u32,
 ) -> Option<Value> {
     let payload_cwd = payload.get("cwd").and_then(Value::as_str);
     let peer = identity::session_peer(base, session, harness_opt, payload_cwd, true)?;
-    peer_identity_item(base, session, &peer, payload)
+    peer_identity_item_for_line(base, session, &peer, payload, line)
 }
 
 /// The bar fields for an already resolved peer; `None` when it has no usable name.
@@ -511,6 +528,19 @@ pub(crate) fn peer_identity_item(
     session: &str,
     peer: &Value,
     payload: &Value,
+) -> Option<Value> {
+    peer_identity_item_for_line(base, session, peer, payload, 0)
+}
+
+/// `line` narrows the work to what that bar line renders: `1` skips the task and progress
+/// lookups, `2` skips the Codex thread settings and usage badge, and `0` (the combined bar and
+/// `--json`) keeps every field.
+fn peer_identity_item_for_line(
+    base: &Path,
+    session: &str,
+    peer: &Value,
+    payload: &Value,
+    line: u32,
 ) -> Option<Value> {
     if !paths::valid_peer(peer) {
         return None;
@@ -563,8 +593,8 @@ pub(crate) fn peer_identity_item(
             .unwrap_or_default();
     }
 
-    let (recorded_model, recorded_effort) = if peer.get("harness").and_then(Value::as_str)
-        == Some("codex")
+    let (recorded_model, recorded_effort) = if line != 2
+        && peer.get("harness").and_then(Value::as_str) == Some("codex")
         && let Some(acct) = peer.get("accountHome").and_then(Value::as_str)
         && Path::new(acct).is_absolute()
     {
@@ -577,8 +607,16 @@ pub(crate) fn peer_identity_item(
         (String::new(), String::new())
     };
 
-    let mut progress = rooms_work::read_progress(base, peer);
-    let rooms = rooms_work::bound_rooms(base, peer);
+    let mut progress = if line != 1 {
+        rooms_work::read_progress(base, peer)
+    } else {
+        None
+    };
+    let rooms = if line != 1 {
+        rooms_work::bound_rooms(base, peer)
+    } else {
+        Vec::new()
+    };
     let mut goal = if rooms.len() > 1 {
         "multiple rooms".to_string()
     } else if rooms.len() == 1 {
@@ -594,7 +632,11 @@ pub(crate) fn peer_identity_item(
         String::new()
     };
 
-    let mut assignments = rooms_work::workboard_assigned(base, peer);
+    let mut assignments = if line != 1 {
+        rooms_work::workboard_assigned(base, peer)
+    } else {
+        Vec::new()
+    };
     let wc = rooms_work::work_context(&assignments);
     if let Some(ref p) = progress
         && p.work_context != wc
@@ -641,7 +683,7 @@ pub(crate) fn peer_identity_item(
     } else if let Some(ref p) = progress {
         manual = true;
         (clean_text(&p.task), p.stage.clone())
-    } else {
+    } else if line != 1 {
         let mut focus = peer
             .get("focus")
             .and_then(Value::as_str)
@@ -657,6 +699,8 @@ pub(crate) fn peer_identity_item(
         let note_stage =
             rooms_work::legacy_task_note_stage(base, peer, session, &focus).unwrap_or_default();
         (focus, note_stage)
+    } else {
+        (String::new(), String::new())
     };
 
     let mut health = if goal.is_empty() || task.is_empty() || stage.is_empty() {
@@ -802,7 +846,9 @@ pub(crate) fn peer_identity_item(
         "statusHealth": health,
         "reportedAt": reported_at,
     });
-    if let Some(usage) = quota_line::agent_badge(peer, &raw_model) {
+    if line != 2
+        && let Some(usage) = quota_line::agent_badge(peer, &raw_model)
+    {
         obj["usage"] = Value::String(usage);
     }
     if let Some(selection) = selected.filter(|s| s["planner"].is_string()) {
@@ -1097,21 +1143,34 @@ pub fn run(args: &[String], fallback_script: Option<&Path>) -> io::Result<()> {
         emit_tmux_waiting();
         return Ok(());
     };
-    let Some(mut item_obj) = identity_item(&base, &session_id, harness_opt.as_deref(), &payload)
-    else {
+    // A rendered line 1 or 2 needs only its own fields; `--json` prints the whole item.
+    let item_line = if json_opt { 0 } else { line_opt };
+    let Some(mut item_obj) = identity_item_for_line(
+        &base,
+        &session_id,
+        harness_opt.as_deref(),
+        &payload,
+        item_line,
+    ) else {
         emit_tmux_waiting();
         return Ok(());
     };
 
     let width = resolve_terminal_columns(width_opt, &payload).clamp(32, 1000);
-    let parts = line_parts(&item_obj, width, line_opt);
-    let label = parts.first().map(|p| p.1.clone()).unwrap_or_default();
-    let details: String = parts
-        .iter()
-        .skip(1)
-        .map(|p| p.1.as_str())
-        .collect::<Vec<_>>()
-        .join("");
+    // The plain and JSON renderers need the label and details joined at the full width; the
+    // styled renderers fit their own parts inside the swatch, so neither computes twice.
+    let join_parts = |parts: &[(String, String)]| -> (String, String) {
+        let label = parts.first().map(|p| p.1.clone()).unwrap_or_default();
+        let details: String = parts
+            .iter()
+            .skip(1)
+            .map(|p| p.1.as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        (label, details)
+    };
+    let joined_parts = (json_opt || (!tmux_opt && (plain_opt || no_color_opt)))
+        .then(|| line_parts(&item_obj, width, line_opt));
 
     let color_num = item_obj.get("color").and_then(Value::as_u64).unwrap_or(31) as u32;
     let stage = item_obj
@@ -1126,6 +1185,7 @@ pub fn run(args: &[String], fallback_script: Option<&Path>) -> io::Result<()> {
         .to_string();
 
     if json_opt {
+        let (label, details) = joined_parts.as_deref().map(join_parts).unwrap_or_default();
         if let Some(m) = item_obj.as_object_mut() {
             m.insert("label".to_string(), Value::String(label));
             m.insert("details".to_string(), Value::String(details));
@@ -1180,6 +1240,7 @@ pub fn run(args: &[String], fallback_script: Option<&Path>) -> io::Result<()> {
         out.push_str("#[fg=default,nobold]   ");
         println!("{out}");
     } else if plain_opt || no_color_opt {
+        let (label, details) = joined_parts.as_deref().map(join_parts).unwrap_or_default();
         println!("{label}{details}");
     } else {
         let nerd = env::var("ORK_GLYPHS")
@@ -1318,7 +1379,8 @@ mod tests {
             r#"{"schema":"ork.chief.v1","session":"session-1"}"#,
         )
         .unwrap();
-        let live_item = identity_item(&dir, "session-1", Some("claude"), &json!({})).unwrap();
+        let live_item =
+            identity_item_for_line(&dir, "session-1", Some("claude"), &json!({}), 0).unwrap();
         assert_eq!(live_item["task"], CHIEF_FOCUS_TEXT);
 
         fs::write(
@@ -1326,7 +1388,8 @@ mod tests {
             r#"{"schema":"ork.chief.v1","session":"other-session"}"#,
         )
         .unwrap();
-        let fallback_item = identity_item(&dir, "session-1", Some("claude"), &json!({})).unwrap();
+        let fallback_item =
+            identity_item_for_line(&dir, "session-1", Some("claude"), &json!({}), 0).unwrap();
         assert_eq!(fallback_item["task"], "not set");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1338,6 +1401,42 @@ mod tests {
         assert_eq!(display_width("e\u{0301}"), 1);
         assert_eq!(display_width("漢字"), 4);
         assert_eq!(shorten("漢字abc", 4), "漢…");
+    }
+
+    #[test]
+    fn line_one_skips_task_lookups_and_the_plain_peer_keeps_them() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let raw_dir = env::temp_dir().join(format!("ork-fast-statusline-line-{nanos}"));
+        fs::create_dir_all(&raw_dir).unwrap();
+        let dir = fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
+        let stamp = paths::format_utc_iso_z(paths::utc_now_secs());
+        let peer = json!({
+            "schema": identity::PEER_SCHEMA,
+            "session": "line-scope",
+            "name": "scope-test",
+            "harness": "claude",
+            "cwd": dir.to_string_lossy(),
+            "checkout": dir.to_string_lossy(),
+            "repo": dir.to_string_lossy(),
+            "focus": "Ship the slice",
+            "startedAt": stamp,
+            "lastSeenAt": stamp,
+        });
+        let item = |line| {
+            peer_identity_item_for_line(&dir, "line-scope", &peer, &json!({}), line).unwrap()
+        };
+        // The combined bar (0) and line 2 read the recorded task; line 1 leaves it unset.
+        assert_eq!(item(0)["task"], "Ship the slice");
+        assert_eq!(item(2)["task"], "Ship the slice");
+        let line_one = item(1);
+        assert_eq!(line_one["task"], "not set");
+        assert_eq!(line_one["goal"], "not set");
+        assert_eq!(line_one["stage"], "not set");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
