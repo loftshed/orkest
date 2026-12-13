@@ -2451,6 +2451,18 @@ def doctor_main(argv: list[str] | None = None) -> int:
                 "kind": "link" if entry.is_symlink() else "copy",
             }
     quota = bundled_module("quota")
+    hc_ctx = bundled_module("herdr_core_context")
+    hc_bin = hc_ctx.resolve_hc_cli()
+    app_bin = hc_ctx.resolve_app_cli()
+    mod_main = hc_ctx.app_home() / "mods" / "orkest" / "main.js"
+    herdr_desktop = {
+        "herdr_core_bin": hc_bin,
+        "herdr_app_bin": app_bin,
+        "herdr_app_running": hc_ctx.is_app_running(),
+        "orkest_mod_installed": mod_main.is_file(),
+        "orkest_mod_path": str(mod_main.parent),
+        "active_terminal": hc_ctx.terminal_id(os.environ.get("HC_TERMINAL_ID")) or None,
+    }
     report = {
         "runner_version": RUNNER_VERSION,
         "skill_dir": str(skill_dir),
@@ -2463,6 +2475,7 @@ def doctor_main(argv: list[str] | None = None) -> int:
         "skill_installs": installs,
         "stale_copies": [loc for loc, info in installs.items() if not info["same_as_this"]],
         "peer_messaging": bundled_module("install_mailbox").configuration_status(),
+        "herdr_desktop": herdr_desktop,
         "path_migration": bundled_module("path_migration").summary(),
         "legacy_plugin": bundled_module("legacy_plugin").discover(),
     }
@@ -2488,6 +2501,13 @@ def doctor_main(argv: list[str] | None = None) -> int:
     for harness, state in report["peer_messaging"].items():
         summary = "configured" if state["configured"] else "; ".join(state["issues"])
         print(f"  mailbox {harness}: {summary}")
+    if herdr_desktop["herdr_core_bin"] or herdr_desktop["herdr_app_bin"]:
+        mod_state = "installed" if herdr_desktop["orkest_mod_installed"] else "not installed"
+        app_state = "running" if herdr_desktop["herdr_app_running"] else "not running"
+        print(
+            f"  herdr-desktop: core={herdr_desktop['herdr_core_bin'] or 'missing'}, "
+            f"app={herdr_desktop['herdr_app_bin'] or 'missing'} ({app_state}), orkest mod={mod_state}"
+        )
     migration = report["path_migration"]
     if migration["total"]:
         print(bundled_module("path_migration").render(migration, destinations=5))

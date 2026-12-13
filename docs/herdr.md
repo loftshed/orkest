@@ -1,5 +1,7 @@
 # Herdr integration
 
+> Using **Herdr Desktop (`herdr-app`)** and **Herdr Core (`hc`)**? See [Herdr Desktop integration](herdr-desktop.md) for the native GPUI Orkest mod, `herdr-core` label sync, and draft-aware wakes.
+
 Inside Herdr, `ork codex`, `ork claude`, `ork agy`, `ork opencode`, and `ork label` launch the agent
 directly in its pane. Herdr detects the agent, tracks its native session, and restores its terminal
 layout. Orkest keeps the swarm's room, tasks, and mailbox. Attaching to a swarm from inside Herdr

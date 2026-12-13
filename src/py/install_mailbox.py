@@ -662,6 +662,93 @@ def install_herdr_integration(home: Path, ork_cli: Path | None = None, *, dry_ru
     return True
 
 
+def _herdr_app_source_dir(ork_cli: Path | None = None) -> Path | None:
+    source_root = _herdr_source_root(ork_cli)
+    if source_root is not None:
+        candidate = source_root / "adapters/herdr-app/mods/orkest"
+        if (candidate / "main.js").is_file():
+            return candidate
+    repo_fallback = Path(__file__).resolve().parents[2] / "adapters/herdr-app/mods/orkest"
+    return repo_fallback if (repo_fallback / "main.js").is_file() else None
+
+
+def _herdr_app_home(home: Path) -> Path:
+    explicit = os.environ.get("HERDR_APP_HOME", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "herdr-app"
+    return home / ".config/herdr-app"
+
+
+HERDR_APP_MOD_FILES = ("mod.json", "model.js", "main.js")
+HERDR_APP_MANAGED_MARKER = ".orkest-managed.json"
+
+
+def install_herdr_app_integration(home: Path, ork_cli: Path | None = None, *, dry_run: bool = False) -> bool:
+    """Install or update the native GPUI Orkest mod in `~/.config/herdr-app/mods/orkest/`."""
+    import herdr_core_context
+
+    app_home_dir = _herdr_app_home(home)
+    detected = bool(
+        herdr_core_context.resolve_app_cli() or herdr_core_context.resolve_hc_cli() or app_home_dir.is_dir()
+    )
+    if not detected:
+        return False
+    source_dir = _herdr_app_source_dir(ork_cli)
+    if source_dir is None:
+        return False
+    target_dir = app_home_dir / "mods" / "orkest"
+    pending: list[tuple[str, bytes]] = []
+    for filename in HERDR_APP_MOD_FILES:
+        src_file = source_dir / filename
+        if not src_file.is_file():
+            continue
+        data = src_file.read_bytes()
+        dst_file = target_dir / filename
+        if not dst_file.is_file() or dst_file.read_bytes() != data:
+            pending.append((filename, data))
+    if not pending:
+        return False
+    if dry_run:
+        print(f"would install Herdr Desktop Orkest mod into: {target_dir}")
+        return True
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for filename, data in pending:
+        dst_file = target_dir / filename
+        if dst_file.exists():
+            backup(dst_file)
+        dst_file.write_bytes(data)
+    marker = {
+        "schema": "orkest.herdr-app-mod.v1",
+        "source": str(source_dir),
+        "files": list(HERDR_APP_MOD_FILES),
+    }
+    (target_dir / HERDR_APP_MANAGED_MARKER).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    print(f"✓ Herdr Desktop Orkest mod installed: {target_dir}")
+    return True
+
+
+def uninstall_herdr_app_integration(home: Path, *, dry_run: bool = False) -> bool:
+    """Remove only the Orkest-managed mod files in `~/.config/herdr-app/mods/orkest/`."""
+    target_dir = _herdr_app_home(home) / "mods" / "orkest"
+    marker_file = target_dir / HERDR_APP_MANAGED_MARKER
+    if not marker_file.is_file():
+        return False
+    if dry_run:
+        print(f"would remove Orkest-managed Herdr Desktop mod: {target_dir}")
+        return True
+    for filename in (*HERDR_APP_MOD_FILES, HERDR_APP_MANAGED_MARKER):
+        candidate = target_dir / filename
+        if candidate.is_file():
+            candidate.unlink()
+    with contextlib.suppress(OSError):
+        target_dir.rmdir()
+    print(f"✓ Herdr Desktop Orkest mod removed: {target_dir}")
+    return True
+
+
 def uninstall_herdr_integration(home: Path, ork_cli: Path | None = None, *, dry_run: bool = False) -> bool:
     """Unregister only this checkout's local plugin; retain Herdr and Orkest config/state."""
     herdr = _herdr_binary()
@@ -1399,6 +1486,8 @@ def install_shell_wrappers(
     ):
         changed = True
     if install_herdr_integration(home, ork_cli=ork_cli, dry_run=dry_run):
+        changed = True
+    if install_herdr_app_integration(home, ork_cli=ork_cli, dry_run=dry_run):
         changed = True
     return changed
 
@@ -3255,6 +3344,11 @@ def main(argv: list[str] | None = None) -> int:
         help="remove only this installation's Herdr registration and managed shortcut",
     )
     parser.add_argument(
+        "--remove-herdr-app",
+        action="store_true",
+        help="remove only the Orkest-managed Herdr Desktop GPUI mod",
+    )
+    parser.add_argument(
         "--trust-codex-hooks", action="store_true", help="explicitly trust only the four installed mailbox hooks"
     )
     approval = parser.add_mutually_exclusive_group()
@@ -3287,7 +3381,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if (args.account_sync or args.shell_sync) and (
-        args.trust_codex_hooks or args.trust_orkest_commands or args.untrust_orkest_commands or args.remove_herdr
+        args.trust_codex_hooks
+        or args.trust_orkest_commands
+        or args.untrust_orkest_commands
+        or args.remove_herdr
+        or args.remove_herdr_app
     ):
         parser.error("--account-sync/--shell-sync never change trust and take no other action")
     if args.json and not (args.account_sync or args.shell_sync):
@@ -3308,6 +3406,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.remove_herdr:
             uninstall_herdr_integration(Path.home(), dry_run=args.dry_run)
+            return 0
+        if args.remove_herdr_app:
+            uninstall_herdr_app_integration(Path.home(), dry_run=args.dry_run)
             return 0
         install(
             dry_run=args.dry_run,
