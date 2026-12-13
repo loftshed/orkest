@@ -1310,5 +1310,124 @@ class TerminalTests(unittest.TestCase):
                     os.close(master)
 
 
+class HerdrCoreBindingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.base = self.home / "mailbox-v1"
+        self.saved_env = dict(os.environ)
+        self.addCleanup(self._restore_env)
+        for key in (
+            "HERDR_ENV",
+            "HERDR_PANE_ID",
+            "HERDR_WORKSPACE_ID",
+            "HERDR_SOCKET_PATH",
+            "ORKEST_TERMINAL_SERVER",
+            "ORKEST_TERMINAL_HARNESS",
+            "HC_TERMINAL_ID",
+            "HC_TERMINAL_SOCKET",
+            "HC_SOCKET",
+            "HC_SESSION",
+            *ORCA_KEYS,
+        ):
+            os.environ.pop(key, None)
+        self.log = self.home / "hc-calls.log"
+        self.fake_hc = self.home / "fake-hc"
+        self.fake_hc.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{self.log}"\nprintf "{{}}\\n"\n',
+            encoding="utf-8",
+        )
+        self.fake_hc.chmod(0o755)
+
+    def _restore_env(self):
+        os.environ.clear()
+        os.environ.update(self.saved_env)
+
+    def test_bind_hc_clears_legacy_fields_syncs_labels_and_throttles_duplicates(self):
+        session = "hc-py-session-1"
+        mailbox.register(
+            self.base,
+            session=session,
+            harness="codex",
+            cwd=str(self.home),
+            pid=os.getpid(),
+            model="gpt-5",
+        )
+        mailbox.annotate(
+            self.base,
+            session,
+            name="ziggy-codex",
+            herdrPaneId="w1:p2",
+            orcaPaneKey="orca-9",
+            terminalServer="orkest-label-0123456789ab",
+        )
+        os.environ["HC_TERMINAL_ID"] = "t7"
+        os.environ["HC_TERMINAL_SOCKET"] = str(self.home / "core.sock")
+        os.environ["HC_SESSION"] = "pytest"
+        os.environ["HERDR_CORE_BIN"] = str(self.fake_hc)
+
+        self.assertFalse(agent_terminal.discovery_available())
+        self.assertTrue(agent_terminal.bind(session, "codex", {"model": "gpt-5"}, base=self.base))
+        stored = mailbox.load(mailbox.peer_path(self.base, session))
+        self.assertEqual(stored["hcTerminalId"], "t7")
+        self.assertEqual(stored["hcSession"], "pytest")
+        self.assertIsNone(stored.get("herdrPaneId"))
+        self.assertIsNone(stored.get("orcaPaneKey"))
+        self.assertIsNone(stored.get("terminalServer"))
+        self.assertTrue(stored.get("hcSyncedLabel"))
+
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("label t7", lines[0])
+        self.assertIn("orkest.agent=ziggy-codex", lines[0])
+        self.assertIn("orkest.harness=codex", lines[0])
+
+        # Second identical bind should be throttled (no extra hc spawn).
+        self.assertTrue(agent_terminal.bind(session, "codex", {"model": "gpt-5"}, base=self.base))
+        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_ork_fast_mailbox_hook_binds_hc_and_clears_on_subagent(self):
+        session = "hc-hook-session-1"
+        env = {
+            **os.environ,
+            "HC_TERMINAL_ID": "t5",
+            "HC_TERMINAL_SOCKET": str(self.home / "core.sock"),
+            "HC_SESSION": "hooktest",
+            "HERDR_CORE_BIN": str(self.fake_hc),
+            "ORKEST_TEST_ALLOW_HC": "1",
+        }
+        fast.run_mailbox_hook(
+            {"session_id": session, "hook_event_name": "SessionStart", "cwd": str(self.home), "model": "sonnet-4"},
+            harness="claude",
+            base=self.base,
+            cwd=self.home,
+            allow_herdr=True,
+            env=env,
+        )
+        stored = mailbox.load(mailbox.peer_path(self.base, session))
+        self.assertEqual(stored["hcTerminalId"], "t5")
+        self.assertEqual(stored["hcSession"], "hooktest")
+
+        # Subagent must not inherit hcTerminalId.
+        fast.run_mailbox_hook(
+            {
+                "session_id": session,
+                "hook_event_name": "SubagentStart",
+                "agent_id": "child-1",
+                "agent_type": "research",
+                "cwd": str(self.home),
+            },
+            harness="claude",
+            event="SubagentStart",
+            base=self.base,
+            cwd=self.home,
+            allow_herdr=True,
+            env=env,
+        )
+        sub = mailbox.load(mailbox.peer_path(self.base, "subagent-child-1"))
+        self.assertIsNone(sub.get("hcTerminalId"))
+
+
 if __name__ == "__main__":
     unittest.main()

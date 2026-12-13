@@ -999,6 +999,12 @@ fn run_on_base(
             "herdrWorkspaceId",
             "herdrEndpoint",
             "herdrBinary",
+            "hcTerminalId",
+            "hcSocket",
+            "hcSession",
+            "hcBinary",
+            "hcSyncedLabel",
+            "hcSyncedAt",
             "agySubagentPending",
             "nativeSession",
             "nativeSessions",
@@ -1083,6 +1089,65 @@ fn run_on_base(
             {
                 me = upd;
             }
+            let stale_hc: Vec<(&str, Value)> = terminal::HC_CLEAR_FIELDS
+                .iter()
+                .copied()
+                .filter(|k| me.get(*k).is_some_and(|v| !v.is_null()))
+                .map(|k| (k, Value::Null))
+                .collect();
+            if !stale_hc.is_empty()
+                && let Some(upd) = identity::annotate_peer(&base, &session, &stale_hc)
+            {
+                me = upd;
+            }
+        } else if mailbox_swarm::hc_active()
+            && !me.get("sharedProcess").is_some_and(paths::is_truthy_json)
+        {
+            if let Some(hc_tid) = terminal::hc_terminal_id_env() {
+                let hc_sock = terminal::hc_socket_path();
+                let hc_session = env::var("HC_SESSION")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                let hc_bin = terminal::resolve_hc_binary();
+                let mut hc_fields: Vec<(&str, Value)> = Vec::new();
+                if me.get("terminalServer").is_some_and(|v| !v.is_null()) {
+                    hc_fields.push(("terminalServer", Value::Null));
+                }
+                for key in [
+                    "herdrPaneId",
+                    "herdrWorkspaceId",
+                    "herdrEndpoint",
+                    "herdrBinary",
+                    "herdrSyncedTitle",
+                    "herdrSyncedTarget",
+                    "herdrSyncedAt",
+                ] {
+                    if me.get(key).is_some_and(|v| !v.is_null()) {
+                        hc_fields.push((key, Value::Null));
+                    }
+                }
+                if me.get("hcTerminalId").and_then(Value::as_str) != Some(hc_tid.as_str()) {
+                    hc_fields.push(("hcTerminalId", json!(hc_tid)));
+                }
+                if me.get("hcSocket").and_then(Value::as_str) != Some(hc_sock.as_str()) {
+                    hc_fields.push(("hcSocket", json!(hc_sock)));
+                }
+                if me.get("hcSession").and_then(Value::as_str) != Some(hc_session.as_str()) {
+                    hc_fields.push(("hcSession", json!(hc_session)));
+                }
+                if let Some(ref hb) = hc_bin
+                    && me.get("hcBinary").and_then(Value::as_str) != Some(hb.as_str())
+                {
+                    hc_fields.push(("hcBinary", json!(hb)));
+                }
+                if !hc_fields.is_empty()
+                    && let Some(upd) = identity::annotate_peer(&base, &session, &hc_fields)
+                {
+                    me = upd;
+                }
+            }
         } else if harness != "codex" || !terminal_server.is_empty() {
             let stale: Vec<(&str, Value)> = [
                 "herdrPaneId",
@@ -1092,6 +1157,12 @@ fn run_on_base(
                 "herdrSyncedTitle",
                 "herdrSyncedTarget",
                 "herdrSyncedAt",
+                "hcTerminalId",
+                "hcSocket",
+                "hcSession",
+                "hcBinary",
+                "hcSyncedLabel",
+                "hcSyncedAt",
             ]
             .into_iter()
             .filter(|k| me.get(*k).is_some_and(|v| !v.is_null()))
@@ -1172,10 +1243,12 @@ fn run_on_base(
             || env::var("ORKEST_TEST_ALLOW_HERDR").as_deref() == Ok("1");
         let shared_codex = harness == "codex"
             && allow_herdr
+            && !mailbox_swarm::hc_active()
             && (terminal::discovery_available()
                 || me.get("herdrPaneId").is_some_and(paths::is_truthy_json));
         if !mid_turn
             && (mailbox_swarm::herdr_active()
+                || mailbox_swarm::hc_active()
                 || shared_codex
                 || terminal::has_terminal_or_orca_context(Some(&harness)))
         {

@@ -199,7 +199,7 @@ pub(crate) fn tmux_footer_draws(peer: Option<&Value>) -> bool {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
     };
-    if recorded("herdrPaneId").is_some() {
+    if recorded("herdrPaneId").is_some() || recorded("hcTerminalId").is_some() {
         return false;
     }
     if terminal::terminal_context(Some("codex")).is_some() {
@@ -642,6 +642,8 @@ mod tests {
         let _lock = lock_test_env();
         let peer = json!({"herdrPaneId": "w1:p1", "terminalServer": "orkest-label-0123456789ab"});
         assert!(!tmux_footer_draws(Some(&peer)));
+        let hc_peer = json!({"hcTerminalId": "t3", "terminalServer": "orkest-label-0123456789ab"});
+        assert!(!tmux_footer_draws(Some(&hc_peer)));
         let missing = json!({"terminalServer": "orkest-label-ffffffffffff"});
         assert!(!tmux_footer_draws(Some(&missing)));
         let invalid = json!({"terminalServer": "../escape"});
