@@ -43,13 +43,18 @@ def app_name_for_engine(engine: str) -> str:
 def _short_worker_label(mailbox_info: Mapping[str, Any] | None, engine: str, model: str) -> tuple[str, str]:
     info = mailbox_info if isinstance(mailbox_info, Mapping) else {}
     full = str(info.get("worker_name") or info.get("workerName") or info.get("worker") or "").strip()
-    short = full.split("-", 1)[0] if full else (engine or "worker")
+    model_tail = (model or "").strip().rsplit("/", 1)[-1]
+    if not full or full == "run" or full.startswith("run-"):
+        short = model_tail or engine or "worker"
+        full = full or short
+    else:
+        short = full.split("-", 1)[0]
     parts = [short]
-    if engine:
+    if engine and engine.lower() != short.lower():
         parts.append(engine)
-    if model:
-        parts.append(model)
-    return full or short, " · ".join(parts)
+    if model_tail and model_tail.lower() != short.lower():
+        parts.append(model_tail)
+    return full, " · ".join(parts)
 
 
 def format_stream_line(raw_line: str) -> str | None:

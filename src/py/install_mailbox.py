@@ -687,7 +687,15 @@ def _herdr_app_home(home: Path) -> Path:
     return home / ".config/herdr-app"
 
 
-HERDR_APP_MOD_FILES = ("mod.json", "model.js", "main.js", "orkest.svg")
+HERDR_APP_MOD_FILES = (
+    "mod.json",
+    "model.js",
+    "main.js",
+    "orkest.svg",
+    "bot-idle.svg",
+    "bot-working.svg",
+    "bot-alert.svg",
+)
 HERDR_APP_MOD_BUNDLES: dict[str, tuple[str, ...]] = {
     "orkest": HERDR_APP_MOD_FILES,
     "orkest-tabs": ("mod.json", "sidebar.js", "main.js", "foot-left.svg", "foot-right.svg"),

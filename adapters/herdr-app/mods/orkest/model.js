@@ -28,6 +28,103 @@ const HARNESS_ICONS = Object.freeze({
   opencode: { icon: "icons/opencode.svg", tint: true },
 });
 
+const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
+
+const EFFORT_LEVELS = Object.freeze({
+  high: { label: "high", level: 3 },
+  low: { label: "low", level: 1 },
+  max: { label: "max", level: 4 },
+  med: { label: "med", level: 2 },
+  medium: { label: "med", level: 2 },
+  minimal: { label: "min", level: 1 },
+  ultra: { label: "max", level: 4 },
+  xhigh: { label: "xhigh", level: 4 },
+});
+
+export function martianColorKey(name) {
+  const short = shortMartianName(name, "agent").toLowerCase();
+  let hash = 2_166_136_261;
+  for (const ch of short) {
+    hash ^= ch.codePointAt(0) || 0;
+    hash = Math.imul(hash, 16_777_619);
+  }
+  return MARTIAN_COLOR_KEYS[(hash >>> 0) % MARTIAN_COLOR_KEYS.length];
+}
+
+export function botIconForStatus(status) {
+  if (status === "blocked") return "mods/orkest/bot-alert.svg";
+  if (status === "working") return "mods/orkest/bot-working.svg";
+  return "mods/orkest/bot-idle.svg";
+}
+
+export function effectiveStage(rawStage, liveStatus) {
+  const clean = cleanText(rawStage, 32).toLowerCase();
+  if (
+    liveStatus === "working" &&
+    (!clean || ["complete", "completed", "done", "idle", "finished"].includes(clean))
+  ) {
+    return "working";
+  }
+  if (liveStatus === "blocked" && (!clean || clean === "idle")) {
+    return "blocked";
+  }
+  return clean;
+}
+
+export function compactModelLabel(rawModel) {
+  const text = cleanText(rawModel, 60).split("/").at(-1) || "";
+  if (!text) return "";
+  return text
+    .replace(/^claude-/iu, "")
+    .replace(/-\d{8}$/u, "")
+    .replace(/\s*[\s([](low|medium|high|xhigh|max|minimal|ultra)[)\]]?\s*$/iu, "")
+    .replace(/-(low|medium|high|xhigh|max|minimal|ultra)$/iu, "");
+}
+
+export function parseAgentIdentity(fullName, rawModel = "", rawEffort = "") {
+  const cleanFull = cleanText(fullName, 120);
+  let model = cleanText(rawModel, 80);
+  const shortName = shortMartianName(cleanFull, "agent", model);
+  let effortKey = cleanText(rawEffort, 20).toLowerCase();
+
+  if (!effortKey && model) {
+    const suffixMatch =
+      /(?:[\s([](minimal|low|medium|high|xhigh|max|ultra)[)\]]?|-(minimal|low|medium|high|xhigh|max|ultra))\s*$/iu.exec(
+        model,
+      );
+    if (suffixMatch) {
+      effortKey = (suffixMatch[1] || suffixMatch[2] || "").toLowerCase();
+      model = model.slice(0, suffixMatch.index).trim();
+    }
+  }
+
+  // Martian routing names follow `<martian>-<model...>-<effort>-<repo>-<2hex>`.
+  const parts = cleanFull.split("-");
+  const tailHex = parts.at(-1) || "";
+  if (parts.length >= 4 && /^[0-9a-f]{2}$/iu.test(tailHex)) {
+    const effortIdx = parts.findLastIndex(
+      (part, idx) =>
+        idx > 0 && idx < parts.length - 1 && Object.hasOwn(EFFORT_LEVELS, part.toLowerCase()),
+    );
+    if (effortIdx > 0) {
+      if (!effortKey) effortKey = parts[effortIdx].toLowerCase();
+      if (!model && effortIdx > 1) {
+        model = parts.slice(1, effortIdx).join("-");
+      }
+    }
+  }
+
+  const effortInfo = EFFORT_LEVELS[effortKey] || { label: "", level: 0 };
+  const isMartian = parts.length >= 3 && /^[0-9a-f]{2}$/iu.test(tailHex);
+  return {
+    shortName,
+    isMartian,
+    modelShort: compactModelLabel(model),
+    effortLabel: effortInfo.label,
+    effortLevel: effortInfo.level,
+  };
+}
+
 export function harnessIconSpec(harness, liveProgram = null) {
   if (liveProgram?.icon) {
     return { icon: String(liveProgram.icon), tint: Boolean(liveProgram.tint) };
@@ -43,9 +140,19 @@ export function cleanText(value, limit = 140) {
   return `${compact.slice(0, Math.max(1, limit - 1))}…`;
 }
 
-export function shortMartianName(fullName, fallback = "agent") {
+export function shortMartianName(fullName, fallback = "agent", modelFallback = "") {
   const clean = cleanText(fullName, 120);
   if (!clean) return fallback;
+  if (clean === "run" || clean.startsWith("run-")) {
+    const hint = cleanText(modelFallback, 120);
+    if (hint) {
+      const lastSegment = hint.split("·").at(-1)?.trim() || hint;
+      const tail = lastSegment.split("/").at(-1) || "";
+      const shortModel = tail.replace(/-\d{4,}$/u, "");
+      if (shortModel && shortModel !== "run") return shortModel;
+    }
+    return fallback !== "agent" && !/^t\d+$/u.test(fallback) ? fallback : "worker";
+  }
   const first = clean.split("-", 1)[0];
   return first || clean;
 }
@@ -177,6 +284,7 @@ export function buildSwarmRows({
   terminals = [],
   panes = [],
   peers = [],
+  quotaAccounts = [],
 } = {}) {
   const terminalList = Array.isArray(terminals) ? terminals : [];
   const paneList = Array.isArray(panes) ? panes : [];
@@ -203,7 +311,26 @@ export function buildSwarmRows({
   const pushRow = (row) => {
     if (row.terminal) seenTerminals.add(row.terminal);
     if (row.session) seenSessions.add(row.session);
-    rows.push(row);
+    const identity = parseAgentIdentity(
+      row.fullName,
+      row.model || row.task || "",
+      row.effort || "",
+    );
+    const stage = effectiveStage(row.stage, row.status);
+    const quota = quotaForHarness(row.rawHarness || row.harness, quotaAccounts);
+    rows.push({
+      ...row,
+      shortName: identity.shortName || row.shortName,
+      stage,
+      colorKey: martianColorKey(row.fullName),
+      botIcon: botIconForStatus(row.status),
+      isMartian: identity.isMartian,
+      modelShort: identity.modelShort,
+      effortLabel: identity.effortLabel,
+      effortLevel: identity.effortLevel,
+      quotaPct: quota ? quota.pct : null,
+      quotaReset: quota ? quota.reset : "",
+    });
   };
 
   if (room && typeof room === "object") {
@@ -234,10 +361,12 @@ export function buildSwarmRows({
         role: "Coordinator",
         shortName: shortMartianName(fullName, "Coordinator"),
         fullName,
+        rawHarness: cleanText(rawHarness, 32),
         harness: harnessLabel(rawHarness),
         icon: iconSpec.icon,
         iconTint: iconSpec.tint,
         model: cleanText(conductor.model || peer?.model || labels["orkest.model"] || "", 60),
+        effort: cleanText(conductor.effort || peer?.effort || labels["orkest.effort"] || "", 20),
         stage: cleanText(
           conductor.progress?.stage ||
             conductor.stage ||
@@ -299,10 +428,12 @@ export function buildSwarmRows({
         role: agent.role === "lead" ? "Lead" : cleanText(agent.workforceRole || "", 32),
         shortName: shortMartianName(fullName, agent.id || "worker"),
         fullName,
+        rawHarness: cleanText(rawHarness, 32),
         harness: harnessLabel(rawHarness),
         icon: iconSpec.icon,
         iconTint: iconSpec.tint,
         model: cleanText(agent.model || peer?.model || labels["orkest.model"] || "", 60),
+        effort: cleanText(agent.effort || peer?.effort || labels["orkest.effort"] || "", 20),
         stage: cleanText(agent.progress?.stage || labels["orkest.stage"] || "", 40),
         task: cleanText(
           agent.progress?.task || agent.objective || labels["orkest.task"] || "",
@@ -400,10 +531,12 @@ export function buildSwarmRows({
       role: cleanText(labels["orkest.role"] || "", 32),
       shortName: shortMartianName(fullName, addr),
       fullName,
+      rawHarness: cleanText(rawHarness, 32),
       harness: harnessLabel(rawHarness),
       icon: iconSpec.icon,
       iconTint: iconSpec.tint,
       model: cleanText(labels["orkest.model"] || "", 60),
+      effort: cleanText(labels["orkest.effort"] || "", 20),
       stage: cleanText(labels["orkest.stage"] || "", 40),
       task: cleanText(
         labels["orkest.task"] ||
@@ -652,6 +785,88 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
     });
   }
   return items;
+}
+
+export function quotaForHarness(rawHarness, quotaAccounts = []) {
+  const key = cleanText(String(rawHarness || ""), 32).toLowerCase();
+  const list = Array.isArray(quotaAccounts) ? quotaAccounts : [];
+  if (!key || list.length === 0) return null;
+
+  let match = null;
+  if (key === "claude") {
+    match = list.find((acc) => acc.id?.startsWith("claude:") || acc.provider === "Claude");
+  } else if (key === "codex") {
+    match = list.find((acc) => acc.id?.startsWith("codex:") || acc.provider === "Codex");
+  } else if (["agy", "antigravity", "gemini"].includes(key)) {
+    match =
+      list.find((acc) => acc.id === "antigravity:gemini") ||
+      list.find((acc) => acc.id?.startsWith("antigravity:") || acc.provider === "Agy");
+  }
+  if (!match) return null;
+  const pct = match.weekly ?? match.fiveHour;
+  if (pct === null || pct === undefined) return null;
+  return {
+    label: match.label,
+    pct,
+    fiveHour: match.fiveHour,
+    weekly: match.weekly,
+    reset: match.weekReset || match.fiveReset || "",
+    expiring: Boolean(match.expiringSoon),
+    isRemaining: match.isRemaining !== false,
+  };
+}
+
+export function buildTelemetrySnapshot(chiefData, quotaAccounts = []) {
+  const agentsBySession = {};
+  const agentsByShort = {};
+  const peers = extractPeersFromChiefStatus(chiefData);
+  for (const peer of peers) {
+    const identity = parseAgentIdentity(peer.name, peer.model, "");
+    const record = {
+      session: peer.session,
+      fullName: peer.name,
+      shortName: identity.shortName,
+      harness: peer.harness,
+      modelShort: identity.modelShort,
+      effortLabel: identity.effortLabel,
+      effortLevel: identity.effortLevel,
+      role: peer.role || "",
+      colorKey: martianColorKey(peer.name),
+    };
+    if (peer.session) agentsBySession[peer.session] = record;
+    if (identity.shortName) agentsByShort[identity.shortName] = record;
+  }
+
+  const quotaByHarness = {};
+  for (const key of ["claude", "codex", "agy", "antigravity", "gemini"]) {
+    const q = quotaForHarness(key, quotaAccounts);
+    if (q) quotaByHarness[key] = q;
+  }
+
+  const fuelStrip = [];
+  const candidates = [
+    { short: "CL", key: "claude" },
+    { short: "CX", key: "codex" },
+    { short: "AG", key: "agy" },
+  ];
+  for (const item of candidates) {
+    const q = quotaByHarness[item.key];
+    if (q) {
+      fuelStrip.push({
+        short: item.short,
+        pct: q.pct,
+        reset: q.reset,
+        expiring: q.expiring,
+      });
+    }
+  }
+
+  return {
+    agentsBySession,
+    agentsByShort,
+    quotaByHarness,
+    fuelStrip,
+  };
 }
 
 export function clampPercent(value) {

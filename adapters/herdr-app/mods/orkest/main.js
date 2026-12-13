@@ -30,6 +30,7 @@ import {
   run,
   setAgentOrder,
   setBadge,
+  setShared,
   spaces,
   terminalRows,
   terminals,
@@ -37,23 +38,26 @@ import {
 } from "herdr";
 
 import {
+  botIconForStatus,
   buildSwarmRows,
+  buildTelemetrySnapshot,
   cleanText,
   detectNotificationTransitions,
   extractPeersFromChiefStatus,
   formatTerminalRows,
   harnessIconSpec,
-  harnessLabel,
   isRedundantHarnessBadge,
+  martianColorKey,
   MODES,
   normalizeQuotaAccounts,
+  parseAgentIdentity,
   shortMartianName,
   statusLabel,
   summarizeCounts,
 } from "./model.js";
 
 const POLL_MS = 5000;
-const QUOTA_TTL_MS = 30_000;
+const QUOTA_TTL_MS = 45_000;
 
 function parseJsonSafe(raw) {
   if (typeof raw !== "string" || !raw.trim()) return null;
@@ -105,10 +109,13 @@ export default class OrkestMod extends View {
     this.bannerText = "";
     this.bannerLevel = "info";
     this.isRefreshing = false;
+    this.isFetchingQuota = false;
     this.isSending = false;
     this.lastStatusMap = new Map();
     this.lastBadge = null;
     this.lastAgentOrderKey = "";
+    this.lastTelemetryJson = "";
+    this.fuelStrip = [];
     this.wasWindowVisible = herdrWindow()?.visible !== false;
     this.isDisposed = false;
     this.pollTimer = null;
@@ -217,6 +224,15 @@ export default class OrkestMod extends View {
     return parseJsonSafe(result.stdout);
   }
 
+  publishTelemetry() {
+    const snapshot = buildTelemetrySnapshot(this.chiefStatus, this.quotaAccounts);
+    this.fuelStrip = snapshot.fuelStrip || [];
+    const serialized = JSON.stringify(snapshot);
+    if (serialized === this.lastTelemetryJson) return;
+    this.lastTelemetryJson = serialized;
+    setShared("orkest.telemetry", snapshot);
+  }
+
   async refreshAll(cx, { forceQuota = false } = {}) {
     if (this.isRefreshing || this.isDisposed) return;
     this.isRefreshing = true;
@@ -226,13 +242,9 @@ export default class OrkestMod extends View {
       const shouldFetchQuota =
         forceQuota ||
         this.quotaAccounts.length === 0 ||
-        (this.mode === "quota" && now - this.quotaFetchedAtMs >= QUOTA_TTL_MS);
+        now - this.quotaFetchedAtMs >= QUOTA_TTL_MS;
 
-      const [chiefData, quotaData] = await Promise.all([
-        this.runOrkJson(["chief", "status", "--no-quota", "--json"]),
-        shouldFetchQuota ? this.runOrkJson(["quota", "--json"]) : Promise.resolve(null),
-      ]);
-
+      const chiefData = await this.runOrkJson(["chief", "status", "--no-quota", "--json"]);
       if (chiefData && typeof chiefData === "object") {
         this.chiefStatus = chiefData;
         const list = Array.isArray(chiefData.rooms) ? chiefData.rooms : [];
@@ -244,12 +256,29 @@ export default class OrkestMod extends View {
           this.activeRoomId = list[0]?.id || "";
         }
       }
-      if (quotaData) {
-        this.quotaAccounts = normalizeQuotaAccounts(quotaData);
-        this.quotaFetchedAtMs = Date.now();
-        this.quotaUpdatedAt = new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
+
+      if (!checking() && chiefData) {
+        this.publishTelemetry();
+      }
+
+      if (shouldFetchQuota && !this.isFetchingQuota) {
+        this.isFetchingQuota = true;
+        cx.spawn(async (quotaCx) => {
+          try {
+            const quotaData = await this.runOrkJson(["quota", "--json"]);
+            if (quotaData && !this.isDisposed) {
+              this.quotaAccounts = normalizeQuotaAccounts(quotaData);
+              this.quotaFetchedAtMs = Date.now();
+              this.quotaUpdatedAt = new Date().toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+              });
+              if (!checking()) this.publishTelemetry();
+              quotaCx.notify();
+            }
+          } finally {
+            this.isFetchingQuota = false;
+          }
         });
       }
 
@@ -331,6 +360,7 @@ export default class OrkestMod extends View {
       terminals: terminals(),
       panes: panes(),
       peers: this.peers,
+      quotaAccounts: this.quotaAccounts,
     });
   }
 
@@ -603,6 +633,170 @@ export default class OrkestMod extends View {
     }
   }
 
+  renderEffortPips(level, label, color, t) {
+    if (!level) return div();
+    const heights = [4, 6, 9, 12];
+    return h_flex()
+      .items_end()
+      .gap(1.5)
+      .h(12)
+      .when(Boolean(label), (el) => el.tooltip(`Effort: ${label}`))
+      .children(
+        heights.map((barH, idx) =>
+          div()
+            .w(2.5)
+            .h(barH)
+            .rounded(1)
+            .bg(idx < level ? color : `${t.muted}38`),
+        ),
+      );
+  }
+
+  renderStageBadge(stage, status, t) {
+    const isWorking =
+      status === "working" || ["working", "testing", "review", "planning"].includes(stage);
+    const isBlocked = status === "blocked" || stage === "blocked";
+    const isDone =
+      !isWorking && !isBlocked && (status === "done" || ["complete", "done"].includes(stage));
+
+    let label = stage || "";
+    if (isBlocked) label = "Needs you";
+    else if (!label && isWorking) label = "working";
+    else if (!label && isDone) label = "done";
+    else if (!label) label = "idle";
+
+    let pillBg = t.raised;
+    let pillFg = t.dim;
+    if (isBlocked) {
+      pillBg = `${t.blocked}26`;
+      pillFg = t.blocked;
+    } else if (isWorking) {
+      pillBg = `${t.working}20`;
+      pillFg = t.working;
+    } else if (isDone) {
+      pillBg = `${t.done}1e`;
+      pillFg = t.done;
+    }
+
+    return h_flex()
+      .flex_none()
+      .h(19)
+      .px("7px")
+      .gap("4px")
+      .items_center()
+      .rounded(999)
+      .bg(pillBg)
+      .text_size(10.5)
+      .font_semibold()
+      .text_color(pillFg)
+      .when(isWorking, (el) =>
+        el.child(
+          svg("mods/workspace-chrome/spinner.svg")
+            .size(10)
+            .flex_none()
+            .text_color(t.working)
+            .spin(900),
+        ),
+      )
+      .when(!isWorking, (el) => el.child(div().size(5).rounded_full().flex_none().bg(pillFg)))
+      .child(label);
+  }
+
+  renderMiniFuelBar(pct, t, widthPx = 26) {
+    if (typeof pct !== "number") return div();
+    let barColor = t.accent;
+    if (pct <= 15) barColor = t.blocked;
+    else if (pct <= 35) barColor = t.working;
+    const fillPx = pct === 0 ? 0 : Math.max(3, Math.round((widthPx * pct) / 100));
+    return h_flex()
+      .flex_none()
+      .items_center()
+      .gap("4px")
+      .child(
+        div()
+          .w(widthPx)
+          .h(4.5)
+          .rounded_full()
+          .bg(t.canvas)
+          .overflow_hidden()
+          .child(div().h_full().w(fillPx).rounded_full().bg(barColor)),
+      )
+      .child(
+        div()
+          .text_size(10)
+          .font_semibold()
+          .text_color(pct <= 15 ? t.blocked : t.dim)
+          .child(`${pct}%`),
+      );
+  }
+
+  renderFuelStrip(t) {
+    if (!Array.isArray(this.fuelStrip) || this.fuelStrip.length === 0) return div();
+    return h_flex()
+      .w_full()
+      .px(this.isBare ? "10px" : "12px")
+      .pb("7px")
+      .gap("6px")
+      .items_center()
+      .children(
+        this.fuelStrip.map((fuel) =>
+          Button.new(`fuel-${fuel.short}`)
+            .flex_1()
+            .h(22)
+            .px("7px")
+            .gap("5px")
+            .flex()
+            .items_center()
+            .justify_between()
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(fuel.pct <= 15 ? `${t.blocked}55` : t.border)
+            .tooltip(
+              fuel.reset
+                ? `${fuel.short} 7d quota: ${fuel.pct}% left · resets ${fuel.reset}`
+                : `${fuel.short} 7d quota: ${fuel.pct}% left`,
+            )
+            .hover((s) => s.bg(t.hover))
+            .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+            .on_click((_ev, cx) => {
+              cx.stop_propagation();
+              this.mode = "quota";
+              cx.notify();
+            })
+            .child(div().text_size(10).font_semibold().text_color(t.muted).child(fuel.short))
+            .child(this.renderMiniFuelBar(fuel.pct, t, 28)),
+        ),
+      );
+  }
+
+  renderSwarmPulseBar(counts, t) {
+    if (counts.total <= 0) return div();
+    const total = counts.total;
+    const segments = [
+      { key: "working", count: counts.working, color: t.working },
+      { key: "blocked", count: counts.blocked, color: t.blocked },
+      { key: "done", count: counts.done, color: t.done },
+      { key: "idle", count: counts.idle, color: `${t.muted}55` },
+    ].filter((seg) => seg.count > 0);
+
+    return h_flex()
+      .w_full()
+      .h(5)
+      .gap(2)
+      .rounded_full()
+      .overflow_hidden()
+      .children(
+        segments.map((seg) =>
+          div()
+            .h_full()
+            .w(`${Math.max(6, Math.round((seg.count / total) * 100))}%`)
+            .rounded_full()
+            .bg(seg.color),
+        ),
+      );
+  }
+
   renderQuietButton(id, childContent, t, onClick, { primary = false, disabled = false } = {}) {
     return Button.new(id)
       .disabled(disabled)
@@ -754,25 +948,30 @@ export default class OrkestMod extends View {
                 }),
               ),
           ),
-      );
+      )
+      .child(this.renderFuelStrip(t));
   }
 
   renderSwarm(t, rows, counts) {
     const room = this.activeRoom();
     const selected = this.selectedRow(rows);
+    const space = this.activeSpace();
     const rowBaseBg = this.isBare ? t.background : t.surface;
+    const summaryTitle = room
+      ? cleanText(room.title || room.id, 64)
+      : cleanText(space?.name || "Active workspace", 48);
 
     return v_flex()
       .flex_1()
       .min_h(0)
       .w_full()
       .child(
-        room
+        rows.length > 0 || room
           ? v_flex()
               .w_full()
               .px("12px")
               .py("8px")
-              .gap("4px")
+              .gap("6px")
               .border_b_1()
               .border_color(t.border)
               .bg(rowBaseBg)
@@ -787,28 +986,20 @@ export default class OrkestMod extends View {
                       .flex_1()
                       .min_w(0)
                       .truncate()
-                      .text_sm()
+                      .text_xs()
                       .font_weight(600)
                       .text_color(t.foreground)
-                      .child(cleanText(room.title || room.id, 64)),
+                      .child(summaryTitle),
                   )
                   .child(
                     div()
-                      .text_xs()
+                      .text_size(11)
                       .text_color(t.muted)
                       .whitespace_nowrap()
-                      .child(`${counts.working} working · ${counts.total} total`),
+                      .child(`${counts.working} active · ${counts.total} agents`),
                   ),
               )
-              .child(
-                h_flex()
-                  .items_center()
-                  .gap("6px")
-                  .text_xs()
-                  .text_color(t.dim)
-                  .child(repoBasename(room.cwd) || "workspace")
-                  .child(room.branch ? `· ${room.branch}` : ""),
-              )
+              .child(this.renderSwarmPulseBar(counts, t))
           : div(),
       )
       .child(
@@ -850,39 +1041,31 @@ export default class OrkestMod extends View {
               .flex_1()
               .min_h(0)
               .w_full()
+              .p("8px")
+              .gap("6px")
               .overflow_y_scrollbar()
               .children(
                 rows.map((row) => {
                   const isSelected = selected?.id === row.id;
-                  const indent = row.depth > 0 ? `${12 + row.depth * 14}px` : "12px";
+                  const sigColor = t[row.colorKey] || t.accent;
+                  const leftMargin = row.depth > 0 ? `${row.depth * 12}px` : "0px";
                   const subtitle =
-                    [row.stage, row.task || row.model || row.branch].filter(Boolean).join(" · ") ||
+                    row.task ||
+                    [row.modelShort || row.model, row.branch].filter(Boolean).join(" · ") ||
                     statusLabel(row.status);
-                  let trailingTag = div();
-                  if (row.role) {
-                    trailingTag = div()
-                      .px("5px")
-                      .py("1px")
-                      .rounded(4)
-                      .bg(t.raised)
-                      .text_xs()
-                      .text_color(t.muted)
-                      .whitespace_nowrap()
-                      .child(row.role);
-                  } else if (!isRedundantHarnessBadge(row.shortName, row.harness)) {
-                    trailingTag = div().text_xs().text_color(t.dim).child(row.harness);
-                  }
+                  const shouldShowHarnessTag =
+                    !row.role && !isRedundantHarnessBadge(row.shortName, row.harness);
+
                   return Button.new(`agent-row-${row.id}`)
                     .w_full()
+                    .ml(leftMargin)
                     .flex()
-                    .flex_col()
-                    .gap("3px")
-                    .pl(indent)
-                    .pr("12px")
-                    .py("8px")
-                    .border_b_1()
-                    .border_color(t.border)
-                    .bg(isSelected ? t.selected : rowBaseBg)
+                    .items_stretch()
+                    .rounded(8)
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(isSelected ? `${sigColor}88` : t.border)
+                    .bg(isSelected ? t.selected : t.surface)
                     .hover((el) => (isSelected ? el : el.bg(t.hover)))
                     .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                     .on_click((_ev, cx) => {
@@ -896,45 +1079,106 @@ export default class OrkestMod extends View {
                       }
                     })
                     .child(
-                      h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap("8px")
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .items_center()
-                            .gap("6px")
-                            .child(
-                              this.renderHarnessIcon(
-                                row.icon,
-                                row.iconTint,
-                                14,
-                                isSelected ? t.foreground : t.muted,
-                              ),
-                            )
-                            .child(
-                              div()
-                                .text_sm()
-                                .font_weight(600)
-                                .text_color(t.foreground)
-                                .truncate()
-                                .child(row.shortName),
-                            )
-                            .child(trailingTag),
-                        )
-                        .child(this.renderStatusIndicator(row.status, t)),
+                      div()
+                        .w(3.5)
+                        .flex_none()
+                        .bg(isSelected ? sigColor : `${sigColor}85`),
                     )
                     .child(
-                      div()
-                        .w_full()
-                        .pl("20px")
-                        .text_xs()
-                        .text_color(t.muted)
-                        .truncate()
-                        .child(subtitle),
+                      v_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .px("9px")
+                        .py("7px")
+                        .gap("5px")
+                        .items_start()
+                        .child(
+                          h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap("6px")
+                            .child(
+                              h_flex()
+                                .flex_1()
+                                .min_w(0)
+                                .items_center()
+                                .gap("6px")
+                                .child(
+                                  div()
+                                    .size(22)
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(6)
+                                    .bg(`${sigColor}20`)
+                                    .child(svg(row.botIcon).size(13).text_color(sigColor)),
+                                )
+                                .child(
+                                  div()
+                                    .text_size(13)
+                                    .font_weight(600)
+                                    .text_color(t.foreground)
+                                    .truncate()
+                                    .child(row.shortName),
+                                )
+                                .when(Boolean(row.role), (el) =>
+                                  el.child(
+                                    div()
+                                      .px("5px")
+                                      .py("1px")
+                                      .rounded(4)
+                                      .bg(`${sigColor}22`)
+                                      .text_size(10)
+                                      .font_semibold()
+                                      .text_color(sigColor)
+                                      .whitespace_nowrap()
+                                      .child(row.role),
+                                  ),
+                                )
+                                .when(shouldShowHarnessTag, (el) =>
+                                  el.child(
+                                    this.renderHarnessIcon(
+                                      row.icon,
+                                      row.iconTint,
+                                      12,
+                                      isSelected ? t.foreground : t.muted,
+                                    ),
+                                  ),
+                                )
+                                .when(row.effortLevel > 0, (el) =>
+                                  el.child(
+                                    this.renderEffortPips(
+                                      row.effortLevel,
+                                      row.effortLabel,
+                                      sigColor,
+                                      t,
+                                    ),
+                                  ),
+                                ),
+                            )
+                            .child(this.renderStageBadge(row.stage, row.status, t)),
+                        )
+                        .child(
+                          h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap("8px")
+                            .child(
+                              div()
+                                .flex_1()
+                                .min_w(0)
+                                .text_xs()
+                                .text_color(t.muted)
+                                .truncate()
+                                .child(subtitle),
+                            )
+                            .when(typeof row.quotaPct === "number", (el) =>
+                              el.child(this.renderMiniFuelBar(row.quotaPct, t, 22)),
+                            ),
+                        ),
                     );
                 }),
               ),
@@ -1241,7 +1485,6 @@ export default class OrkestMod extends View {
   renderPeers(t) {
     const selectedPeer =
       this.peers.find((p) => p.session === this.selectedPeerSession) || this.peers[0] || null;
-    const rowBaseBg = this.isBare ? t.background : t.surface;
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -1263,24 +1506,26 @@ export default class OrkestMod extends View {
               .flex_1()
               .min_h(0)
               .w_full()
+              .p("8px")
+              .gap("6px")
               .overflow_y_scrollbar()
               .children(
                 this.peers.map((peer) => {
                   const isSelected = selectedPeer?.session === peer.session;
                   const isBusy = peer.state === "busy";
                   const fullName = cleanText(peer.name || peer.session, 120);
+                  const sigColor = t[martianColorKey(fullName)] || t.accent;
+                  const identity = parseAgentIdentity(fullName, peer.model || "", "");
                   const iconSpec = harnessIconSpec(peer.harness);
                   return Button.new(`peer-${peer.session}`)
                     .w_full()
                     .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap("3px")
-                    .px("12px")
-                    .py("8px")
-                    .border_b_1()
-                    .border_color(t.border)
-                    .bg(isSelected ? t.selected : rowBaseBg)
+                    .items_stretch()
+                    .rounded(8)
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(isSelected ? `${sigColor}88` : t.border)
+                    .bg(isSelected ? t.selected : t.surface)
                     .hover((el) => (isSelected ? el : el.bg(t.hover)))
                     .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                     .on_click((_ev, cx) => {
@@ -1289,75 +1534,110 @@ export default class OrkestMod extends View {
                       cx.notify();
                     })
                     .child(
-                      h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap("8px")
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .items_center()
-                            .gap("6px")
-                            .child(
-                              this.renderHarnessIcon(
-                                iconSpec.icon,
-                                iconSpec.tint,
-                                14,
-                                isSelected ? t.foreground : t.muted,
-                              ),
-                            )
-                            .child(
-                              div()
-                                .text_sm()
-                                .font_weight(600)
-                                .text_color(t.foreground)
-                                .truncate()
-                                .child(shortMartianName(fullName)),
-                            )
-                            .child(
-                              div().text_xs().text_color(t.dim).child(harnessLabel(peer.harness)),
-                            )
-                            .child(this.renderStatusIndicator(isBusy ? "working" : "idle", t)),
-                        )
-                        .child(
-                          h_flex()
-                            .gap("4px")
-                            .child(
-                              this.renderQuietButton(
-                                `copy-${peer.session}`,
-                                "Copy",
-                                t,
-                                (_e, cx) => {
-                                  cx.write_to_clipboard(fullName);
-                                  this.setBanner(`Copied ${fullName}`, "done");
-                                  cx.notify();
-                                },
-                              ),
-                            )
-                            .child(
-                              peer.hcTerminalId
-                                ? this.renderQuietButton(
-                                    `focus-${peer.session}`,
-                                    "Focus",
-                                    t,
-                                    () => {
-                                      run("agent.focus", { terminal: peer.hcTerminalId });
-                                    },
-                                  )
-                                : div(),
-                            ),
-                        ),
+                      div()
+                        .w(3.5)
+                        .flex_none()
+                        .bg(isSelected ? sigColor : `${sigColor}85`),
                     )
                     .child(
-                      div()
-                        .w_full()
-                        .pl("20px")
-                        .text_xs()
-                        .text_color(t.muted)
-                        .truncate()
-                        .child(cleanText(peer.focus || fullName, 100)),
+                      v_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .px("9px")
+                        .py("7px")
+                        .gap("4px")
+                        .items_start()
+                        .child(
+                          h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap("8px")
+                            .child(
+                              h_flex()
+                                .flex_1()
+                                .min_w(0)
+                                .items_center()
+                                .gap("6px")
+                                .child(
+                                  div()
+                                    .size(22)
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(6)
+                                    .bg(`${sigColor}20`)
+                                    .child(
+                                      svg(botIconForStatus(isBusy ? "working" : "idle"))
+                                        .size(13)
+                                        .text_color(sigColor),
+                                    ),
+                                )
+                                .child(
+                                  div()
+                                    .text_size(13)
+                                    .font_weight(600)
+                                    .text_color(t.foreground)
+                                    .truncate()
+                                    .child(shortMartianName(fullName)),
+                                )
+                                .child(
+                                  this.renderHarnessIcon(
+                                    iconSpec.icon,
+                                    iconSpec.tint,
+                                    12,
+                                    isSelected ? t.foreground : t.muted,
+                                  ),
+                                )
+                                .when(identity.effortLevel > 0, (el) =>
+                                  el.child(
+                                    this.renderEffortPips(
+                                      identity.effortLevel,
+                                      identity.effortLabel,
+                                      sigColor,
+                                      t,
+                                    ),
+                                  ),
+                                ),
+                            )
+                            .child(
+                              h_flex()
+                                .gap("4px")
+                                .child(
+                                  this.renderQuietButton(
+                                    `copy-${peer.session}`,
+                                    "Copy",
+                                    t,
+                                    (_e, cx) => {
+                                      cx.write_to_clipboard(fullName);
+                                      this.setBanner(`Copied ${fullName}`, "done");
+                                      cx.notify();
+                                    },
+                                  ),
+                                )
+                                .child(
+                                  peer.hcTerminalId
+                                    ? this.renderQuietButton(
+                                        `focus-${peer.session}`,
+                                        "Focus",
+                                        t,
+                                        () => {
+                                          run("agent.focus", { terminal: peer.hcTerminalId });
+                                        },
+                                      )
+                                    : div(),
+                                ),
+                            ),
+                        )
+                        .child(
+                          div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(t.muted)
+                            .truncate()
+                            .child(cleanText(peer.focus || fullName, 100)),
+                        ),
                     );
                 }),
               ),

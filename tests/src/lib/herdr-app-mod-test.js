@@ -2,16 +2,20 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildSwarmRows,
+  buildTelemetrySnapshot,
   cleanTerminalTaskTitle,
   detectNotificationTransitions,
+  effectiveStage,
   extractPeersFromChiefStatus,
   formatResetCountdown,
   formatTerminalRows,
   harnessIconSpec,
   harnessLabel,
   isRedundantHarnessBadge,
+  martianColorKey,
   normalizeQuotaAccounts,
   normalizeStatus,
+  parseAgentIdentity,
   shortMartianName,
   summarizeCounts,
 } from "../../../adapters/herdr-app/mods/orkest/model.js";
@@ -253,5 +257,35 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     expect(peers).toHaveLength(2);
     expect(peers[0]).toMatchObject({ session: "s-coord", state: "busy", role: "Coordinator" });
     expect(peers[1]).toMatchObject({ session: "s-peer", state: "idle" });
+
+    expect(parseAgentIdentity("fligel-gpt-6.2-sol-medium-geneyus-a4")).toMatchObject({
+      shortName: "fligel",
+      isMartian: true,
+      modelShort: "gpt-6.2-sol",
+      effortLabel: "med",
+      effortLevel: 2,
+    });
+    expect(effectiveStage("complete", "working")).toBe("working");
+    expect(martianColorKey("fligel-gpt-6.2-sol-medium-geneyus-a4")).toMatch(/^ansi[1-6]$/u);
+
+    const telemetry = buildTelemetrySnapshot(
+      {
+        rooms: [],
+        standalone: [
+          {
+            session: "s-fligel",
+            name: "fligel-gpt-6.2-sol-medium-geneyus-a4",
+            engine: "codex",
+            status: "working",
+          },
+        ],
+      },
+      monitorSnapshot,
+    );
+    expect(telemetry.agentsByShort.fligel).toMatchObject({
+      shortName: "fligel",
+      effortLevel: 2,
+    });
+    expect(telemetry.fuelStrip[0]).toMatchObject({ short: "CL", pct: 12 });
   });
 });
