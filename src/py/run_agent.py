@@ -736,6 +736,8 @@ def emit_lifecycle(stage: str, **fields: Any) -> None:
 _OUTPUT_PARSERS_MOD = bundled_module("output_parsers")
 parse_agy_session_id = _OUTPUT_PARSERS_MOD.parse_agy_session_id
 parse_jsonl_events = _OUTPUT_PARSERS_MOD.parse_jsonl_events
+parse_engine_events = _OUTPUT_PARSERS_MOD.parse_engine_events
+latest_cost = _OUTPUT_PARSERS_MOD.latest_cost
 parse_agy_output = _OUTPUT_PARSERS_MOD.parse_agy_output
 agy_terminal_error = _OUTPUT_PARSERS_MOD.agy_terminal_error
 claude_result_text = _OUTPUT_PARSERS_MOD.claude_result_text
@@ -3412,6 +3414,8 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             stderr_bytes = stderr_path.read_bytes() if stderr_path.exists() else b""
             stdout_text = stdout_bytes.decode("utf-8", errors="replace")
             stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            # Parse this immutable stdout once; every parser below reuses the same event list.
+            stdout_events = parse_engine_events(args.engine, stdout_text)
             usage = usage_module.normalize_usage(
                 args.engine,
                 stdout_text,
@@ -3420,7 +3424,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                 baseline_cost=usage_baseline_cost,
                 delta_accounting=bool(max_rounds),
             )
-            attempt_cumulative_cost = usage_module.latest_cost(args.engine, stdout_text)
+            attempt_cumulative_cost = latest_cost(args.engine, stdout_text, stdout_events)
             attempt_usage.append(usage)
             if segment_resumed:
                 usage_baseline = usage.get("cumulative") or usage_baseline
@@ -3464,10 +3468,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                     attempt_usage.clear()
                     continue
             # agy reports provider errors (e.g. 429) as a terminal status with exit 0; count those as well.
-            terminal_error = provider_terminal_error(args.engine, stdout_text)
+            terminal_error = provider_terminal_error(args.engine, stdout_text, stdout_events)
             if args.engine == "kiro":
                 terminal_error = kiro_exit_error(process.returncode, stderr_text) or terminal_error
-            quota_structured = structured_quota_signal(args.engine, stdout_text)
+            quota_structured = structured_quota_signal(args.engine, stdout_text, stdout_events)
             transient_failure = (
                 not timed_out
                 and not quota_structured
@@ -3682,8 +3686,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                         expect_changes=args.expect_changes,
                         engine=args.engine,
                         added_allow_paths=pending.get("added_allow_paths"),
+                        resumed=True,
                     )
-                    + mailbox_module.run_instructions(mailbox_run_id),
+                    + "\n"
+                    + _JOB_STEERING_MOD.resumed_run_instructions(),
                 )
                 write_private_text(log_path, "")
                 write_private_text(final_output_path, "")
@@ -3743,20 +3749,20 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             candidate_message = (
                 final_output_path.read_text(encoding="utf-8", errors="replace") if final_output_path.exists() else ""
             )
-            session_id = parse_codex_session_id(stdout_text)
+            session_id = parse_codex_session_id(stdout_text, stdout_events)
         elif args.engine == "opencode":
-            candidate_message, session_id = parse_opencode_output(stdout_text)
+            candidate_message, session_id = parse_opencode_output(stdout_text, stdout_events)
         elif args.engine == "kiro":
-            candidate_message, session_id, _ = parse_kiro_output(stdout_text)
+            candidate_message, session_id, _ = parse_kiro_output(stdout_text, stdout_events)
         elif args.engine == "claude":
-            candidate_message, session_id, agy_status, _claude_error = parse_claude_output(stdout_text)
+            candidate_message, session_id, agy_status, _claude_error = parse_claude_output(stdout_text, stdout_events)
         else:
-            candidate_message, session_id, agy_status = parse_agy_output(stdout_text)
+            candidate_message, session_id, agy_status = parse_agy_output(stdout_text, stdout_events)
             session_id = session_id or parse_agy_session_id(log_path)
         if args.engine in ("claude", "agy", "opencode", "kiro"):
             write_private_text(final_output_path, candidate_message or "")
         session_id = session_id or segment_session
-        provider_error = provider_terminal_error(args.engine, stdout_text)
+        provider_error = provider_terminal_error(args.engine, stdout_text, stdout_events)
         if args.engine == "kiro":
             provider_error = kiro_exit_error(process.returncode, stderr_text) or provider_error
         if (
@@ -3914,7 +3920,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         if correction_round:
             # The same evidence the final classification requires: a provider failure, a structured
             # quota signal or a non-zero exit, and quota text on the provider's error channels only.
-            round_quota_structured = structured_quota_signal(args.engine, stdout_text)
+            round_quota_structured = structured_quota_signal(args.engine, stdout_text, stdout_events)
             round_provider_failed = provider_error is not None or (
                 args.engine == "agy" and agy_status not in (None, "success", "waiting_for_input")
             )
@@ -4025,8 +4031,11 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                 verify_commands=args.verify_command,
                 expect_changes=args.expect_changes,
                 contract=contract_text,
+                resumed=True,
+                guardrail=AGY_ONESHOT_GUARDRAIL if args.engine == "agy" else "",
             )
-            + mailbox_module.run_instructions(mailbox_run_id),
+            + "\n"
+            + _JOB_STEERING_MOD.resumed_run_instructions(),
         )
         write_private_text(log_path, "")
         write_private_text(final_output_path, "")
@@ -4094,7 +4103,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
     provider_failed = provider_error is not None or (
         args.engine == "agy" and agy_status not in (None, "success", "waiting_for_input")
     )
-    quota_structured = structured_quota_signal(args.engine, stdout_text)
+    quota_structured = structured_quota_signal(args.engine, stdout_text, stdout_events)
     if (
         status in {"failed", "malformed_report", "empty_output"}
         and (provider_failed or quota_structured or process.returncode not in (None, 0))
@@ -4182,7 +4191,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         "stdout_size_bytes": len(stdout_bytes),
         "final_message": final_message,
         "stderr_tail": [line for line in stderr_text.splitlines() if line][-20:],
-        "event_errors": parse_event_errors(stdout_text)[-20:],
+        "event_errors": parse_event_errors(stdout_text, stdout_events)[-20:],
         "post_failure_model_catalog": post_failure_catalog,
         "review": review,
         "usage": usage_module.combine_attempts(attempt_usage),

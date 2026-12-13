@@ -521,6 +521,33 @@ class ConsultTests(unittest.TestCase):
         )
         self.assertIn("(the consultant gave no such section)", summary)
 
+    def test_human_summary_bounds_oversized_sections_but_json_keeps_them(self) -> None:
+        answer = "x" * (CONSULT.MAX_DISPLAY_SECTION_CHARS * 3)
+        result_path = self.root / "result.json"
+        result = {
+            "status": "answered",
+            "intent": "question",
+            "transport": "executor",
+            "engine": "codex",
+            "model": "test-model",
+            "sections": {"ANSWER": answer, "UNCERTAINTY": "none"},
+            "result_path": str(result_path),
+        }
+        result_path.write_text(json.dumps(result), encoding="utf-8")
+        human = io.StringIO()
+        with contextlib.redirect_stdout(human):
+            CONSULT.print_summary(result, output_format="text")
+        summary = human.getvalue()
+        self.assertIn("section truncated", summary)
+        self.assertIn(str(result_path), summary)
+        self.assertLess(summary.count("x"), len(answer))
+        self.assertEqual(json.loads(result_path.read_text(encoding="utf-8"))["sections"]["ANSWER"], answer)
+        encoded = io.StringIO()
+        with contextlib.redirect_stdout(encoded):
+            CONSULT.print_summary(result, output_format="json")
+        payload = json.loads(encoded.getvalue())
+        self.assertEqual(payload["sections"]["ANSWER"], answer)
+
     def test_provider_quota_and_ordinary_failures_keep_their_exit_codes(self) -> None:
         env = self.environment(FAKE_EXIT="1", FAKE_STDERR="error: rate limit exceeded for this account")
         code, result, _ = self.consult("--question", "Why?", "--model", "gpt-5.6-luna", env=env)

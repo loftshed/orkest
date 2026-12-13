@@ -36,6 +36,8 @@ DEFAULT_TIMEOUTS = {"question": "10m", "investigate": "20m", "review": "20m"}
 MAX_PROMPT_BYTES = 200 * 1024
 MAX_ATTACHMENT_BYTES = 128 * 1024
 MAX_DIFF_BYTES = 128 * 1024
+# Human stdout is a summary; result.json keeps every section intact for the caller to read.
+MAX_DISPLAY_SECTION_CHARS = 4000
 TRANSPORTS = ("auto", "native", "executor")
 HOSTS = ("claude", "codex", "agy", "opencode", "kiro")
 EXIT_BAD_ARGUMENTS = 4
@@ -1132,10 +1134,12 @@ def consult_environment(
     return environment
 
 
-def agy_denied_actions(stdout_text: str) -> list[str]:
+def agy_denied_actions(stdout_text: str, events: list[dict[str, Any]] | None = None) -> list[str]:
     """Actions Antigravity's headless mode auto-denied, from its result event (`denied_actions`)."""
     denied: list[str] = []
-    for event in _runner().bundled_module("usage").agy_events(stdout_text):
+    if events is None:
+        events = _runner().bundled_module("usage").agy_events(stdout_text)
+    for event in events:
         if event.get("type") != "result":
             continue
         for item in event.get("denied_actions") or []:
@@ -1145,17 +1149,35 @@ def agy_denied_actions(stdout_text: str) -> list[str]:
     return list(dict.fromkeys(denied))
 
 
-def observed_models(engine: str, stdout_text: str, usage: dict[str, Any]) -> list[str]:
+def observed_models(
+    engine: str, stdout_text: str, usage: dict[str, Any], events: list[dict[str, Any]] | None = None
+) -> list[str]:
     """Model IDs the provider itself reported, when it reported any; never the dispatched request."""
     observed = [
         item["model"] for item in usage.get("model_observations", []) if isinstance(item, dict) and item.get("model")
     ]
     if engine == "claude":
-        for event in reversed(_runner().bundled_module("usage").claude_events(stdout_text)):
+        if events is None:
+            events = _runner().bundled_module("usage").claude_events(stdout_text)
+        for event in reversed(events):
             if event.get("type") == "result" and isinstance(event.get("modelUsage"), dict):
                 observed.extend(key for key in event["modelUsage"] if isinstance(key, str))
                 break
     return list(dict.fromkeys(observed))
+
+
+def display_section(value: Any, *, result_path: str | None) -> str:
+    """One section for human stdout, bounded; the complete text stays in result.json."""
+    if value is None:
+        return "(the consultant gave no such section)"
+    text = str(value)
+    if len(text) <= MAX_DISPLAY_SECTION_CHARS:
+        return text
+    destination = result_path or "result.json"
+    marker = (
+        f"\n... [section truncated at {MAX_DISPLAY_SECTION_CHARS} characters; the full text is in {destination}] ..."
+    )
+    return text[:MAX_DISPLAY_SECTION_CHARS] + marker
 
 
 def print_summary(result: dict[str, Any], *, output_format: str) -> None:
@@ -1188,7 +1210,7 @@ def print_summary(result: dict[str, Any], *, output_format: str) -> None:
     for heading in INTENT_HEADINGS[result["intent"]]:
         print(f"--- {heading} ---")
         value = (result.get("sections") or {}).get(heading)
-        print(value if value is not None else "(the consultant gave no such section)")
+        print(display_section(value, result_path=result.get("result_path")))
     print("--- END ---")
 
 
@@ -1610,30 +1632,32 @@ def _perform(
         runner.state_delta(repository_before, runner.git_state(workspace)) if repository_before is not None else None
     )
 
+    # Parse this immutable stdout once; every parser below reuses the same event list.
+    stdout_events = runner.parse_engine_events(engine, stdout_text)
     provider_status: str | None = None
     if engine == "codex":
         text = final_output_path.read_text(encoding="utf-8", errors="replace") if final_output_path.exists() else ""
-        observed_session = runner.parse_codex_session_id(stdout_text)
+        observed_session = runner.parse_codex_session_id(stdout_text, stdout_events)
     elif engine == "kiro":
-        text, observed_session, _ = runner.parse_kiro_output(stdout_text)
+        text, observed_session, _ = runner.parse_kiro_output(stdout_text, stdout_events)
     elif engine == "opencode":
-        text, observed_session = runner.parse_opencode_output(stdout_text)
+        text, observed_session = runner.parse_opencode_output(stdout_text, stdout_events)
     elif engine == "claude":
-        text, observed_session, provider_status, _ = runner.parse_claude_output(stdout_text)
+        text, observed_session, provider_status, _ = runner.parse_claude_output(stdout_text, stdout_events)
     else:
-        text, observed_session, provider_status = runner.parse_agy_output(stdout_text)
+        text, observed_session, provider_status = runner.parse_agy_output(stdout_text, stdout_events)
         observed_session = observed_session or runner.parse_agy_session_id(log_path)
     if engine != "codex":
         final_output_path.write_text(text, encoding="utf-8")
     session_id = observed_session or session_id or new_session_id
-    provider_error = runner.provider_terminal_error(engine, stdout_text)
+    provider_error = runner.provider_terminal_error(engine, stdout_text, stdout_events)
     if engine == "kiro":
         provider_error = runner.kiro_exit_error(process.returncode, stderr_text) or provider_error
     provider_failed = provider_error is not None or (
         engine in ("agy", "claude") and provider_status not in (None, "success", "unknown")
     )
-    quota_structured = runner.structured_quota_signal(engine, stdout_text)
-    denied_actions = agy_denied_actions(stdout_text) if engine == "agy" else []
+    quota_structured = runner.structured_quota_signal(engine, stdout_text, stdout_events)
+    denied_actions = agy_denied_actions(stdout_text, stdout_events) if engine == "agy" else []
     usage = usage_module.normalize_usage(
         engine, stdout_text, resumed=bool(previous), baseline=previous.get("usage_cumulative")
     )
@@ -1676,7 +1700,7 @@ def _perform(
         provider_terminal_status=provider_status,
         denied_actions=denied_actions,
         session_id=session_id,
-        model_observed=observed_models(engine, stdout_text, usage),
+        model_observed=observed_models(engine, stdout_text, usage, stdout_events),
         sections=sections,
         answer=(sections or {}).get(headings[0]),
         uncertainty=(sections or {}).get("UNCERTAINTY"),
@@ -2124,7 +2148,7 @@ def print_panel_summary(result: dict[str, Any], *, output_format: str) -> None:
             for heading in INTENT_HEADINGS[consultant["intent"]]:
                 print(f"--- {heading} ---")
                 value = (consultant.get("sections") or {}).get(heading)
-                print(value if value is not None else "(the consultant gave no such section)")
+                print(display_section(value, result_path=consultant.get("result_path") or result.get("result_path")))
             print("--- END ---")
         print(f"--- CONSULTANT {index} END ---")
 

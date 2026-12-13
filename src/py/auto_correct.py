@@ -666,7 +666,10 @@ def protection_state(
         protect_paths = list(dict.fromkeys([*saved_paths, *protect_paths]))
 
     saved_fingerprints = saved.get("protect_fingerprints", {})
-    protect_fingerprints = {path: saved_fingerprints.get(path, gate_fingerprint(repo / path)) for path in protect_paths}
+    protect_fingerprints = {
+        path: saved_fingerprints[path] if path in saved_fingerprints else gate_fingerprint(repo / path)
+        for path in protect_paths
+    }
     released_paths = release_paths(
         [
             *(saved.get("released_paths") or []),
@@ -741,6 +744,19 @@ def correction_message(failure: dict[str, Any] | None, verification: dict[str, A
     return "\n".join(lines)
 
 
+# A resumed turn already carries the full contract and mailbox instructions from the original brief.
+# Repeating them costs tokens on every round; this reminder keeps the report shape without the prose.
+RESUMED_CONTRACT_REMINDER = """EXECUTION AND REPORT CONTRACT (reminder)
+The full contract in the original brief still applies. End with exactly these headings, in order:
+STATUS
+FILES CHANGED
+COMMANDS RUN
+VERIFICATION
+RISKS OR BLOCKERS
+Under STATUS, use exactly one of COMPLETE, BLOCKED, or FAILED on the first non-empty line.
+Keep the report concise; do not paste complete files, large diffs, or raw logs."""
+
+
 def correction_brief(
     message: str,
     *,
@@ -750,6 +766,8 @@ def correction_brief(
     verify_commands: list[str],
     expect_changes: bool,
     contract: str,
+    resumed: bool = False,
+    guardrail: str = "",
 ) -> str:
     """The new user turn for a correction round: the gate failure inside the unchanged contract."""
     scope = ", ".join(allowed_paths) if allowed_paths else "none; this is a read-only task, change no files"
@@ -771,7 +789,8 @@ def correction_brief(
     if expect_changes:
         lines.append("- The task must leave a net change inside those paths.")
     lines.append("- Report on the whole task, this correction included.")
-    return "\n".join(lines) + f"\n\n{contract}\n"
+    effective_contract = RESUMED_CONTRACT_REMINDER + guardrail if resumed else contract
+    return "\n".join(lines) + f"\n\n{effective_contract}\n"
 
 
 def archive_verification(round_number: int, verification: dict[str, Any]) -> None:

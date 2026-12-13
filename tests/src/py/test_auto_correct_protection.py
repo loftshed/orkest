@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -31,6 +32,36 @@ def rounds_env(fixture, contents):
 
 def edit(path, content):
     return {"FAKE_OUTPUT": path, "FAKE_CONTENT": content}
+
+
+class ProtectionStateEfficiencyTests(unittest.TestCase):
+    def test_resumed_saved_fingerprints_are_reused_without_rehashing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            calls: list[Path] = []
+
+            def fingerprint(path: Path) -> str:
+                calls.append(path)
+                return "fresh"
+
+            state = CORRECTOR.protection_state(
+                repo=repo,
+                verify_commands=[],
+                protect_entries=[],
+                saved={
+                    "protect_paths": ["cached.txt", "missing.txt"],
+                    "protect_fingerprints": {"cached.txt": "saved"},
+                },
+                earlier_steers=[],
+                is_resume=True,
+                changed_paths_before_resume=set(),
+                gate_fingerprint=fingerprint,
+                enforce_on_first_turn=True,
+            )
+
+            self.assertEqual(state["protect_fingerprints"]["cached.txt"], "saved")
+            self.assertEqual(state["protect_fingerprints"]["missing.txt"], "fresh")
+            self.assertEqual(calls, [repo / "missing.txt"])
 
 
 class ProtectionRunnerTests(unittest.TestCase):

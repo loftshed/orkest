@@ -19,6 +19,27 @@ GATE = "grep -qx fixed allowed/output.txt"
 
 
 class AutoCorrectUnitTests(unittest.TestCase):
+    def test_resumed_correction_brief_keeps_the_report_shape_without_full_contract(self) -> None:
+        message = AUTO_CORRECT.correction_message(
+            {"index": 1, "command": GATE, "status": "failed", "exit_code": 1},
+            {"command_count": 1},
+            gates=["allowed/check.sh"],
+        )
+        resumed = AUTO_CORRECT.correction_brief(
+            message,
+            round_number=1,
+            max_rounds=2,
+            allowed_paths=["allowed"],
+            verify_commands=[GATE],
+            expect_changes=True,
+            contract="FULL CONTRACT",
+            resumed=True,
+        )
+        self.assertIn("EXECUTION AND REPORT CONTRACT", resumed)
+        self.assertIn("RISKS OR BLOCKERS", resumed)
+        self.assertNotIn("FULL CONTRACT", resumed)
+        self.assertLess(len(resumed), 2000)
+
     def repository(self, directory: str, files: tuple[str, ...]) -> Path:
         repo = Path(directory).resolve()
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
