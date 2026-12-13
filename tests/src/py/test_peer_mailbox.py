@@ -1588,23 +1588,53 @@ class SurfacedUnreadAndRosterDeltaTests(unittest.TestCase):
         mailbox.remember_surfaced(self.base, self.reader["session"], [sent["id"]])
         self.assertEqual(mailbox.surfaced_ids(self.base, self.reader["session"]), {sent["id"]})
         # The turn hook skips it, and the durable unread state survives for recovery.
-        self.assertEqual(mailbox.take(self.base, self.reader["session"]), [])
+        self.assertEqual(mailbox.take(self.base, self.reader["session"], skip_surfaced=True), [])
         self.assertEqual([m["id"] for m in mailbox.messages(self.base, self.reader["session"])], [sent["id"]])
         # An expired TTL surfaces the unacked mail again.
         old = mailbox.now() - mailbox.dt.timedelta(seconds=200)
         mailbox.annotate(self.base, self.reader["session"], surfacedAt=mailbox.stamp(old))
-        self.assertEqual([m["id"] for m in mailbox.take(self.base, self.reader["session"])], [sent["id"]])
+        self.assertEqual(
+            [m["id"] for m in mailbox.take(self.base, self.reader["session"], skip_surfaced=True)], [sent["id"]]
+        )
+
+    def test_explicit_inbox_can_still_claim_a_read_only_result(self) -> None:
+        session = self.reader["session"]
+        sent = mailbox.send(self.base, sender=self.sender, to=session, text="explicit read")
+        mailbox.remember_surfaced(self.base, session, [sent["id"]])
+        self.assertEqual([message["id"] for message in mailbox.take(self.base, session)], [sent["id"]])
+
+    def test_new_page_does_not_revive_or_extend_prior_suppression(self) -> None:
+        session = self.reader["session"]
+        first, second, third = (mailbox.message_id() for _ in range(3))
+        mailbox.remember_surfaced(self.base, session, [first])
+        original = mailbox.stamp(mailbox.now() - mailbox.dt.timedelta(seconds=60))
+        mailbox.annotate(self.base, session, surfacedAt=original)
+        mailbox.remember_surfaced(self.base, session, [second])
+        self.assertEqual(mailbox.load(mailbox.peer_path(self.base, session))["surfacedAt"], original)
+        mailbox.annotate(
+            self.base, session, surfacedAt=mailbox.stamp(mailbox.now() - mailbox.dt.timedelta(seconds=200))
+        )
+        mailbox.remember_surfaced(self.base, session, [third])
+        self.assertEqual(mailbox.surfaced_ids(self.base, session), {third})
+
+    def test_colon_sessions_are_distinct_from_channel_suffixes(self) -> None:
+        row = {**self.sender, "session": "host:one", "channels": ["docs"]}
+        seen = mailbox.colleague_delta_key(self.reader, [row])
+        self.assertEqual(mailbox.describe_colleague_delta([row], self.reader, {}, seen), "")
+        self.assertIn("left host:one", mailbox.describe_colleague_delta([], self.reader, {}, seen))
 
     def test_acknowledging_clears_the_surfaced_ids_and_a_new_message_still_arrives(self) -> None:
         first = mailbox.send(self.base, sender=self.sender, to=self.reader["session"], text="already shown")
         mailbox.remember_surfaced(self.base, self.reader["session"], [first["id"]])
         second = mailbox.send(self.base, sender=self.sender, to=self.reader["session"], text="brand new")
-        self.assertEqual([m["id"] for m in mailbox.take(self.base, self.reader["session"])], [second["id"]])
+        self.assertEqual(
+            [m["id"] for m in mailbox.take(self.base, self.reader["session"], skip_surfaced=True)], [second["id"]]
+        )
         mailbox.mark_read(self.base, self.reader["session"], [first["id"]])
         stored = mailbox.load(mailbox.peer_path(self.base, self.reader["session"]))
         self.assertNotIn("surfacedUnreadIds", stored)
         self.assertNotIn("surfacedAt", stored)
-        self.assertEqual(mailbox.take(self.base, self.reader["session"]), [])
+        self.assertEqual(mailbox.take(self.base, self.reader["session"], skip_surfaced=True), [])
 
     def test_mid_session_churn_is_a_delta_without_the_full_preamble(self) -> None:
         newcomer = mailbox.register(

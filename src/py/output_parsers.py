@@ -119,22 +119,6 @@ def parse_engine_events(engine: str, text: str) -> list[dict[str, Any]]:
     return parse_jsonl_events(text)
 
 
-def latest_cost(engine: str, text: str, events: list[dict[str, Any]] | None = None) -> float | None:
-    """The latest Claude result cost, from pre-parsed Claude events when the caller has them."""
-    if engine != "claude":
-        return None
-    if events is None:
-        events = _bundled_module("usage").claude_events(text)
-    finals = [
-        event
-        for event in events
-        if event.get("type") == "result" and isinstance(event.get("total_cost_usd"), int | float)
-    ]
-    if not finals:
-        return None
-    return _bundled_module("usage").finite_cost(finals[-1].get("total_cost_usd"))
-
-
 def _agy_result_status(event: dict[str, Any]) -> str:
     status = event.get("status")
     return status.strip().lower() if isinstance(status, str) and status.strip() else "unknown"

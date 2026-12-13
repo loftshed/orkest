@@ -390,10 +390,15 @@ pub fn roster_key(me: &Value, mates: &[Value]) -> Vec<String> {
     let mut key: Vec<String> = mates
         .iter()
         .map(|peer| {
-            let sid = peer.get("session").and_then(Value::as_str).unwrap_or("");
+            // A colon is legal in session IDs and separates the channel suffix.
+            let sid = peer
+                .get("session")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .replace(':', "%3A");
             let ch = memberships(peer);
             if ch.is_empty() {
-                sid.to_string()
+                sid
             } else {
                 format!("{sid}:{}", ch.join(","))
             }
@@ -562,9 +567,9 @@ fn seen_roster(seen: &[String]) -> (BTreeMap<String, String>, String) {
         if let Some(channels) = entry.strip_prefix('#') {
             own = channels.to_string();
         } else if let Some((session, channels)) = entry.split_once(':') {
-            sessions.insert(session.to_string(), channels.to_string());
+            sessions.insert(session.replace("%3A", ":"), channels.to_string());
         } else {
-            sessions.insert(entry.clone(), String::new());
+            sessions.insert(entry.replace("%3A", ":"), String::new());
         }
     }
     (sessions, own)
@@ -1073,7 +1078,7 @@ pub fn surfaced_unread_ids(peer: &Value) -> HashSet<String> {
     else {
         return HashSet::new();
     };
-    if paths::utc_now_secs() - at > SURFACED_UNREAD_SECS {
+    if !(0..=SURFACED_UNREAD_SECS).contains(&(paths::utc_now_secs() - at)) {
         return HashSet::new();
     }
     peer.get("surfacedUnreadIds")
@@ -5715,6 +5720,17 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[test]
+    fn roster_preserves_colons_in_session_ids() {
+        let peers = [
+            json!({"session":"host:one"}),
+            json!({"session":"host:two","channels":["docs"]}),
+        ];
+        let (sessions, _) = seen_roster(&roster_key(&json!({}), &peers));
+        assert_eq!(sessions["host:one"], "");
+        assert_eq!(sessions["host:two"], "docs");
+    }
 
     static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
     static AGENT_ENV_SCRUB: std::sync::Once = std::sync::Once::new();

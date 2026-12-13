@@ -10,7 +10,7 @@ Kiro account credits and OpenCode's OpenRouter wallet are reported as balances w
 Reset history and banked reset expiry are separate from weekly rollovers. Announcements have unverified eligibility and never change pacing. A passed cached reset needs a provider refresh to confirm a refill.
 Percentages are per-account allowances. surplusPts = weekly % left minus even-pace remainder; positive is under-used capacity lost at reset.
 Prefer expiring pools (near weekly rollover) and larger tasks there; pools <10% usable now fit small tasks only.
-Status "credits" (Codex after weekly quota) takes any task metered against persistent credits, ranked after free quota; only "blocked" cannot run work.
+Status "credits" (Codex after weekly quota) spends persistent credits. Use only with permission to spend, even if no free pool fits.
 Respect user rules when switching accounts changes billing context (work vs personal).`;
 
 const TOOLS = [
@@ -156,20 +156,20 @@ function compactLanes(lanes, billing) {
     }));
 }
 
-export function summarizeLanes(lanes) {
+export function summarizeLanes(lanes, billing = {}) {
   let rank = 0;
   return lanes
     .filter((l) => !l.redundant)
     .map((l) => {
-      if (l.status === "credits")
-        return `${++rank}. ${l.label}${l.route ? ` [${l.route}]` : ""}: ${l.advice}`;
-      if (l.status !== "available")
-        return `✗ ${l.label}${l.route ? ` [${l.route}]` : ""}: ${l.advice}`;
+      const context = billing[l.accountId] || "billing unknown";
+      const label = `${l.label} [${l.accountId}, ${context}${l.route ? `, ${l.route}` : ""}]`;
+      if (l.status === "credits") return `${++rank}. ${label}: ${l.advice} (permission required)`;
+      if (l.status !== "available") return `✗ ${label}: ${l.advice}`;
       const pts =
         l.surplusPts == null
           ? ""
           : `, ${l.surplusPts >= 0 ? "+" : ""}${l.surplusPts} pts vs even pace`;
-      return `${++rank}. ${l.label}${l.route ? ` [${l.route}]` : ""}: ${Math.floor(l.availableNowPct)}% usable now${pts}; ${l.advice}`;
+      return `${++rank}. ${label}: ${Math.floor(l.availableNowPct)}% usable now${pts}; ${l.advice}`;
     })
     .join("\n");
 }
@@ -270,11 +270,15 @@ export async function callTool(name, rawArgs, options = {}) {
         ? `No configured account for the ${family ?? "requested"} family is allowed by repository policy.`
         : `No configured account serves the ${family ?? "requested"} family.`;
     }
-    const best = lanes.find((l) => l.status === "available" || l.status === "credits");
-    const head = best
-      ? `Best right now: ${best.label}${best.route ? ` (use: ${best.route})` : ""}. ${best.advice}.`
-      : "Every matching pool is exhausted right now.";
-    return `${expiringSummary(lanes)}${head}\n\n${summarizeLanes(lanes)}`;
+    const billing = Object.fromEntries(view.accounts.map((a) => [a.id, a.billing]));
+    const best = lanes.find((l) => !l.redundant && l.status === "available");
+    let head = "Every matching pool is exhausted right now.";
+    if (best) {
+      head = `Best right now: ${best.label}${best.route ? ` (use: ${best.route})` : ""}. ${best.advice}.`;
+    } else if (lanes.some((l) => l.status === "credits")) {
+      head = "No included quota available. Spending credits requires permission.";
+    }
+    return `${expiringSummary(lanes)}${head}\n\n${summarizeLanes(lanes, billing)}`;
   }
   throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32_602 });
 }

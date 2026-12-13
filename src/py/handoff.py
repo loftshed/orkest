@@ -532,13 +532,28 @@ def poll(
     s = succession()
     checked = s.parse_time(me.get("handoffCheckedAt"))
     late_due = harness != "claude" and (checked is None or (now() - checked).total_seconds() >= s.HOOK_CHECK_SECONDS)
-    # An early Stop check reads monitor's cached snapshot, which never fetches: the same file answers the
-    # same, so only a refreshed snapshot, or a check older than the periodic one, is worth another monitor run.
+    # Capture inputs before the monitor read. A concurrent snapshot replacement must trigger
+    # the next check, even when both Stop events land within the same second.
+    early_key = None
     checked_early = s.parse_time(me.get("earlyCheckedAt"))
+    if early:
+        with contextlib.suppress(OSError):
+            snapshot = s.snapshot_path().stat()
+            early_key = [
+                str(snapshot.st_ino),
+                str(snapshot.st_mtime_ns),
+                harness,
+                acting.get("accountHome"),
+                session_model(acting),
+                options["earlyPercentLeft"],
+                str(s.monitor_config_path().stat().st_mtime_ns),
+            ]
     check_early = early and (
-        checked_early is None
-        or (now() - checked_early).total_seconds() >= s.HOOK_CHECK_SECONDS
-        or s.snapshot_changed_since(checked_early)
+        early_key is None
+        or me.get("earlyCheckKey") != early_key
+        or checked_early is None
+        or checked_early.tzinfo is None
+        or not 0 <= (now() - checked_early).total_seconds() < s.HOOK_CHECK_SECONDS
     )
     if not check_early and not late_due:
         return ""
@@ -549,7 +564,7 @@ def poll(
     if view is None:
         return ""
     if check_early:
-        mailbox().annotate(base, me["session"], earlyCheckedAt=stamp(now()))
+        mailbox().annotate(base, me["session"], earlyCheckedAt=stamp(now()), earlyCheckKey=early_key)
     account, _ = s.account_of(harness, acting.get("accountHome"), config, view=view)
     if account is None:
         return ""
@@ -1236,7 +1251,8 @@ def choose_successor(
     if account is None:
         refuse(why)
         return result
-    pool = s.pool_for(lead["harness"], lead.get("model"), account, view, config)
+    assessed = s.pools(view, config)
+    pool = s.pool_for(lead["harness"], lead.get("model"), account, view, config, assessed=assessed)
     if not pool:
         refuse(f"monitor reports no pool for {lead['harness']} on account '{account}'")
         return result
@@ -1280,7 +1296,7 @@ def choose_successor(
         peer_account = s.account_of(harness, peer.get("accountHome"), config, view=view)[0]
         if peer_account is None:
             continue
-        candidate = s.pool_for(harness, session_model(peer), peer_account, view, config)
+        candidate = s.pool_for(harness, session_model(peer), peer_account, view, config, assessed=assessed)
         if not fits(candidate, peer_account, harness):
             continue
         peer_config_dir = peer.get("accountHome") if harness == "claude" else None
@@ -1368,7 +1384,7 @@ def choose_successor(
         quota_sig = inspect.signature(quota.check).parameters
         quota_accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in quota_sig.values())
         for model in launch_models(harness, lead, routes):
-            candidate = s.pool_for(harness, model, entry["id"], view, config)
+            candidate = s.pool_for(harness, model, entry["id"], view, config, assessed=assessed)
             # The runner's own quota check must land on the same account, or the launch would fail or misroute.
             quota_opts = {
                 "claude_config_dir": config_dir,

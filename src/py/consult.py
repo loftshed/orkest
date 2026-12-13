@@ -1659,7 +1659,7 @@ def _perform(
     quota_structured = runner.structured_quota_signal(engine, stdout_text, stdout_events)
     denied_actions = agy_denied_actions(stdout_text, stdout_events) if engine == "agy" else []
     usage = usage_module.normalize_usage(
-        engine, stdout_text, resumed=bool(previous), baseline=previous.get("usage_cumulative")
+        engine, stdout_text, parsed=stdout_events, resumed=bool(previous), baseline=previous.get("usage_cumulative")
     )
     error: str | None = None
     if credits_watch is not None and credits_watch.stopped is not None:

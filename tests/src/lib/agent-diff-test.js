@@ -144,6 +144,21 @@ describe("readAgentDiff", () => {
     expect(snapshot.files).toEqual([{ path: "large.txt", added: 4200, removed: 4200 }]);
   });
 
+  it("keeps both halves of a tracked symlink to regular file change", async () => {
+    const { root, repository } = await setupRepository();
+    const link = path.join(repository, "link");
+    await symlink("old-target", link);
+    await git(repository, ["add", "--", "link"]);
+    await git(repository, ["commit", "--quiet", "-m", "baseline"]);
+    await rm(link);
+    await writeFile(link, "replacement\n");
+    const resultPath = await writeResult(root, repository, ["link"]);
+    const snapshot = await readAgentDiff({ resultPath });
+    expect(snapshot.text).toContain("-old-target");
+    expect(snapshot.text).toContain("+replacement");
+    expect(snapshot.files[0]).toMatchObject({ added: 1, removed: 1 });
+  });
+
   it("batches tracked file diffs into chunked git commands", async () => {
     const { root, repository } = await setupRepository();
     const changedPaths = Array.from({ length: 120 }, (_, index) => `file-${index}.txt`);

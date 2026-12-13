@@ -132,16 +132,23 @@ function splitDiffSections(output) {
   const lines = String(output || "").split("\n");
   let currentPath = null;
   let currentLines = null;
+  // A type change has separate deletion and creation sections for the same path.
+  const save = () => {
+    if (currentPath === null) return;
+    const previous = sections.get(currentPath);
+    const section = currentLines.join("\n");
+    sections.set(currentPath, previous ? `${previous}\n${section}` : section);
+  };
   for (const line of lines) {
     if (line.startsWith("diff --git ")) {
-      if (currentPath !== null) sections.set(currentPath, currentLines.join("\n"));
+      save();
       currentPath = diffHeaderPath(line);
       currentLines = [line];
       continue;
     }
     if (currentLines) currentLines.push(line);
   }
-  if (currentPath !== null) sections.set(currentPath, currentLines.join("\n"));
+  save();
   return sections;
 }
 
@@ -234,6 +241,7 @@ function diffCounts(diff) {
   let removed = 0;
   let isInHunk = false;
   for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) isInHunk = false;
     if (line.startsWith("@@")) {
       isInHunk = true;
       continue;
@@ -388,6 +396,8 @@ export async function readAgentDiff(agent, { exec = execFile, readFile = readTex
     "--no-ext-diff",
     "--no-textconv",
     "--no-renames",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
     "--unified=3",
     "HEAD",
     "--",

@@ -2985,6 +2985,11 @@ class ClaudeOutputParsingTests(unittest.TestCase):
         self.assertEqual(RUNNER.parse_claude_output("ignored", events), (self.REPORT, "s-1", "success", None))
         self.assertIsNone(RUNNER.provider_terminal_error("claude", "ignored", events))
         self.assertFalse(RUNNER.structured_quota_signal("claude", "ignored", events))
+        usage = RUNNER.bundled_module("usage")
+        self.assertEqual(
+            usage.normalize_usage("claude", "ignored", parsed=events), usage.normalize_usage("claude", text)
+        )
+        self.assertEqual(usage.latest_cost("claude", "ignored", events), usage.latest_cost("claude", text))
 
     def test_no_result_stays_empty(self) -> None:
         for text in ("", "not json", json.dumps([{"type": "system", "subtype": "init", "session_id": "s-1"}])):
@@ -4208,6 +4213,8 @@ class SteeringUnitTests(unittest.TestCase):
         )
         self.assertIn("EXECUTION AND REPORT CONTRACT", resumed)
         self.assertIn("RISKS OR BLOCKERS", resumed)
+        self.assertIn("Preserve unrelated edits", resumed)
+        self.assertIn("Stop as BLOCKED", resumed)
         self.assertNotIn(RUNNER.REPORT_CONTRACT, resumed)
         self.assertLess(len(resumed), 2000)
         reminder = RUNNER.bundled_module("job_steering").resumed_run_instructions()

@@ -121,7 +121,7 @@ The coordinator enforces review and the per-member cap; see [coordinator.md](coo
   it (`timed_out`, 12), and agy gets `--print-timeout` 90 s after it. `--deadline` only shortens that
   wait. [Auto-correct rounds](#auto-correct-rounds) share one `--timeout`. A coordinator dispatch
   passes `--timeout` only when given one; see [coordinator.md](coordinator.md#initialize-and-dispatch).
-- After a nonzero executor exit the catalog is refreshed to record whether the model still exists.
+- After a nonzero executor exit, the runner refreshes the catalog only when stderr or the provider error indicates a model availability failure.
   A possibly mutating run is never retried; `--retry-read-only <1-3>` retries only unchanged,
   empty-scope transient failures and keeps every attempt.
 

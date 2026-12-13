@@ -29,9 +29,6 @@ HARNESS_ENGINE = {"claude": "claude", "codex": "codex", "gemini": "agy", "openco
 HARNESS_PROVIDER = {"claude": "claude", "codex": "codex", "gemini": "antigravity"}
 USABLE = ("available", "low")
 EXHAUSTED = ("blocked", "credits")
-# The last assessed pool list with the snapshot and config objects it came from. Identity, not equality:
-# a refreshed view is always assessed again, and a copy is returned so no caller can edit the memo.
-_POOLS_MEMO: tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]] | None = None
 
 
 @functools.cache
@@ -85,23 +82,6 @@ def snapshot_path() -> Path:
     return cache / "snapshot.json"
 
 
-def snapshot_written_at() -> dt.datetime | None:
-    """When monitor last wrote its cached view, or None when it has not written one."""
-    try:
-        return dt.datetime.fromtimestamp(snapshot_path().stat().st_mtime, dt.UTC)
-    except OSError:
-        return None
-
-
-def snapshot_changed_since(checked: Any) -> bool:
-    """Whether monitor wrote its cached view after a hook last read it: the same file answers the same."""
-    moment = parse_time(checked)
-    if moment is None:
-        return True
-    written = snapshot_written_at()
-    return written is None or written > moment
-
-
 def cached_view() -> dict[str, Any] | None:
     """monitor's last view without any network call, for turn hooks; None when nothing is cached yet."""
     command = module("quota").monitor_command()
@@ -138,21 +118,9 @@ def _normalize_tags(*values: Any) -> list[str]:
 
 
 def pools(view: dict[str, Any] | None, config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Every pool monitor reports, with its account's provider and context and an assessed status.
-
-    Assessing a lane is not free (windows, spend-to-zero), and choosing a successor asks per peer and per
-    launch model: one snapshot and one config give one answer, so later reads copy the first."""
-    global _POOLS_MEMO
+    """Every pool monitor reports, with its account's provider and context and an assessed status."""
     if not view:
         return []
-    if _POOLS_MEMO is not None and _POOLS_MEMO[0] is view and _POOLS_MEMO[1] is config:
-        return [dict(pool) for pool in _POOLS_MEMO[2]]
-    found = _assess_pools(view, config)
-    _POOLS_MEMO = (view, config, found)
-    return [dict(pool) for pool in found]
-
-
-def _assess_pools(view: dict[str, Any], config: dict[str, Any]) -> list[dict[str, Any]]:
     quota = module("quota")
     configured = {account.get("id"): account for account in config.get("accounts", []) if isinstance(account, dict)}
     accounts = {account["id"]: account for account in view.get("accounts", []) if isinstance(account, dict)}
@@ -418,7 +386,15 @@ def account_of(
     return None, f"{len(matches)} monitor Claude accounts use {home}; set configDir on exactly one"
 
 
-def pool_for(harness: str, model: str | None, account_id: str, view: dict[str, Any], config: dict[str, Any]) -> dict:
+def pool_for(
+    harness: str,
+    model: str | None,
+    account_id: str,
+    view: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    assessed: list[dict[str, Any]] | None = None,
+) -> dict:
     """The pool a session pays from: the route's lane on its own account."""
     engine = HARNESS_ENGINE[harness]
     lanes = module("quota").pool_lanes(engine, model or engine, view)
@@ -426,7 +402,8 @@ def pool_for(harness: str, model: str | None, account_id: str, view: dict[str, A
     if lane is None:
         return {}
     key = f"{account_id}:{lane.get('poolId')}"
-    return next((pool for pool in pools(view, config) if pool["pool"] == key), {})
+    available = pools(view, config) if assessed is None else assessed
+    return next((pool for pool in available if pool["pool"] == key), {})
 
 
 def rank(pool: dict[str, Any]) -> tuple:
@@ -478,7 +455,7 @@ def propose(
     if account_id is None:
         refusals.append(why)
         return result
-    lead_pool = pool_for(lead["harness"], lead.get("model"), account_id, view, config)
+    lead_pool = pool_for(lead["harness"], lead.get("model"), account_id, view, config, assessed=available)
     if not lead_pool:
         refusals.append(f"monitor reports no pool for {lead['harness']} on account '{account_id}'")
         return result

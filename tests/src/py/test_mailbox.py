@@ -1581,8 +1581,8 @@ class MailboxTests(unittest.TestCase):
         recovery = MAILBOX.send(self.base, sender=self.codex, to=self.claude["name"], text="start recovery")
         server.call("inbox", {"markRead": False}, {"sessionId": session})
         surfaced = MAILBOX.load(MAILBOX.peer_path(self.base, session))["surfacedUnreadIds"]
-        self.assertIn(first["id"], surfaced)
-        self.assertIn(recovery["id"], surfaced)
+        # The expired message was already claimed. A fresh page must not revive its suppression.
+        self.assertEqual(surfaced, [recovery["id"]])
         fresh = json.dumps(self.lifecycle(session, "SessionStart") or {})
         self.assertIn("start recovery", fresh)
         self.assertNotIn("surfacedUnreadIds", MAILBOX.load(MAILBOX.peer_path(self.base, session)))

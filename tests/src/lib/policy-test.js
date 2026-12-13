@@ -2624,6 +2624,16 @@ describe("monitor config snapshot cache", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it("enforces a changed remote immediately after a cached recommendation", () => {
+    const repo = makeRepo(tmpDir, "policy");
+    const options = { homeDir: fakeHome, config: {} };
+    expect(resolveRepoPolicy(repo, options).remote).toBeFalsy();
+    git(repo, "remote", "add", "origin", "https://example.org/private/project.git");
+    expect(resolveRepoPolicy(repo, { ...options, strict: true }).remote).toContain(
+      "private/project",
+    );
+  });
+
   it("reuses an unchanged monitor config and reloads it after a rewrite", () => {
     const configPath = path.join(tmpDir, "monitor.json");
     const options = { monitorConfigPath: configPath, homeDir: fakeHome, env: { HOME: fakeHome } };

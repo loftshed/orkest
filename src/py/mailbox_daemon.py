@@ -50,8 +50,6 @@ REVISION_CACHE_SCHEMA = "ork.mailbox-revision.v1"
 REVISION_FOLDERS = ("scripts", "references", "templates", "bin", "lib")
 MAX_REVISION_CACHE_BYTES = 2 * 1024 * 1024
 REVISION_HEX_RE = re.compile(r"^[0-9a-f]{16}$")
-# A staged bundle stays while a restart or a just-replaced daemon could still be reading it.
-RUNTIME_PRUNE_GRACE_SECONDS = 600
 
 
 def daemon_base(base: Path) -> Path:
@@ -272,30 +270,6 @@ def runtime_revision_if_available(base: Path | None = None) -> str | None:
         return None
 
 
-def _prune_runtimes(directory: Path, keep: set[str]) -> None:
-    """Delete obsolete staged bundles, keeping the current, the previous and any state-referenced revision."""
-    moment = time.time()
-    entries: list[tuple[Path, float]] = []
-    try:
-        for entry in directory.iterdir():
-            if not REVISION_HEX_RE.fullmatch(entry.name) or entry.is_symlink() or not entry.is_dir():
-                continue
-            try:
-                entries.append((entry, entry.stat().st_mtime))
-            except OSError:
-                continue
-    except OSError:
-        return
-    previous = max((item for item in entries if item[0].name not in keep), key=lambda item: item[1], default=None)
-    if previous is not None:
-        keep = keep | {previous[0].name}
-    for entry, modified in entries:
-        if entry.name in keep or moment - modified < RUNTIME_PRUNE_GRACE_SECONDS:
-            continue
-        with contextlib.suppress(OSError):
-            shutil.rmtree(entry)
-
-
 def runtime_bundle(base: Path) -> Path:
     revision = runtime_revision_for(base)
     directory = daemon_base(base) / "runtimes"
@@ -313,12 +287,6 @@ def runtime_bundle(base: Path) -> Path:
             if stage.exists():
                 shutil.rmtree(stage)
     private_directory(destination)
-    keep = {revision}
-    with contextlib.suppress(OSError, mailbox.MailboxError):
-        state = load_state(base)
-        if state:
-            keep.add(str(state.get("runtimeRevision") or ""))
-    _prune_runtimes(directory, keep)
     return destination / "scripts/mailbox_daemon.py"
 
 

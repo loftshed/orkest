@@ -737,7 +737,6 @@ _OUTPUT_PARSERS_MOD = bundled_module("output_parsers")
 parse_agy_session_id = _OUTPUT_PARSERS_MOD.parse_agy_session_id
 parse_jsonl_events = _OUTPUT_PARSERS_MOD.parse_jsonl_events
 parse_engine_events = _OUTPUT_PARSERS_MOD.parse_engine_events
-latest_cost = _OUTPUT_PARSERS_MOD.latest_cost
 parse_agy_output = _OUTPUT_PARSERS_MOD.parse_agy_output
 agy_terminal_error = _OUTPUT_PARSERS_MOD.agy_terminal_error
 claude_result_text = _OUTPUT_PARSERS_MOD.claude_result_text
@@ -3419,12 +3418,13 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             usage = usage_module.normalize_usage(
                 args.engine,
                 stdout_text,
+                parsed=stdout_events,
                 resumed=segment_resumed,
                 baseline=usage_baseline,
                 baseline_cost=usage_baseline_cost,
                 delta_accounting=bool(max_rounds),
             )
-            attempt_cumulative_cost = latest_cost(args.engine, stdout_text, stdout_events)
+            attempt_cumulative_cost = usage_module.latest_cost(args.engine, stdout_text, stdout_events)
             attempt_usage.append(usage)
             if segment_resumed:
                 usage_baseline = usage.get("cumulative") or usage_baseline

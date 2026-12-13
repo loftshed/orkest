@@ -552,12 +552,11 @@ def colleague_delta_key(me: dict[str, Any], rows: list[dict[str, Any]]) -> list[
     """The roster revision stored in `seenColleagues`: each mate's session and channels, then our channels."""
     import mailbox_channels
 
-    key = [
-        f"{peer['session']}:{','.join(mailbox_channels.memberships(peer))}"
-        if mailbox_channels.memberships(peer)
-        else peer["session"]
-        for peer in rows
-    ]
+    key = []
+    for peer in rows:
+        session = peer["session"].replace(":", "%3A")
+        channels = mailbox_channels.memberships(peer)
+        key.append(f"{session}:{','.join(channels)}" if channels else session)
     key.sort()
     mine = mailbox_channels.memberships(me)
     if mine:
@@ -581,9 +580,9 @@ def describe_colleague_delta(
             previous_channels = entry[1:]
         elif ":" in entry:
             session, channels = entry.split(":", 1)
-            previous[session] = channels
+            previous[session.replace("%3A", ":")] = channels
         else:
-            previous[entry] = ""
+            previous[entry.replace("%3A", ":")] = ""
     current = {peer["session"]: ",".join(mailbox_channels.memberships(peer)) for peer in rows}
     joined = [peer for peer in rows if peer["session"] not in previous]
     changed = [
@@ -591,7 +590,7 @@ def describe_colleague_delta(
         for peer in rows
         if peer["session"] in previous and previous[peer["session"]].strip() != current[peer["session"]]
     ]
-    left = [session for session in previous if session not in current]
+    left = sorted(session for session in previous if session not in current)
     mine = ",".join(mailbox_channels.memberships(me))
     if not joined and not changed and not left and mine == previous_channels:
         return ""
@@ -1641,7 +1640,7 @@ def _surfaced(peer: dict[str, Any]) -> set[str]:
     if not isinstance(ids, list) or not valid_stamp(at):
         return set()
     try:
-        if now() - parse_stamp(at) > SURFACED_TTL:
+        if not dt.timedelta(0) <= now() - parse_stamp(at) <= SURFACED_TTL:
             return set()
     except (TypeError, ValueError):
         return set()
@@ -1668,12 +1667,17 @@ def remember_surfaced(base: Path, session: str, ids: list[str]) -> None:
         peer = load(path)
         if not valid_peer(peer):
             return
-        previous = peer.get("surfacedUnreadIds")
-        merged = dict.fromkeys(
-            [*(value for value in previous if isinstance(value, str)), *known] if isinstance(previous, list) else known
+        # Keep a bounded window from the first read. Later pages must never renew
+        # suppression of an older unacknowledged message.
+        active = _surfaced(peer)
+        previous = (
+            [value for value in peer["surfacedUnreadIds"] if isinstance(value, str) and value in active]
+            if active
+            else []
         )
-        peer["surfacedUnreadIds"] = list(merged)[-SURFACED_LIMIT:]
-        peer["surfacedAt"] = stamp()
+        peer["surfacedUnreadIds"] = list(dict.fromkeys(previous + known))[-SURFACED_LIMIT:]
+        if not active:
+            peer["surfacedAt"] = stamp()
         write(path, peer)
 
 
@@ -1694,7 +1698,8 @@ def clear_surfaced(base: Path, session: str, ids: list[str] | None = None, *, pe
                 current = peer.get("surfacedUnreadIds")
                 if not isinstance(current, list):
                     return
-                remaining = [value for value in current if value not in set(ids)]
+                acknowledged = set(ids)
+                remaining = [value for value in current if value not in acknowledged]
                 if remaining == current:
                     return
                 if not remaining:
@@ -1726,12 +1731,13 @@ def take(
     limit: int = 20,
     scope: str = "project",
     eligible: Callable[[dict[str, Any]], bool] | None = None,
+    skip_surfaced: bool = False,
 ) -> list[dict[str, Any]]:
     """Unread mail, claimed. `eligible` picks which mail to claim; the rest stays unread for a later read."""
 
     # A markRead:false wait/inbox in this same turn already showed these ids: keep them
     # unread (durable recovery) but do not inject the same text again.
-    surfaced = surfaced_ids(base, session) if mark else set()
+    surfaced = surfaced_ids(base, session) if mark and skip_surfaced else set()
 
     def unread_now() -> list[dict[str, Any]]:
         found = incoming(base, session, scope=scope)
