@@ -79,7 +79,8 @@ HOST_SESSION_ENV = re.compile(
     r"|OPENCODE|OPENCODE_SESSION|OPENCODE_SESSION_ID"
     r"|ANTIGRAVITY|ANTIGRAVITY_.*|GEMINI_CLI"
     r"|ORKEST_SWARM_ROOM|ORKEST_TERMINAL_SERVER|ORKEST_TERMINAL_HARNESS"
-    r"|TMUX|TMUX_PANE|HERDR_ENV|HERDR_PANE_ID|HERDR_WORKSPACE_ID)$"
+    r"|TMUX|TMUX_PANE|HERDR_ENV|HERDR_PANE_ID|HERDR_WORKSPACE_ID"
+    r"|HC_TERMINAL_ID|HC_TERMINAL_SOCKET|HC_SOCKET|HC_SESSION|HC_SCOPE)$"
 )
 # Provider error messages that mean the account is out of quota or credits, not that the task failed.
 # They are matched only against provider error channels (stderr, structured CLI error fields), never

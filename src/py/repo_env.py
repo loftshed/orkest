@@ -94,6 +94,7 @@ BLOCKED_PREFIXES = (
     "DYLD_",
     "GEMINI_",
     "GIT_",
+    "HC_",
     "HERDR_",
     "LD_",
     "OPENCODE_",
