@@ -143,4 +143,62 @@ describe("readAgentDiff", () => {
     expect(snapshot.text.split("\n").length).toBeLessThanOrEqual(4000);
     expect(snapshot.files).toEqual([{ path: "large.txt", added: 4200, removed: 4200 }]);
   });
+
+  it("batches tracked file diffs into chunked git commands", async () => {
+    const { root, repository } = await setupRepository();
+    const changedPaths = Array.from({ length: 120 }, (_, index) => `file-${index}.txt`);
+    for (const filePath of changedPaths) await writeFile(path.join(repository, filePath), "old\n");
+    await git(repository, ["add", "--", "."]);
+    await git(repository, ["commit", "--quiet", "-m", "baseline"]);
+    for (const filePath of changedPaths) await writeFile(path.join(repository, filePath), "new\n");
+    const resultPath = await writeResult(root, repository, changedPaths);
+
+    const diffCommands = [];
+    const countingExec = (command, args, options, callback) => {
+      if (command === "git" && args.includes("diff")) diffCommands.push(args);
+      return execFile(command, args, options, callback);
+    };
+    const snapshot = await readAgentDiff(
+      { id: "worker", name: "worker", resultPath },
+      { exec: countingExec },
+    );
+
+    expect(diffCommands.length).toBeGreaterThan(0);
+    expect(diffCommands.length).toBeLessThanOrEqual(3);
+    expect(snapshot.files).toHaveLength(changedPaths.length);
+    expect(snapshot.files.every((file) => file.added === 1 && file.removed === 1)).toBe(true);
+    expect(snapshot.text).toContain("new");
+  });
+
+  it("stops issuing tracked diff commands once the cumulative line cap is reached", async () => {
+    const { root, repository } = await setupRepository();
+    const changedPaths = Array.from({ length: 60 }, (_, index) => `large-${index}.txt`);
+    const lines = 80;
+    const original = Array.from({ length: lines }, (_, index) => `old line ${index}`).join("\n");
+    const replacement = Array.from({ length: lines }, (_, index) => `new line ${index}`).join("\n");
+    for (const filePath of changedPaths)
+      await writeFile(path.join(repository, filePath), `${original}\n`);
+    await git(repository, ["add", "--", "."]);
+    await git(repository, ["commit", "--quiet", "-m", "baseline"]);
+    for (const filePath of changedPaths)
+      await writeFile(path.join(repository, filePath), `${replacement}\n`);
+    const resultPath = await writeResult(root, repository, changedPaths);
+
+    const diffCommands = [];
+    const countingExec = (command, args, options, callback) => {
+      if (command === "git" && args.includes("diff")) diffCommands.push(args);
+      return execFile(command, args, options, callback);
+    };
+    const snapshot = await readAgentDiff(
+      { id: "worker", name: "worker", resultPath },
+      { exec: countingExec },
+    );
+
+    expect(diffCommands).toHaveLength(1);
+    expect(snapshot.files[0]).toEqual({ path: changedPaths[0], added: lines, removed: lines });
+    const firstOmitted = snapshot.files.findIndex((file) => file.added === null);
+    expect(firstOmitted).toBeGreaterThan(0);
+    expect(firstOmitted).toBeLessThan(changedPaths.length);
+    expect(snapshot.text).toContain("Omitted");
+  });
 });

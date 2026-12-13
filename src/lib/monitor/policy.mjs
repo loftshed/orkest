@@ -243,9 +243,43 @@ function formatGitLookupError(res, fallback) {
   return `git exited with status ${res?.status ?? "unknown"}`;
 }
 
+const GIT_LOOKUP_CACHE_TTL_MS = 2000;
+const GIT_LOOKUP_CACHE_LIMIT = 64;
+const repoRootCache = new Map();
+const gitRemoteCache = new Map();
+
+function canCacheGitLookup(options = {}) {
+  return typeof options.spawnSync !== "function";
+}
+
+function readTimedCache(cache, key) {
+  const cached = cache.get(key);
+  if (!cached) return;
+  if (Date.now() - cached.storedAt >= GIT_LOOKUP_CACHE_TTL_MS) {
+    cache.delete(key);
+    return;
+  }
+  return cached.value;
+}
+
+function writeTimedCache(cache, key, value) {
+  cache.set(key, { value, storedAt: Date.now() });
+  if (cache.size > GIT_LOOKUP_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+}
+
 export function resolveRepoRoot(cwd = process.cwd(), options = {}) {
   const homeDir = resolveHomeDir(options);
   const rawCwd = String(cwd || process.cwd());
+  const isCacheable = canCacheGitLookup(options);
+  const cacheKey = `${homeDir}\0${rawCwd}`;
+  if (isCacheable) {
+    const cached = readTimedCache(repoRootCache, cacheKey);
+    if (cached !== undefined) return cached;
+  }
+  const remember = (value) => {
+    if (isCacheable) writeTimedCache(repoRootCache, cacheKey, value);
+    return value;
+  };
   const expandedCwd = rawCwd.trimStart().startsWith("~") ? expandHome(rawCwd, homeDir) : rawCwd;
   const resolvedCwd = canonicalizePath(expandedCwd);
   const targetDir = existingDirectoryAncestor(resolvedCwd);
@@ -255,10 +289,10 @@ export function resolveRepoRoot(cwd = process.cwd(), options = {}) {
     timeout: 3000,
   });
   if (res && !res.error && !res.signal && res.status === 0 && res.stdout && res.stdout.trim()) {
-    return canonicalizePath(res.stdout.trim());
+    return remember(canonicalizePath(res.stdout.trim()));
   }
   if (isNonGitRepoError(res)) {
-    return resolvedCwd;
+    return remember(resolvedCwd);
   }
   if (options.strict) {
     throw new Error(
@@ -269,16 +303,26 @@ export function resolveRepoRoot(cwd = process.cwd(), options = {}) {
 }
 
 export function resolveGitRemote(repoRoot, options = {}) {
+  const isCacheable = canCacheGitLookup(options);
+  const cacheKey = String(repoRoot);
+  if (isCacheable) {
+    const cached = readTimedCache(gitRemoteCache, cacheKey);
+    if (cached !== undefined) return cached;
+  }
+  const remember = (value) => {
+    if (isCacheable) writeTimedCache(gitRemoteCache, cacheKey, value);
+    return value;
+  };
   const runSync = typeof options.spawnSync === "function" ? options.spawnSync : spawnSync;
   const res = runSync("git", ["-C", repoRoot, "config", "--get", "remote.origin.url"], {
     encoding: "utf8",
     timeout: 3000,
   });
   if (res && !res.error && !res.signal && res.status === 0) {
-    return String(res.stdout || "").trim();
+    return remember(String(res.stdout || "").trim());
   }
   if (isMissingGitConfigKey(res) || isNonGitRepoError(res)) {
-    return "";
+    return remember("");
   }
   if (options.strict) {
     throw new Error(
@@ -363,6 +407,38 @@ function loadJsonObject(filePath, { isStrict = false } = {}) {
     }
     return {};
   }
+}
+
+const MONITOR_CONFIG_CACHE_LIMIT = 16;
+const monitorConfigCache = new Map();
+
+function fileSignature(filePath) {
+  try {
+    const stat = fs.statSync(filePath, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Read a monitor config once per file version. `recommend` filters many lanes
+ * against the same config, so re-reading and re-parsing it per lane is waste.
+ * Strict reads bypass the cache because callers rely on fresh errors.
+ */
+function loadCachedJsonObject(filePath, { isStrict = false } = {}) {
+  if (!filePath) return {};
+  if (isStrict) return loadJsonObject(filePath, { isStrict });
+  const signature = fileSignature(filePath);
+  if (!signature) return {};
+  const cached = monitorConfigCache.get(filePath);
+  if (cached && cached.signature === signature) return cached.data;
+  const data = loadJsonObject(filePath);
+  monitorConfigCache.set(filePath, { signature, data });
+  if (monitorConfigCache.size > MONITOR_CONFIG_CACHE_LIMIT) {
+    monitorConfigCache.delete(monitorConfigCache.keys().next().value);
+  }
+  return data;
 }
 
 function ruleDisplayName(rule, fallback) {
@@ -1049,7 +1125,7 @@ export function loadConfiguredAccounts(options = {}) {
     }
   } else {
     const cfgPath = resolveMonitorConfigPath(options);
-    const parsed = loadJsonObject(cfgPath, { isStrict });
+    const parsed = loadCachedJsonObject(cfgPath, { isStrict });
     if (isPlainObject(parsed.env)) {
       globalEnv = parsed.env;
     } else if (isPlainObject(options.config?.env)) {

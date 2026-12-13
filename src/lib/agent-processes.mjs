@@ -69,6 +69,29 @@ const INTERNAL_OR_HARNESS_TOKENS = [
 
 const KNOWN_SERVICE_TOKEN_SET = new Set(KNOWN_SERVICE_TOKENS);
 
+function compileTokenMatcher(token) {
+  const escaped = token.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`);
+  return {
+    token,
+    pattern: new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`, "u"),
+  };
+}
+
+const KNOWN_SERVICE_MATCHERS = KNOWN_SERVICE_TOKENS.map(compileTokenMatcher);
+const INTERNAL_OR_HARNESS_MATCHERS = INTERNAL_OR_HARNESS_TOKENS.map(compileTokenMatcher);
+const TOKEN_MATCHER_CACHE = new WeakMap();
+
+function tokenMatchers(tokens) {
+  if (tokens === KNOWN_SERVICE_TOKENS) return KNOWN_SERVICE_MATCHERS;
+  if (tokens === INTERNAL_OR_HARNESS_TOKENS) return INTERNAL_OR_HARNESS_MATCHERS;
+  if (!Array.isArray(tokens)) return [];
+  const cached = TOKEN_MATCHER_CACHE.get(tokens);
+  if (cached) return cached;
+  const compiled = tokens.map(compileTokenMatcher);
+  TOKEN_MATCHER_CACHE.set(tokens, compiled);
+  return compiled;
+}
+
 const SENSITIVE_NAME_RE = /token|secret|password|passwd|api[_-]?key|auth|bearer|credential/iu;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u;
 const MCP_INVOCATION_RE = /(?:^|\s)(?:mcp|--mcp(?:\s|=|$)|mcp-server\b|@modelcontextprotocol\/)/iu;
@@ -105,9 +128,8 @@ export function internalOrHarnessTokens(options = {}) {
 
 function matchTokenInText(text, tokens) {
   const lower = String(text || "").toLowerCase();
-  for (const token of tokens) {
-    const escaped = token.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`);
-    if (new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`, "u").test(lower)) return token;
+  for (const { token, pattern } of tokenMatchers(tokens)) {
+    if (pattern.test(lower)) return token;
   }
   return "";
 }
@@ -456,13 +478,17 @@ function sharedPidAttribution(
     const pid = validPid(member);
     return pid && (memberCounts.get(pid) > 1 || member.sharedProcess === true);
   });
+  const memberDirectoriesById = new Map(
+    members.map((member) => [member, memberDirectories(member)]),
+  );
   const attribution = new Map();
   for (const pid of candidates) {
     const cwd = cwdByPid.get(pid);
     if (typeof cwd !== "string" || !path.isAbsolute(cwd)) continue;
     const matching = [];
     for (const member of members) {
-      for (const root of memberDirectories(member)) {
+      const directories = memberDirectoriesById.get(member) || [];
+      for (const root of directories) {
         if (within(cwd, root)) matching.push({ member, root });
       }
     }
@@ -582,7 +608,7 @@ export function buildAgentProcesses({
   const byMember = new Map(validMembers.map((member) => [member.id, []]));
   for (const [, assignment] of assignments) {
     const row = assignment.row;
-    if (!row || processIsExcluded(row, ignored, internalByPid, tokens)) continue;
+    if (!row) continue;
     const memberProcesses = byMember.get(assignment.memberId);
     if (!memberProcesses) continue;
     memberProcesses.push({

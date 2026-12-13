@@ -2608,3 +2608,38 @@ describe("canonical repo policy parity & monitor adapter", () => {
     ).toBe(false);
   });
 });
+
+describe("monitor config snapshot cache", () => {
+  let tmpDir;
+  let fakeHome;
+
+  beforeEach(() => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ork-policy-cache-test-"));
+    tmpDir = fs.realpathSync(scratch);
+    fakeHome = path.join(tmpDir, "home");
+    fs.mkdirSync(fakeHome, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("reuses an unchanged monitor config and reloads it after a rewrite", () => {
+    const configPath = path.join(tmpDir, "monitor.json");
+    const options = { monitorConfigPath: configPath, homeDir: fakeHome, env: { HOME: fakeHome } };
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ accounts: [{ id: "first", provider: "claude" }] }),
+      "utf8",
+    );
+    expect(loadConfiguredAccounts(options).map((account) => account.id)).toEqual(["first"]);
+    expect(loadConfiguredAccounts(options).map((account) => account.id)).toEqual(["first"]);
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ accounts: [{ id: "second", provider: "claude" }] }),
+      "utf8",
+    );
+    expect(loadConfiguredAccounts(options).map((account) => account.id)).toEqual(["second"]);
+  });
+});
