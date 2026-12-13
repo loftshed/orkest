@@ -532,7 +532,15 @@ def poll(
     s = succession()
     checked = s.parse_time(me.get("handoffCheckedAt"))
     late_due = harness != "claude" and (checked is None or (now() - checked).total_seconds() >= s.HOOK_CHECK_SECONDS)
-    if not early and not late_due:
+    # An early Stop check reads monitor's cached snapshot, which never fetches: the same file answers the
+    # same, so only a refreshed snapshot, or a check older than the periodic one, is worth another monitor run.
+    checked_early = s.parse_time(me.get("earlyCheckedAt"))
+    check_early = early and (
+        checked_early is None
+        or (now() - checked_early).total_seconds() >= s.HOOK_CHECK_SECONDS
+        or s.snapshot_changed_since(checked_early)
+    )
+    if not check_early and not late_due:
         return ""
     if late_due:
         mailbox().annotate(base, me["session"], handoffCheckedAt=stamp(now()))
@@ -540,6 +548,8 @@ def poll(
     view = s.cached_view()
     if view is None:
         return ""
+    if check_early:
+        mailbox().annotate(base, me["session"], earlyCheckedAt=stamp(now()))
     account, _ = s.account_of(harness, acting.get("accountHome"), config, view=view)
     if account is None:
         return ""

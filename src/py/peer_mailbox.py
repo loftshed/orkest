@@ -1620,13 +1620,13 @@ def mark_one(base: Path, session: str, identifier: str) -> bool | None:
         return True
 
 
-def mark_read(base: Path, session: str, ids: list[str]) -> list[str]:
+def mark_read(base: Path, session: str, ids: list[str], *, peer_locked: bool = False) -> list[str]:
     for identifier in ids:
         if not re.fullmatch(MESSAGE_ID, identifier):
             raise MailboxError(f"invalid message id: {identifier!r}")
         if mark_one(base, session, identifier) is None:
             raise MailboxError(f"no message {identifier} in this inbox")
-    clear_surfaced(base, session, ids)
+    clear_surfaced(base, session, ids, peer_locked=peer_locked)
     return list(ids)
 
 
@@ -1677,11 +1677,11 @@ def remember_surfaced(base: Path, session: str, ids: list[str]) -> None:
         write(path, peer)
 
 
-def clear_surfaced(base: Path, session: str, ids: list[str] | None = None) -> None:
+def clear_surfaced(base: Path, session: str, ids: list[str] | None = None, *, peer_locked: bool = False) -> None:
     """Drop surfaced ids on ack, or all of them at a fresh turn boundary."""
     path = peer_path(base, session)
     try:
-        with locked(path):
+        with contextlib.nullcontext() if peer_locked else locked(path):
             peer = load(path)
             if not valid_peer(peer):
                 return

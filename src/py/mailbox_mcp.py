@@ -1241,7 +1241,7 @@ class Server:
                         message = mailbox.load(mailbox.inbox_dir(self.base, me["session"]) / f"{identifier}.json")
                         if not mailbox.valid_message(message) or not mailbox.allowed_message(current, message, scope):
                             raise mailbox.MailboxError("ack ids must belong to this caller and the selected scope")
-                    acknowledged = mailbox.mark_read(self.base, me["session"], list(arguments["ids"]))
+                    acknowledged = mailbox.mark_read(self.base, me["session"], list(arguments["ids"]), peer_locked=True)
             else:
                 acknowledged = mailbox.mark_read(self.base, me["session"], list(arguments["ids"]))
             data = {"acknowledged": acknowledged}

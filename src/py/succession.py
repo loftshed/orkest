@@ -29,6 +29,9 @@ HARNESS_ENGINE = {"claude": "claude", "codex": "codex", "gemini": "agy", "openco
 HARNESS_PROVIDER = {"claude": "claude", "codex": "codex", "gemini": "antigravity"}
 USABLE = ("available", "low")
 EXHAUSTED = ("blocked", "credits")
+# The last assessed pool list with the snapshot and config objects it came from. Identity, not equality:
+# a refreshed view is always assessed again, and a copy is returned so no caller can edit the memo.
+_POOLS_MEMO: tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]] | None = None
 
 
 @functools.cache
@@ -76,11 +79,33 @@ def fresh_view() -> dict[str, Any] | None:
     return module("quota").snapshot()
 
 
+def snapshot_path() -> Path:
+    """monitor's cached view: the file every hook reads, and the only thing a hook can watch for change."""
+    cache = Path(os.environ.get("MONITOR_CACHE_DIR") or Path.home() / ".cache" / "monitor").expanduser()
+    return cache / "snapshot.json"
+
+
+def snapshot_written_at() -> dt.datetime | None:
+    """When monitor last wrote its cached view, or None when it has not written one."""
+    try:
+        return dt.datetime.fromtimestamp(snapshot_path().stat().st_mtime, dt.UTC)
+    except OSError:
+        return None
+
+
+def snapshot_changed_since(checked: Any) -> bool:
+    """Whether monitor wrote its cached view after a hook last read it: the same file answers the same."""
+    moment = parse_time(checked)
+    if moment is None:
+        return True
+    written = snapshot_written_at()
+    return written is None or written > moment
+
+
 def cached_view() -> dict[str, Any] | None:
     """monitor's last view without any network call, for turn hooks; None when nothing is cached yet."""
-    cache = Path(os.environ.get("MONITOR_CACHE_DIR") or Path.home() / ".cache" / "monitor").expanduser()
     command = module("quota").monitor_command()
-    if not command or not (cache / "snapshot.json").is_file():
+    if not command or not snapshot_path().is_file():
         return None  # with no cache, --max-age would still fetch: a hook never waits on the network
     try:
         completed = subprocess.run(
@@ -113,9 +138,21 @@ def _normalize_tags(*values: Any) -> list[str]:
 
 
 def pools(view: dict[str, Any] | None, config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Every pool monitor reports, with its account's provider and context and an assessed status."""
+    """Every pool monitor reports, with its account's provider and context and an assessed status.
+
+    Assessing a lane is not free (windows, spend-to-zero), and choosing a successor asks per peer and per
+    launch model: one snapshot and one config give one answer, so later reads copy the first."""
+    global _POOLS_MEMO
     if not view:
         return []
+    if _POOLS_MEMO is not None and _POOLS_MEMO[0] is view and _POOLS_MEMO[1] is config:
+        return [dict(pool) for pool in _POOLS_MEMO[2]]
+    found = _assess_pools(view, config)
+    _POOLS_MEMO = (view, config, found)
+    return [dict(pool) for pool in found]
+
+
+def _assess_pools(view: dict[str, Any], config: dict[str, Any]) -> list[dict[str, Any]]:
     quota = module("quota")
     configured = {account.get("id"): account for account in config.get("accounts", []) if isinstance(account, dict)}
     accounts = {account["id"]: account for account in view.get("accounts", []) if isinstance(account, dict)}
