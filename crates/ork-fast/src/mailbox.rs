@@ -92,12 +92,15 @@ fn extract_model_str(val: &Value) -> Option<String> {
     }
 }
 
-fn payload_changes_model(payload: &Value, peer: &Value) -> bool {
+/// Whether this invocation's model differs from the peer's, plus the transcript model the
+/// comparison read: the full lifecycle path reads the same tail, so it reuses that value
+/// instead of opening the transcript a second time.
+fn payload_model_observation(payload: &Value, peer: &Value) -> (bool, Option<String>) {
     if payload
         .get("modelSwitch")
         .is_some_and(paths::is_truthy_json)
     {
-        return true;
+        return (true, None);
     }
     for key in [
         "sessionModel",
@@ -108,7 +111,7 @@ fn payload_changes_model(payload: &Value, peer: &Value) -> bool {
         "subagentModel",
     ] {
         if payload.get(key).and_then(extract_model_str).is_some() {
-            return true;
+            return (true, None);
         }
     }
     let peer_model = peer.get("model").and_then(Value::as_str);
@@ -117,15 +120,12 @@ fn payload_changes_model(payload: &Value, peer: &Value) -> bool {
         .or_else(|| payload.get("modelName"))
         .and_then(extract_model_str)
     {
-        if peer_model != Some(m.as_str()) {
-            return true;
-        }
-    } else if let Some(tm) = mailbox_transcript::transcript_model(payload, None)
-        && peer_model != Some(tm.as_str())
-    {
-        return true;
+        return (peer_model != Some(m.as_str()), None);
     }
-    false
+    match mailbox_transcript::transcript_model(payload, None) {
+        Some(tm) => (peer_model != Some(tm.as_str()), Some(tm)),
+        None => (false, None),
+    }
 }
 
 fn update_peer_locked<F>(base: &Path, session: &str, mutate: F) -> bool
@@ -173,6 +173,7 @@ fn try_fast_path_with_probe(
     cwd: &str,
     payload: &Value,
     probe_cache: &mut Option<mailbox_lifecycle::HttpProbeOutcome>,
+    observed_transcript_model: &mut Option<String>,
 ) -> Option<()> {
     if !matches!(event, "Stop" | "PreInvocation") {
         return None;
@@ -245,9 +246,12 @@ fn try_fast_path_with_probe(
         }
     }
 
-    if payload_changes_model(payload, &peer) {
+    // One model observation serves both the fast path and, when it declines, the full path.
+    let (model_changed, transcript_model) = payload_model_observation(payload, &peer);
+    if model_changed {
         return None;
     }
+    *observed_transcript_model = transcript_model;
 
     if event == "Stop" {
         let term_reason = if gemini {
@@ -279,11 +283,11 @@ fn try_fast_path_with_probe(
         return Some(());
     }
 
-    // PreInvocation fast path: non-gemini mid-turn busy session with unchanged roster, model, and HTTP health.
+    // PreInvocation fast path: non-gemini mid-turn busy session with an unchanged roster, model,
+    // and HTTP health. The model observation above already ran once for this invocation.
     if !gemini
         && peer.get("state").and_then(Value::as_str) == Some("busy")
         && peer.get("lastStopReason").is_none_or(Value::is_null)
-        && !payload_changes_model(payload, &peer)
     {
         if daemon_mode == mailbox_lifecycle::DaemonMode::Http
             && (peer.get("httpIdentityAnnounced").and_then(Value::as_bool) != Some(true)
@@ -344,7 +348,7 @@ fn try_fast_path(
     payload: &Value,
 ) -> Option<()> {
     try_fast_path_with_probe(
-        base, harness, gemini, event, session, cwd, payload, &mut None,
+        base, harness, gemini, event, session, cwd, payload, &mut None, &mut None,
     )
 }
 
@@ -597,6 +601,7 @@ fn run_on_base(
     };
 
     let mut http_probe_cache: Option<mailbox_lifecycle::HttpProbeOutcome> = None;
+    let mut fast_path_transcript_model: Option<String> = None;
     if session == native_session
         && !historical_adopted
         && try_fast_path_with_probe(
@@ -608,6 +613,7 @@ fn run_on_base(
             &cwd,
             payload,
             &mut http_probe_cache,
+            &mut fast_path_transcript_model,
         )
         .is_some()
     {
@@ -635,10 +641,13 @@ fn run_on_base(
     let mut runtime_model = mailbox_transcript::clean_model_value(
         payload.get("model").or_else(|| payload.get("modelName")),
     );
-    if runtime_model.is_none()
-        && let Some(ref tf) = transcript_file
-    {
-        runtime_model = mailbox_transcript::transcript_model_from_file(tf);
+    if runtime_model.is_none() {
+        // The fast path already read this same transcript tail for its model check.
+        runtime_model = fast_path_transcript_model.take().or_else(|| {
+            transcript_file
+                .as_ref()
+                .and_then(mailbox_transcript::transcript_model_from_file)
+        });
     }
     let mut runtime_effort_val = identity::runtime_effort(&harness, payload);
     if harness == "codex" && (runtime_model.is_none() || runtime_effort_val.is_none()) {
@@ -1787,6 +1796,7 @@ mod tests {
                 &cwd_str,
                 &json!({}),
                 &mut probe_cache,
+                &mut None,
             )
             .is_none()
         );
@@ -1809,6 +1819,7 @@ mod tests {
                 &cwd_str,
                 &json!({}),
                 &mut probe_cache,
+                &mut None,
             )
             .is_some()
         );
@@ -1831,6 +1842,7 @@ mod tests {
                 &cwd_str,
                 &json!({}),
                 &mut stop_probe,
+                &mut None,
             )
             .is_some()
         );
@@ -1854,6 +1866,7 @@ mod tests {
                 &cwd_str,
                 &json!({}),
                 &mut shared_probe,
+                &mut None,
             )
             .is_none()
         );

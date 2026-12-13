@@ -4673,13 +4673,47 @@ fn clear_os_errno() {
     }
 }
 
+/// One file of the runtime manifest: the folder-relative path that enters the digest, and the
+/// canonical file the digest reads only when the revision cache misses.
+struct RevisionFile {
+    root: usize,
+    rel: PathBuf,
+    rel_str: String,
+    path: PathBuf,
+    row: Value,
+}
+
+/// A manifest entry: the stamp row the cache is keyed by, and the file to read on a miss.
+fn revision_file(
+    folder: &str,
+    rel_sub: &Path,
+    root: usize,
+    path: PathBuf,
+    meta: &fs::Metadata,
+) -> RevisionFile {
+    let rel = PathBuf::from(folder).join(rel_sub);
+    let rel_str = rel.to_string_lossy().into_owned();
+    let mut row = stat_stamp_json(meta);
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert("path".to_string(), Value::String(rel_str.clone()));
+    }
+    RevisionFile {
+        root,
+        rel,
+        rel_str,
+        path,
+        row,
+    }
+}
+
+/// Walk one runtime folder and record every file's stamp, without opening one file.
 fn collect_dir_files_recursive_fd(
-    canon_dir_fd: BorrowedFd<'_>,
     canon_dir: &Path,
     dir_fd: BorrowedFd<'_>,
     rel_dir: &Path,
     folder: &str,
-    entries: &mut Vec<(PathBuf, File, Value)>,
+    root: usize,
+    entries: &mut Vec<RevisionFile>,
     cacheable: &mut bool,
 ) {
     use std::ffi::{CStr, OsStr};
@@ -4735,27 +4769,19 @@ fn collect_dir_files_recursive_fd(
             let link_path = canon_dir.join(&rel_sub);
             match fs::canonicalize(&link_path) {
                 Ok(target_canon) if target_canon.starts_with(canon_dir) => {
-                    let Some(file) =
-                        open_regular_within_canon_dir(canon_dir_fd, canon_dir, &target_canon)
-                    else {
-                        *cacheable = false;
+                    if Path::new(name_os).extension().and_then(|e| e.to_str()) == Some("pyc") {
                         continue;
-                    };
-                    let Ok(meta) = file.metadata() else {
-                        *cacheable = false;
-                        continue;
-                    };
-                    if Path::new(name_os).extension().and_then(|e| e.to_str()) != Some("pyc") {
-                        let rel = PathBuf::from(folder).join(&rel_sub);
-                        let mut row = stat_stamp_json(&meta);
-                        if let Some(obj) = row.as_object_mut() {
-                            obj.insert(
-                                "path".to_string(),
-                                Value::String(rel.to_string_lossy().into_owned()),
-                            );
-                        }
-                        entries.push((rel, file, row));
                     }
+                    // The stamp is the link target's, as Python's `path.stat()` reports it.
+                    let Ok(meta) = fs::metadata(&target_canon) else {
+                        *cacheable = false;
+                        continue;
+                    };
+                    if !meta.file_type().is_file() {
+                        *cacheable = false;
+                        continue;
+                    }
+                    entries.push(revision_file(folder, &rel_sub, root, target_canon, &meta));
                 }
                 _ => {
                     *cacheable = false;
@@ -4785,11 +4811,11 @@ fn collect_dir_files_recursive_fd(
                 continue;
             }
             collect_dir_files_recursive_fd(
-                canon_dir_fd,
                 canon_dir,
                 sub_owned.as_fd(),
                 &rel_sub,
                 folder,
+                root,
                 entries,
                 cacheable,
             );
@@ -4797,19 +4823,8 @@ fn collect_dir_files_recursive_fd(
             if Path::new(name_os).extension().and_then(|e| e.to_str()) == Some("pyc") {
                 continue;
             }
-            let file_fd = unsafe {
-                libc::openat(
-                    dir_fd.as_raw_fd(),
-                    c_name.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
-            if file_fd < 0 {
-                *cacheable = false;
-                continue;
-            }
-            let file = unsafe { File::from_raw_fd(file_fd) };
-            let Ok(meta) = file.metadata() else {
+            let path = canon_dir.join(&rel_sub);
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 *cacheable = false;
                 continue;
             };
@@ -4817,22 +4832,25 @@ fn collect_dir_files_recursive_fd(
                 *cacheable = false;
                 continue;
             }
-            let rel = PathBuf::from(folder).join(&rel_sub);
-            let mut row = stat_stamp_json(&meta);
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert(
-                    "path".to_string(),
-                    Value::String(rel.to_string_lossy().into_owned()),
-                );
-            }
-            entries.push((rel, file, row));
+            entries.push(revision_file(folder, &rel_sub, root, path, &meta));
         } else {
             *cacheable = false;
         }
     }
 }
 
-pub(crate) fn current_runtime_revision(base: &Path) -> Option<String> {
+/// The runtime sources' folder roots and every file's stat stamp, collected without reading a
+/// single source byte: directory entries are classified with `fstatat(..., AT_SYMLINK_NOFOLLOW)`,
+/// so a cache hit never opens the files the digest covers.
+struct RuntimeManifest {
+    roots: Value,
+    files: Value,
+    entries: Vec<RevisionFile>,
+    dirs: Vec<(PathBuf, OwnedFd)>,
+    scripts_canon: PathBuf,
+}
+
+fn runtime_manifest() -> Option<RuntimeManifest> {
     let scripts_dir = paths::scripts_root()?;
     let scripts_canon = fs::canonicalize(&scripts_dir).unwrap_or(scripts_dir);
     let skill = scripts_canon.parent()?;
@@ -4859,9 +4877,9 @@ pub(crate) fn current_runtime_revision(base: &Path) -> Option<String> {
         )
     };
 
-    let mut roots_json = Vec::with_capacity(REVISION_FOLDERS.len());
-    let mut files_meta = Vec::new();
-    let mut file_handles: Vec<(String, File)> = Vec::new();
+    let mut roots = Vec::with_capacity(REVISION_FOLDERS.len());
+    let mut entries = Vec::new();
+    let mut dirs: Vec<(PathBuf, OwnedFd)> = Vec::new();
     let mut cacheable = true;
 
     for &folder in REVISION_FOLDERS {
@@ -4872,53 +4890,70 @@ pub(crate) fn current_runtime_revision(base: &Path) -> Option<String> {
             _ => node_runtime.join(folder),
         };
         if !dir.is_dir() {
-            roots_json.push(json!({"name": folder, "path": Value::Null}));
+            roots.push(json!({"name": folder, "path": Value::Null}));
             continue;
         }
         let canon_dir = fs::canonicalize(&dir).ok()?;
         let Ok(canon_dir_fd) = open_dir_any_uid(&canon_dir) else {
             return None;
         };
-        roots_json.push(json!({"name": folder, "path": canon_dir.to_string_lossy()}));
+        roots.push(json!({"name": folder, "path": canon_dir.to_string_lossy()}));
+        let root = dirs.len();
+        dirs.push((canon_dir.clone(), canon_dir_fd));
+        let dir_fd = &dirs[root].1;
         let mut dir_entries = Vec::new();
         collect_dir_files_recursive_fd(
-            canon_dir_fd.as_fd(),
             &canon_dir,
-            canon_dir_fd.as_fd(),
+            dir_fd.as_fd(),
             Path::new(""),
             folder,
+            root,
             &mut dir_entries,
             &mut cacheable,
         );
-        dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (rel, file, row) in dir_entries {
-            file_handles.push((rel.to_string_lossy().into_owned(), file));
-            files_meta.push(row);
-        }
+        dir_entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+        entries.extend(dir_entries);
     }
 
     if !cacheable {
         return None;
     }
+    let files = Value::Array(entries.iter().map(|e| e.row.clone()).collect());
+    Some(RuntimeManifest {
+        roots: Value::Array(roots),
+        files,
+        entries,
+        dirs,
+        scripts_canon,
+    })
+}
 
-    let scripts_hash = sha256::sha256_hex(scripts_canon.to_string_lossy().as_bytes());
-    let cache_path = identity::daemon_base(base).join(format!("revision-{scripts_hash}.json"));
-    if let Some(raw) = read_private_file_capped(&cache_path, 2 * 1024 * 1024)
-        && let Ok(cached) = serde_json::from_slice::<Value>(&raw)
-        && cached.get("schema").and_then(Value::as_str) == Some(REVISION_CACHE_SCHEMA)
-        && let Some(rev) = cached.get("revision").and_then(Value::as_str)
-        && rev.len() == 16
-        && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && cached.get("roots").and_then(Value::as_array) == Some(&roots_json)
-        && cached.get("files").and_then(Value::as_array) == Some(&files_meta)
-    {
-        return Some(rev.to_string());
+const REVISION_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// The cached revision, only when its schema, roots and file stamps match the walk just made.
+fn read_revision_cache(cache_path: &Path, roots: &Value, files: &Value) -> Option<String> {
+    let raw = read_private_file_capped(cache_path, REVISION_CACHE_MAX_BYTES)?;
+    let cached = serde_json::from_slice::<Value>(&raw).ok()?;
+    if cached.get("schema").and_then(Value::as_str) != Some(REVISION_CACHE_SCHEMA) {
+        return None;
     }
+    let revision = cached.get("revision").and_then(Value::as_str)?;
+    let shaped = revision.len() == 16
+        && revision
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let same_inputs = cached.get("roots") == Some(roots) && cached.get("files") == Some(files);
+    (shaped && same_inputs).then(|| revision.to_string())
+}
 
+/// SHA-256 over each file's folder-relative path and bytes, read in manifest order.
+fn revision_digest(manifest: &RuntimeManifest) -> Option<String> {
     let mut hasher = sha256::Sha256::new();
     let mut buf = [0u8; 8192];
-    for (rel, mut file) in file_handles {
-        hasher.update(rel.as_bytes());
+    for entry in &manifest.entries {
+        let (canon_dir, dir_fd) = manifest.dirs.get(entry.root)?;
+        let mut file = open_regular_within_canon_dir(dir_fd.as_fd(), canon_dir, &entry.path)?;
+        hasher.update(entry.rel_str.as_bytes());
         loop {
             match file.read(&mut buf) {
                 Ok(0) => break,
@@ -4929,8 +4964,91 @@ pub(crate) fn current_runtime_revision(base: &Path) -> Option<String> {
         }
     }
     let digest = hasher.finalize();
-    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    Some(hex)
+    Some(digest.iter().take(8).map(|b| format!("{b:02x}")).collect())
+}
+
+/// Create or confirm the private daemon directory that holds the cache, as Python does.
+fn ensure_private_cache_dir(dir: &Path) -> io::Result<()> {
+    let uid = unsafe { libc::getuid() };
+    let usable =
+        |meta: &fs::Metadata| !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !usable(&meta) {
+                return Err(io::Error::new(ErrorKind::PermissionDenied, "cache dir"));
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) => return Err(e),
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if usable(&meta) => Ok(()),
+        _ => Err(io::Error::new(ErrorKind::PermissionDenied, "cache dir")),
+    }
+}
+
+/// Write the cache as Python does: a private temp file beside it, flushed, then renamed over it.
+fn write_revision_cache(cache_path: &Path, roots: &Value, files: &Value, revision: &str) {
+    let Some(dir) = cache_path.parent() else {
+        return;
+    };
+    if ensure_private_cache_dir(dir).is_err() {
+        return;
+    }
+    let payload = json!({
+        "schema": REVISION_CACHE_SCHEMA,
+        "roots": roots,
+        "files": files,
+        "revision": revision,
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let nonce: String = paths::random_bytes(8)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let temporary = dir.join(format!(".revision-{nonce}"));
+    let Ok(mut file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temporary)
+    else {
+        return;
+    };
+    let written = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temporary, cache_path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+}
+
+pub(crate) fn current_runtime_revision(base: &Path) -> Option<String> {
+    let manifest = runtime_manifest()?;
+    let scripts_hash = sha256::sha256_hex(manifest.scripts_canon.to_string_lossy().as_bytes());
+    let cache_path = identity::daemon_base(base).join(format!("revision-{scripts_hash}.json"));
+    if let Some(revision) = read_revision_cache(&cache_path, &manifest.roots, &manifest.files) {
+        return Some(revision);
+    }
+    let revision = revision_digest(&manifest)?;
+    // Python writes the cache only when a second manifest agrees with the first, so a source
+    // that changed while it was hashed never leaves a stamp that hides the next change.
+    if let Some(post) = runtime_manifest()
+        && post.roots == manifest.roots
+        && post.files == manifest.files
+        && post.scripts_canon == manifest.scripts_canon
+    {
+        write_revision_cache(&cache_path, &post.roots, &post.files, &revision);
+    }
+    Some(revision)
 }
 
 fn remaining_budget(deadline: Instant) -> Option<Duration> {
@@ -5136,8 +5254,13 @@ pub fn probe_http_daemon(base: &Path) -> HttpProbeOutcome {
             .and_then(Value::as_str)
             .is_none_or(|id| !store_ids.iter().any(|s| s == id))
         || health.get("runtimeRevision").and_then(Value::as_str) != Some(live_rev.as_str())
-        || health.get("activeWaits").and_then(Value::as_u64) != Some(0)
     {
+        return HttpProbeOutcome::NeedsFullCheck;
+    }
+    // A daemon serving waits is healthy and busy, not stale: forcing a full check here would
+    // spawn Python on every hook. A legacy daemon that reports no `activeWaits` cannot be told
+    // apart from a stale one, so it keeps the full check.
+    if health.get("activeWaits").and_then(Value::as_u64).is_none() {
         return HttpProbeOutcome::NeedsFullCheck;
     }
 
@@ -5621,6 +5744,49 @@ pub(crate) mod tests {
         scripts
     }
 
+    #[test]
+    fn test_runtime_revision_cache_written_on_a_miss_and_reused_on_a_hit() {
+        let _lock = lock_test_env();
+        let td = TestDir::new("ork-revision-cache");
+        let cache_dir = td.path.join("orchestrate");
+        let base = cache_dir.join("mailbox-v1");
+        fs::create_dir_all(&base).unwrap();
+        let scripts = setup_minimal_scripts_dir(&td.path);
+        let mut env = EnvGuard::new();
+        env.set("ORKEST_SCRIPTS_DIR", &scripts);
+        env.set("ORCHESTRATE_HOME", &cache_dir);
+
+        let first = current_runtime_revision(&base).unwrap();
+        let scripts_canon = fs::canonicalize(&scripts).unwrap();
+        let scripts_hash = sha256::sha256_hex(scripts_canon.to_string_lossy().as_bytes());
+        let cache_path = identity::daemon_base(&base).join(format!("revision-{scripts_hash}.json"));
+        // The miss wrote the same schema the Python daemon reads back.
+        let cached: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(cached["schema"], REVISION_CACHE_SCHEMA);
+        assert_eq!(cached["revision"], first);
+        assert!(cached["files"].as_array().is_some_and(|f| !f.is_empty()));
+
+        // The next call answers from the cache with no source read.
+        assert_eq!(
+            current_runtime_revision(&base).as_deref(),
+            Some(first.as_str())
+        );
+
+        // A changed source stamp invalidates the cache and rewrites it.
+        let daemon = scripts_canon.join("mailbox_daemon.py");
+        let mut text = fs::read_to_string(&daemon).unwrap();
+        text.push_str("# cache invalidation probe\n");
+        fs::write(&daemon, text).unwrap();
+        let second = current_runtime_revision(&base).unwrap();
+        assert_ne!(second, first);
+        let cached: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(cached["revision"], second);
+        assert_eq!(
+            current_runtime_revision(&base).as_deref(),
+            Some(second.as_str())
+        );
+    }
+
     fn spawn_single_http_server(
         response_bytes: Vec<u8>,
         delay: Option<Duration>,
@@ -6075,18 +6241,6 @@ pub(crate) mod tests {
                     override_url: None,
                     store_id: store_id.clone(),
                     rev: "0000000000000000".to_string(),
-                    active_waits: Some(0),
-                },
-            ),
-            (
-                "active_waits_nonzero",
-                NegResp::Json {
-                    status: "200 OK",
-                    pid: 100,
-                    instance: "i1",
-                    override_url: None,
-                    store_id: store_id.clone(),
-                    rev: rev.clone(),
                     active_waits: Some(1),
                 },
             ),
@@ -6211,6 +6365,49 @@ pub(crate) mod tests {
                 probe_http_daemon(&base),
                 HttpProbeOutcome::NeedsFullCheck,
                 "case {label} must fall back"
+            );
+            h.join().unwrap();
+        }
+
+        // A daemon of this exact revision that is serving waits is healthy and busy, not stale:
+        // the hook keeps its current HTTP path instead of spawning Python.
+        for waits in [1, 7] {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let p = l.local_addr().unwrap().port();
+            let u = format!("http://127.0.0.1:{p}/mcp");
+            let body = serde_json::to_string(&json!({
+                "pid": 100,
+                "instance": "i1",
+                "url": u,
+                "storeId": store_id,
+                "runtimeRevision": rev,
+                "activeWaits": waits,
+            }))
+            .unwrap();
+            let resp = http_json_response("200 OK", &body, "");
+            let h = thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(&resp);
+                }
+            });
+            write_private_file(
+                &db.join("state.json"),
+                serde_json::to_string(&json!({
+                    "pid": 100,
+                    "instance": "i1",
+                    "url": u,
+                    "storeId": store_id,
+                    "runtimeRevision": rev,
+                }))
+                .unwrap()
+                .as_bytes(),
+            );
+            assert_eq!(
+                probe_http_daemon(&base),
+                HttpProbeOutcome::CurrentHttp,
+                "activeWaits {waits} must stay current"
             );
             h.join().unwrap();
         }
