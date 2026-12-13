@@ -14,7 +14,7 @@ import {
   Tabs,
   v_flex,
 } from "gpui-base";
-import { div, View } from "gpui-kit";
+import { div, image, svg, View } from "gpui-kit";
 import {
   checking,
   closeOverlay,
@@ -28,28 +28,32 @@ import {
   panes,
   props,
   run,
+  setAgentOrder,
   setBadge,
+  spaces,
   terminalRows,
   terminals,
   theme,
-  watchFolder,
 } from "herdr";
 
 import {
   buildSwarmRows,
   cleanText,
   detectNotificationTransitions,
+  extractPeersFromChiefStatus,
   formatTerminalRows,
+  harnessIconSpec,
   harnessLabel,
+  isRedundantHarnessBadge,
   MODES,
   normalizeQuotaAccounts,
   shortMartianName,
-  statusColorKey,
   statusLabel,
   summarizeCounts,
 } from "./model.js";
 
-const POLL_MS = 4000;
+const POLL_MS = 5000;
+const QUOTA_TTL_MS = 30_000;
 
 function parseJsonSafe(raw) {
   if (typeof raw !== "string" || !raw.trim()) return null;
@@ -70,6 +74,7 @@ function repoBasename(dir) {
 export default class OrkestMod extends View {
   init(initialProps, cx) {
     const startProps = initialProps || props() || {};
+    this.isBare = startProps.bare === true;
     this.mode = MODES.some((m) => m.id === startProps.mode) ? startProps.mode : "swarm";
     this.requestedRoom = typeof startProps.room === "string" ? startProps.room.trim() : "";
     this.overlayId = typeof startProps.overlay === "string" ? startProps.overlay : "";
@@ -85,9 +90,12 @@ export default class OrkestMod extends View {
 
     this.rooms = [];
     this.activeRoomId = this.requestedRoom;
+    this.isRoomManuallyPinned = Boolean(this.requestedRoom);
+    this.lastSpaceId = "";
     this.chiefStatus = null;
     this.peers = [];
     this.quotaAccounts = [];
+    this.quotaFetchedAtMs = 0;
     this.quotaUpdatedAt = "";
     this.selectedId = "";
     this.selectedPeerSession = "";
@@ -100,9 +108,10 @@ export default class OrkestMod extends View {
     this.isSending = false;
     this.lastStatusMap = new Map();
     this.lastBadge = null;
+    this.lastAgentOrderKey = "";
+    this.wasWindowVisible = herdrWindow()?.visible !== false;
     this.isDisposed = false;
-    this.isPolling = false;
-    this.folderWatch = null;
+    this.pollTimer = null;
 
     this.steerInput.on("submit", (_ev, eventCx) => {
       this.sendSteerMessage(eventCx);
@@ -118,8 +127,13 @@ export default class OrkestMod extends View {
     if (checking()) return;
 
     this.startCommandLoop(cx);
-    this.startFolderWatch(cx);
-    this.ensurePolling(cx);
+    /* eslint-disable-next-line unicorn/no-array-method-this-argument -- GPUI Timer.every(ms, callback), not Array#every. */
+    this.pollTimer = cx.timer.every(POLL_MS, (timerCx) => {
+      if (this.isDisposed || herdrWindow()?.visible === false) return;
+      timerCx.spawn(async (asyncCx) => {
+        await this.refreshAll(asyncCx);
+      });
+    });
     cx.spawn(async (asyncCx) => {
       await this.refreshAll(asyncCx);
     });
@@ -127,9 +141,8 @@ export default class OrkestMod extends View {
 
   close() {
     this.isDisposed = true;
-    this.isPolling = false;
-    this.folderWatch?.cancel?.();
-    this.folderWatch = null;
+    this.pollTimer?.cancel?.();
+    this.pollTimer = null;
     this.steerInput?.release?.();
     this.missionInput?.release?.();
     this.peerInput?.release?.();
@@ -177,85 +190,63 @@ export default class OrkestMod extends View {
     });
   }
 
-  startFolderWatch(cx) {
-    cx.spawn(async (asyncCx) => {
-      while (!this.isDisposed) {
-        try {
-          this.folderWatch = watchFolder(this.mailboxRoot);
-          const changed = await this.folderWatch;
-          this.folderWatch = null;
-          if (this.isDisposed) return;
-          if (Array.isArray(changed) && changed.length > 0) {
-            await this.refreshAll(asyncCx);
-          }
-        } catch {
-          this.folderWatch = null;
-          await asyncCx.sleep(POLL_MS * 2);
-        }
-      }
-    });
+  syncAgentOrder(rows) {
+    if (checking()) return;
+    const addresses = [...new Set(rows.map((r) => r.terminal).filter(Boolean))];
+    const orderKey = addresses.join("|");
+    if (orderKey === this.lastAgentOrderKey) return;
+    this.lastAgentOrderKey = orderKey;
+    setAgentOrder(addresses);
   }
 
-  ensurePolling(cx) {
-    if (this.isPolling || this.isDisposed || checking()) return;
-    const win = herdrWindow();
-    if (win && win.visible === false) return;
-    this.isPolling = true;
-    cx.spawn(async (asyncCx) => {
-      while (!this.isDisposed) {
-        await asyncCx.sleep(POLL_MS);
-        if (this.isDisposed) break;
-        const currentWin = herdrWindow();
-        if (currentWin && currentWin.visible === false) {
-          this.isPolling = false;
-          return;
-        }
-        await this.refreshAll(asyncCx);
+  async execOrk(args, timeout = 8000) {
+    const candidates = [`${home()}/.local/bin/ork`, "ork"];
+    for (const bin of candidates) {
+      try {
+        return await exec(bin, args, { timeout });
+      } catch {
+        // Try fallback candidate on PATH if ~/.local/bin/ork is absent.
       }
-      this.isPolling = false;
-    });
+    }
+    return { code: 1, stdout: "", stderr: "ork CLI not found" };
   }
 
   async runOrkJson(args) {
-    try {
-      const result = await exec("ork", args, { timeout: 6000 });
-      if (result.code !== 0) return null;
-      return parseJsonSafe(result.stdout);
-    } catch {
-      return null;
-    }
+    const result = await this.execOrk(args, 7000);
+    if (result.code !== 0) return null;
+    return parseJsonSafe(result.stdout);
   }
 
-  async refreshAll(cx) {
+  async refreshAll(cx, { forceQuota = false } = {}) {
     if (this.isRefreshing || this.isDisposed) return;
     this.isRefreshing = true;
     cx.notify();
     try {
-      const [chiefData, peersData, quotaData] = await Promise.all([
-        this.runOrkJson(["chief", "status", "--json"]),
-        this.runOrkJson(["mailbox", "peers", "--json"]),
-        this.mode === "quota" || this.quotaAccounts.length === 0
-          ? this.runOrkJson(["monitor", "--json"])
-          : Promise.resolve(null),
+      const now = Date.now();
+      const shouldFetchQuota =
+        forceQuota ||
+        this.quotaAccounts.length === 0 ||
+        (this.mode === "quota" && now - this.quotaFetchedAtMs >= QUOTA_TTL_MS);
+
+      const [chiefData, quotaData] = await Promise.all([
+        this.runOrkJson(["chief", "status", "--no-quota", "--json"]),
+        shouldFetchQuota ? this.runOrkJson(["quota", "--json"]) : Promise.resolve(null),
       ]);
 
       if (chiefData && typeof chiefData === "object") {
         this.chiefStatus = chiefData;
         const list = Array.isArray(chiefData.rooms) ? chiefData.rooms : [];
         this.rooms = list;
+        this.peers = extractPeersFromChiefStatus(chiefData);
         if (this.requestedRoom && list.some((r) => r.id === this.requestedRoom)) {
           this.activeRoomId = this.requestedRoom;
         } else if (!this.activeRoomId || list.every((r) => r.id !== this.activeRoomId)) {
           this.activeRoomId = list[0]?.id || "";
         }
       }
-      if (peersData) {
-        if (Array.isArray(peersData.peers)) this.peers = peersData.peers;
-        else if (Array.isArray(peersData)) this.peers = peersData;
-        else this.peers = [];
-      }
       if (quotaData) {
         this.quotaAccounts = normalizeQuotaAccounts(quotaData);
+        this.quotaFetchedAtMs = Date.now();
         this.quotaUpdatedAt = new Date().toLocaleTimeString([], {
           hour: "2-digit",
           minute: "2-digit",
@@ -263,6 +254,7 @@ export default class OrkestMod extends View {
       }
 
       const rows = this.currentSwarmRows();
+      this.syncAgentOrder(rows);
       const { nextMap, notifications } = detectNotificationTransitions(this.lastStatusMap, rows);
       this.lastStatusMap = nextMap;
       for (const note of notifications) {
@@ -292,13 +284,50 @@ export default class OrkestMod extends View {
     }
   }
 
+  activeSpace() {
+    const list = spaces();
+    return Array.isArray(list) ? list.find((s) => s.active) || null : null;
+  }
+
   activeRoom() {
+    const space = this.activeSpace();
+    if (space && space.id !== this.lastSpaceId) {
+      if (this.lastSpaceId) this.isRoomManuallyPinned = false;
+      this.lastSpaceId = space.id;
+    }
+    if (this.isRoomManuallyPinned && this.activeRoomId) {
+      const pinned = this.rooms.find((r) => r.id === this.activeRoomId);
+      if (pinned) return pinned;
+    }
+    const spaceFolder = cleanText(space?.folder || "", 300).replace(/\/+$/u, "");
+    if (spaceFolder) {
+      const matching = this.rooms.find((r) => {
+        const roomCwd = cleanText(r?.cwd || "", 300).replace(/\/+$/u, "");
+        return (
+          roomCwd &&
+          (roomCwd === spaceFolder ||
+            roomCwd.startsWith(`${spaceFolder}/`) ||
+            spaceFolder.startsWith(`${roomCwd}/`))
+        );
+      });
+      if (matching) {
+        this.activeRoomId = matching.id;
+        return matching;
+      }
+      // Active space has no Orkest room of its own: show its live Herdr agents without borrowing another repo's room banner.
+      return null;
+    }
     return this.rooms.find((r) => r.id === this.activeRoomId) || this.rooms[0] || null;
   }
 
   currentSwarmRows() {
+    const space = this.activeSpace();
+    const spaceTabs = Array.isArray(space?.tabs) ? space.tabs.map((tab) => tab.id) : [];
     return buildSwarmRows({
       room: this.activeRoom(),
+      spaceId: space?.id || "",
+      spaceFolder: space?.folder || "",
+      spaceTabIds: spaceTabs,
       terminals: terminals(),
       panes: panes(),
       peers: this.peers,
@@ -373,18 +402,14 @@ export default class OrkestMod extends View {
             this.setBanner(`Sent to ${row.shortName}`, "done");
           } else {
             this.setBanner(`${row.shortName} is busy — queued via mailbox`, "info");
-            if (row.fullName) {
-              await exec("ork", ["mailbox", "send", "--to", row.fullName, "--message", text], {
-                timeout: 8000,
-              });
+            const target = row.session || row.fullName;
+            if (target) {
+              await this.execOrk(["chief", "send", "--to", target, text], 8000);
             }
           }
-        } else if (row.fullName) {
-          const res = await exec(
-            "ork",
-            ["mailbox", "send", "--to", row.fullName, "--message", text],
-            { timeout: 8000 },
-          );
+        } else if (row.session || row.fullName) {
+          const target = row.session || row.fullName;
+          const res = await this.execOrk(["chief", "send", "--to", target, text], 8000);
           this.setBanner(
             res.code === 0 ? `Delivered to ${row.shortName}` : `Couldn't send to ${row.shortName}`,
             res.code === 0 ? "done" : "blocked",
@@ -409,9 +434,8 @@ export default class OrkestMod extends View {
     cx.notify();
     cx.spawn(async (asyncCx) => {
       try {
-        const res = await exec("ork", ["mailbox", "send", "--to", peer.name, "--message", text], {
-          timeout: 8000,
-        });
+        const target = peer.session || peer.name;
+        const res = await this.execOrk(["chief", "send", "--to", target, text], 8000);
         this.setBanner(
           res.code === 0
             ? `Sent to ${shortMartianName(peer.name)}`
@@ -435,9 +459,13 @@ export default class OrkestMod extends View {
     cx.notify();
     cx.spawn(async (asyncCx) => {
       try {
-        const res = await exec("ork", ["chief", "spawn", "--goal", goal, "--interactive"], {
-          timeout: 15_000,
-        });
+        const space = this.activeSpace();
+        const focusedPane = panes().find((p) => p.focused);
+        const targetCwd = space?.folder || focusedPane?.cwd || home();
+        const res = await this.execOrk(
+          ["chief", "spawn", "--cwd", targetCwd, "--goal", goal, "--interactive"],
+          15_000,
+        );
         this.setBanner(
           res.code === 0 ? "Mission spawned" : cleanText(res.stderr || "Spawn failed", 100),
           res.code === 0 ? "done" : "blocked",
@@ -533,24 +561,55 @@ export default class OrkestMod extends View {
   }
 
   renderEmblem(t) {
-    // Minimal 3-dot orbital emblem using semantic theme colors (no emoji, no raw hex).
-    return h_flex()
-      .items_center()
-      .gap("3px")
-      .px("6px")
-      .py("4px")
-      .rounded(999)
-      .bg(t.raised)
-      .border_1()
-      .border_color(t.border)
-      .child(div().w(6).h(6).rounded_full().bg(t.accent))
-      .child(div().w(5).h(5).rounded_full().bg(t.working))
-      .child(div().w(4).h(4).rounded_full().bg(t.done));
+    return svg("mods/orkest/orkest.svg").size(15).flex_none().text_color(t.accent);
   }
 
-  renderQuietButton(id, label, t, onClick, { primary = false, disabled = false } = {}) {
+  renderHarnessIcon(iconPath, tint, size, color) {
+    if (!iconPath) return div().size(size).flex_none();
+    return tint
+      ? svg(iconPath).size(size).flex_none().text_color(color)
+      : image(iconPath).size(size).flex_none();
+  }
+
+  renderStatusIndicator(status, t) {
+    switch (status) {
+      case "working": {
+        return svg("mods/workspace-chrome/spinner.svg")
+          .size(12)
+          .flex_none()
+          .text_color(t.working)
+          .spin(900);
+      }
+      case "blocked": {
+        return div()
+          .flex_none()
+          .px("6px")
+          .h(18)
+          .flex()
+          .items_center()
+          .rounded(5)
+          .bg(`${t.blocked}26`)
+          .text_size(10.5)
+          .font_semibold()
+          .text_color(t.blocked)
+          .child("Needs you");
+      }
+      case "done": {
+        return div().size(7).flex_none().rounded_full().bg(t.done);
+      }
+      default: {
+        return div().size(7).flex_none().rounded_full().bg(t.idle);
+      }
+    }
+  }
+
+  renderQuietButton(id, childContent, t, onClick, { primary = false, disabled = false } = {}) {
     return Button.new(id)
       .disabled(disabled)
+      .flex()
+      .items_center()
+      .justify_center()
+      .gap("4px")
       .px("8px")
       .py("4px")
       .rounded(6)
@@ -566,53 +625,58 @@ export default class OrkestMod extends View {
         cx.stop_propagation();
         onClick(ev, cx);
       })
-      .child(label);
+      .child(childContent);
   }
 
   renderHeader(t, counts) {
+    const rowBg = this.isBare ? t.background : t.chrome;
+    const refreshChild = this.isRefreshing
+      ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.muted).spin(900)
+      : "Refresh";
+
     return v_flex()
       .w_full()
-      .bg(t.chrome)
+      .bg(rowBg)
       .border_b_1()
       .border_color(t.border)
-      .px("12px")
-      .py("10px")
-      .gap("8px")
       .child(
         h_flex()
           .w_full()
+          .h(this.isBare ? 32 : 38)
+          .px(this.isBare ? "14px" : "12px")
           .items_center()
           .justify_between()
           .gap("8px")
           .child(
             h_flex()
               .items_center()
-              .gap("8px")
+              .gap("7px")
               .min_w(0)
               .child(this.renderEmblem(t))
-              .child(div().text_sm().font_weight(600).text_color(t.foreground).child("Orkest"))
+              .child(
+                div()
+                  .text_size(this.isBare ? 12.5 : 13.5)
+                  .font_weight(this.isBare ? 500 : 600)
+                  .text_color(t.foreground)
+                  .child("Orkest"),
+              )
               .child(
                 counts.blocked > 0
-                  ? h_flex()
-                      .items_center()
-                      .gap("4px")
+                  ? div()
+                      .flex_none()
                       .px("6px")
-                      .py("2px")
-                      .rounded_full()
-                      .bg(t.raised)
-                      .border_1()
-                      .border_color(t.blocked)
-                      .child(div().w(6).h(6).rounded_full().bg(t.blocked))
-                      .child(
-                        div()
-                          .text_xs()
-                          .font_weight(600)
-                          .text_color(t.blocked)
-                          .child(`${counts.blocked} waiting`),
-                      )
+                      .h(18)
+                      .flex()
+                      .items_center()
+                      .rounded(5)
+                      .bg(`${t.blocked}26`)
+                      .text_size(10.5)
+                      .font_semibold()
+                      .text_color(t.blocked)
+                      .child(`${counts.blocked} waiting`)
                   : div()
                       .text_xs()
-                      .text_color(t.muted)
+                      .text_color(t.dim)
                       .child(counts.working > 0 ? `${counts.working} active` : "Quiet"),
               ),
           )
@@ -621,68 +685,74 @@ export default class OrkestMod extends View {
               .items_center()
               .gap("4px")
               .child(
-                this.renderQuietButton(
-                  "ork-refresh",
-                  this.isRefreshing ? "…" : "Refresh",
-                  t,
-                  (_e, cx) => {
-                    cx.spawn(async (asyncCx) => {
-                      await this.refreshAll(asyncCx);
-                    });
-                  },
-                ),
+                this.renderQuietButton("ork-refresh", refreshChild, t, (_e, cx) => {
+                  cx.spawn(async (asyncCx) => {
+                    await this.refreshAll(asyncCx, { forceQuota: this.mode === "quota" });
+                  });
+                }),
               )
               .child(
                 this.overlayId
                   ? this.renderQuietButton("ork-close", "Close", t, () => {
                       closeOverlay(this.overlayId);
                     })
-                  : this.renderQuietButton("ork-float", "Float", t, () => {
+                  : this.renderQuietButton("ork-float", "Pop out…", t, () => {
                       this.openFloatingDesk();
                     }),
               ),
           ),
       )
       .child(
-        Tabs.new("orkest-modes")
-          .h_flex()
+        div()
           .w_full()
-          .gap("4px")
-          .p("3px")
-          .rounded(8)
-          .bg(t.canvas)
-          .border_1()
-          .border_color(t.border)
-          .children(
-            MODES.map((mode) => {
-              const isSelected = this.mode === mode.id;
-              return Tab.new(`mode-${mode.id}`)
-                .selected(isSelected)
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .py("4px")
-                .px("8px")
-                .rounded(5)
-                .bg(isSelected ? t.selected : t.canvas)
-                .text_color(isSelected ? t.foreground : t.muted)
-                .text_xs()
-                .font_weight(isSelected ? 600 : 500)
-                .hover((el) => (isSelected ? el : el.bg(t.hover).text_color(t.foreground)))
-                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                .on_click((_ev, cx) => {
-                  cx.stop_propagation();
-                  this.mode = mode.id;
-                  cx.notify();
-                  if (mode.id === "quota" && this.quotaAccounts.length === 0) {
-                    cx.spawn(async (asyncCx) => {
-                      await this.refreshAll(asyncCx);
-                    });
-                  }
-                })
-                .child(mode.label);
-            }),
+          .px(this.isBare ? "10px" : "12px")
+          .pb("8px")
+          .pt(this.isBare ? "2px" : "0px")
+          .child(
+            Tabs.new("orkest-modes")
+              .h_flex()
+              .w_full()
+              .gap("2px")
+              .p("2px")
+              .rounded(7)
+              .bg(t.canvas)
+              .border_1()
+              .border_color(t.border)
+              .children(
+                MODES.map((mode) => {
+                  const isSelected = this.mode === mode.id;
+                  return Tab.new(`mode-${mode.id}`)
+                    .selected(isSelected)
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py("4px")
+                    .px("8px")
+                    .rounded(5)
+                    .bg(isSelected ? t.selected : t.canvas)
+                    .text_color(isSelected ? t.foreground : t.muted)
+                    .text_xs()
+                    .font_weight(isSelected ? 600 : 500)
+                    .hover((el) => (isSelected ? el : el.bg(t.hover).text_color(t.foreground)))
+                    .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                    .on_click((_ev, cx) => {
+                      cx.stop_propagation();
+                      this.mode = mode.id;
+                      cx.notify();
+                      if (
+                        mode.id === "quota" &&
+                        (this.quotaAccounts.length === 0 ||
+                          Date.now() - this.quotaFetchedAtMs >= QUOTA_TTL_MS)
+                      ) {
+                        cx.spawn(async (asyncCx) => {
+                          await this.refreshAll(asyncCx, { forceQuota: true });
+                        });
+                      }
+                    })
+                    .child(mode.label);
+                }),
+              ),
           ),
       );
   }
@@ -690,6 +760,7 @@ export default class OrkestMod extends View {
   renderSwarm(t, rows, counts) {
     const room = this.activeRoom();
     const selected = this.selectedRow(rows);
+    const rowBaseBg = this.isBare ? t.background : t.surface;
 
     return v_flex()
       .flex_1()
@@ -704,7 +775,7 @@ export default class OrkestMod extends View {
               .gap("4px")
               .border_b_1()
               .border_color(t.border)
-              .bg(t.surface)
+              .bg(rowBaseBg)
               .child(
                 h_flex()
                   .w_full()
@@ -734,7 +805,7 @@ export default class OrkestMod extends View {
                   .items_center()
                   .gap("6px")
                   .text_xs()
-                  .text_color(t.muted)
+                  .text_color(t.dim)
                   .child(repoBasename(room.cwd) || "workspace")
                   .child(room.branch ? `· ${room.branch}` : ""),
               )
@@ -783,8 +854,24 @@ export default class OrkestMod extends View {
               .children(
                 rows.map((row) => {
                   const isSelected = selected?.id === row.id;
-                  const dotColor = t[statusColorKey(row.status)] || t.idle;
                   const indent = row.depth > 0 ? `${12 + row.depth * 14}px` : "12px";
+                  const subtitle =
+                    [row.stage, row.task || row.model || row.branch].filter(Boolean).join(" · ") ||
+                    statusLabel(row.status);
+                  let trailingTag = div();
+                  if (row.role) {
+                    trailingTag = div()
+                      .px("5px")
+                      .py("1px")
+                      .rounded(4)
+                      .bg(t.raised)
+                      .text_xs()
+                      .text_color(t.muted)
+                      .whitespace_nowrap()
+                      .child(row.role);
+                  } else if (!isRedundantHarnessBadge(row.shortName, row.harness)) {
+                    trailingTag = div().text_xs().text_color(t.dim).child(row.harness);
+                  }
                   return Button.new(`agent-row-${row.id}`)
                     .w_full()
                     .flex()
@@ -795,7 +882,7 @@ export default class OrkestMod extends View {
                     .py("8px")
                     .border_b_1()
                     .border_color(t.border)
-                    .bg(isSelected ? t.selected : t.surface)
+                    .bg(isSelected ? t.selected : rowBaseBg)
                     .hover((el) => (isSelected ? el : el.bg(t.hover)))
                     .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                     .on_click((_ev, cx) => {
@@ -820,7 +907,14 @@ export default class OrkestMod extends View {
                             .min_w(0)
                             .items_center()
                             .gap("6px")
-                            .child(div().w(7).h(7).flex_shrink_0().rounded_full().bg(dotColor))
+                            .child(
+                              this.renderHarnessIcon(
+                                row.icon,
+                                row.iconTint,
+                                14,
+                                isSelected ? t.foreground : t.muted,
+                              ),
+                            )
                             .child(
                               div()
                                 .text_sm()
@@ -829,47 +923,18 @@ export default class OrkestMod extends View {
                                 .truncate()
                                 .child(row.shortName),
                             )
-                            .child(
-                              div()
-                                .px("5px")
-                                .py("1px")
-                                .rounded(4)
-                                .bg(t.raised)
-                                .text_xs()
-                                .text_color(t.muted)
-                                .whitespace_nowrap()
-                                .child(row.harness),
-                            )
-                            .child(
-                              row.role
-                                ? div()
-                                    .text_xs()
-                                    .text_color(t.dim)
-                                    .whitespace_nowrap()
-                                    .child(row.role)
-                                : div(),
-                            ),
+                            .child(trailingTag),
                         )
-                        .child(
-                          div()
-                            .text_xs()
-                            .text_color(row.status === "blocked" ? t.blocked : t.muted)
-                            .whitespace_nowrap()
-                            .child(statusLabel(row.status)),
-                        ),
+                        .child(this.renderStatusIndicator(row.status, t)),
                     )
                     .child(
                       div()
                         .w_full()
-                        .pl("13px")
+                        .pl("20px")
                         .text_xs()
                         .text_color(t.muted)
                         .truncate()
-                        .child(
-                          [row.stage, row.task || row.model || row.branch]
-                            .filter(Boolean)
-                            .join(" · ") || "Standing by",
-                        ),
+                        .child(subtitle),
                     );
                 }),
               ),
@@ -895,7 +960,7 @@ export default class OrkestMod extends View {
   renderAgentInspector(t, row) {
     return v_flex()
       .w_full()
-      .bg(t.chrome)
+      .bg(this.isBare ? t.surface : t.chrome)
       .border_t_1()
       .border_color(t.border)
       .p("10px")
@@ -914,7 +979,8 @@ export default class OrkestMod extends View {
               .text_xs()
               .font_weight(600)
               .text_color(t.foreground)
-              .child(row.fullName),
+              .tooltip(row.fullName)
+              .child(row.shortName),
           )
           .child(
             h_flex()
@@ -994,16 +1060,21 @@ export default class OrkestMod extends View {
               .px("8px")
               .py("5px")
               .rounded(6)
-              .bg(t.input)
+              .bg(t.canvas)
               .border_1()
-              .border_color(t.border)
+              .border_color(t.input)
               .text_color(t.foreground)
               .text_xs(),
           )
           .child(
             this.renderQuietButton(
               "act-send",
-              this.isSending ? "…" : "Send",
+              this.isSending
+                ? svg("mods/workspace-chrome/spinner.svg")
+                    .size(12)
+                    .text_color(t.solid_foreground)
+                    .spin(900)
+                : "Send",
               t,
               (_e, cx) => {
                 this.sendSteerMessage(cx);
@@ -1016,6 +1087,7 @@ export default class OrkestMod extends View {
 
   renderChief(t) {
     const rooms = this.rooms;
+    const rowBaseBg = this.isBare ? t.background : t.surface;
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -1051,24 +1123,27 @@ export default class OrkestMod extends View {
                   const blocked = Number(room?.counts?.blocked || 0);
                   const working = Number(room?.counts?.working || room?.counts?.running || 0);
                   const done = Number(room?.counts?.done || room?.counts?.completed || 0);
-                  let dotColor = t.idle;
-                  if (blocked > 0) dotColor = t.blocked;
-                  else if (working > 0) dotColor = t.working;
+                  let roomStatus = "idle";
+                  if (blocked > 0) roomStatus = "blocked";
+                  else if (working > 0) roomStatus = "working";
+                  else if (done > 0) roomStatus = "done";
                   return Button.new(`chief-room-${room.id}`)
                     .w_full()
                     .flex()
                     .flex_col()
+                    .items_start()
                     .gap("4px")
                     .px("12px")
                     .py("9px")
                     .border_b_1()
                     .border_color(t.border)
-                    .bg(room.id === this.activeRoomId ? t.selected : t.surface)
+                    .bg(room.id === this.activeRoomId ? t.selected : rowBaseBg)
                     .hover((el) => el.bg(t.hover))
                     .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                     .on_click((_ev, cx) => {
                       cx.stop_propagation();
                       this.activeRoomId = room.id;
+                      this.isRoomManuallyPinned = true;
                       this.mode = "swarm";
                       cx.notify();
                     })
@@ -1084,7 +1159,7 @@ export default class OrkestMod extends View {
                             .min_w(0)
                             .items_center()
                             .gap("6px")
-                            .child(div().w(7).h(7).flex_shrink_0().rounded_full().bg(dotColor))
+                            .child(this.renderStatusIndicator(roomStatus, t))
                             .child(
                               div()
                                 .text_sm()
@@ -1108,12 +1183,19 @@ export default class OrkestMod extends View {
                     )
                     .child(
                       div()
-                        .pl("13px")
+                        .w_full()
+                        .pl("18px")
                         .text_xs()
                         .text_color(t.muted)
                         .truncate()
                         .child(
-                          [repoBasename(room.cwd), room.conductor?.name]
+                          [
+                            repoBasename(room.cwd),
+                            shortMartianName(
+                              room.coordinator?.name || room.conductor?.name || "",
+                              "",
+                            ),
+                          ]
                             .filter(Boolean)
                             .join(" · "),
                         ),
@@ -1126,7 +1208,7 @@ export default class OrkestMod extends View {
           .w_full()
           .p("10px")
           .gap("6px")
-          .bg(t.chrome)
+          .bg(this.isBare ? t.surface : t.chrome)
           .border_t_1()
           .border_color(t.border)
           .child(
@@ -1136,9 +1218,9 @@ export default class OrkestMod extends View {
               .px("8px")
               .py("5px")
               .rounded(6)
-              .bg(t.input)
+              .bg(t.canvas)
               .border_1()
-              .border_color(t.border)
+              .border_color(t.input)
               .text_color(t.foreground)
               .text_xs(),
           )
@@ -1159,6 +1241,7 @@ export default class OrkestMod extends View {
   renderPeers(t) {
     const selectedPeer =
       this.peers.find((p) => p.session === this.selectedPeerSession) || this.peers[0] || null;
+    const rowBaseBg = this.isBare ? t.background : t.surface;
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -1186,16 +1269,18 @@ export default class OrkestMod extends View {
                   const isSelected = selectedPeer?.session === peer.session;
                   const isBusy = peer.state === "busy";
                   const fullName = cleanText(peer.name || peer.session, 120);
+                  const iconSpec = harnessIconSpec(peer.harness);
                   return Button.new(`peer-${peer.session}`)
                     .w_full()
                     .flex()
                     .flex_col()
+                    .items_start()
                     .gap("3px")
                     .px("12px")
                     .py("8px")
                     .border_b_1()
                     .border_color(t.border)
-                    .bg(isSelected ? t.selected : t.surface)
+                    .bg(isSelected ? t.selected : rowBaseBg)
                     .hover((el) => (isSelected ? el : el.bg(t.hover)))
                     .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                     .on_click((_ev, cx) => {
@@ -1216,12 +1301,12 @@ export default class OrkestMod extends View {
                             .items_center()
                             .gap("6px")
                             .child(
-                              div()
-                                .w(7)
-                                .h(7)
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(isBusy ? t.working : t.idle),
+                              this.renderHarnessIcon(
+                                iconSpec.icon,
+                                iconSpec.tint,
+                                14,
+                                isSelected ? t.foreground : t.muted,
+                              ),
                             )
                             .child(
                               div()
@@ -1232,15 +1317,9 @@ export default class OrkestMod extends View {
                                 .child(shortMartianName(fullName)),
                             )
                             .child(
-                              div()
-                                .px("5px")
-                                .py("1px")
-                                .rounded(4)
-                                .bg(t.raised)
-                                .text_xs()
-                                .text_color(t.muted)
-                                .child(harnessLabel(peer.harness)),
-                            ),
+                              div().text_xs().text_color(t.dim).child(harnessLabel(peer.harness)),
+                            )
+                            .child(this.renderStatusIndicator(isBusy ? "working" : "idle", t)),
                         )
                         .child(
                           h_flex()
@@ -1273,7 +1352,8 @@ export default class OrkestMod extends View {
                     )
                     .child(
                       div()
-                        .pl("13px")
+                        .w_full()
+                        .pl("20px")
                         .text_xs()
                         .text_color(t.muted)
                         .truncate()
@@ -1288,7 +1368,7 @@ export default class OrkestMod extends View {
               .w_full()
               .p("10px")
               .gap("6px")
-              .bg(t.chrome)
+              .bg(this.isBare ? t.surface : t.chrome)
               .border_t_1()
               .border_color(t.border)
               .child(
@@ -1298,9 +1378,9 @@ export default class OrkestMod extends View {
                   .px("8px")
                   .py("5px")
                   .rounded(6)
-                  .bg(t.input)
+                  .bg(t.canvas)
                   .border_1()
-                  .border_color(t.border)
+                  .border_color(t.input)
                   .text_color(t.foreground)
                   .text_xs(),
               )
@@ -1319,13 +1399,19 @@ export default class OrkestMod extends View {
       );
   }
 
-  renderQuotaBar(id, label, percent, reset, t) {
-    const pct = percent === null ? 0 : percent;
+  renderQuotaBar(id, label, percent, reset, isRemaining, t) {
+    if (percent === null) return div();
     let fillColor = t.accent;
-    if (pct >= 85) fillColor = t.blocked;
-    else if (pct >= 60) fillColor = t.working;
-    let valueLabel = "—";
-    if (percent !== null) valueLabel = reset ? `${percent}% · resets ${reset}` : `${percent}%`;
+    if (isRemaining) {
+      if (percent <= 15) fillColor = t.blocked;
+      else if (percent <= 35) fillColor = t.working;
+    } else if (percent >= 85) {
+      fillColor = t.blocked;
+    } else if (percent >= 60) {
+      fillColor = t.working;
+    }
+    const suffix = isRemaining ? " left" : " used";
+    const valueLabel = reset ? `${percent}%${suffix} · resets ${reset}` : `${percent}%${suffix}`;
     return v_flex()
       .w_full()
       .gap("3px")
@@ -1340,7 +1426,7 @@ export default class OrkestMod extends View {
       )
       .child(
         Progress.new(id)
-          .value(pct)
+          .value(percent)
           .w_full()
           .child(
             ProgressTrack.new()
@@ -1349,7 +1435,9 @@ export default class OrkestMod extends View {
               .rounded_full()
               .bg(t.canvas)
               .overflow_hidden()
-              .child(ProgressIndicator.new().h_full().w(`${pct}%`).rounded_full().bg(fillColor)),
+              .child(
+                ProgressIndicator.new().h_full().w(`${percent}%`).rounded_full().bg(fillColor),
+              ),
           ),
       );
   }
@@ -1378,10 +1466,7 @@ export default class OrkestMod extends View {
                     .child("No quota readings cached"),
                 )
                 .child(
-                  div()
-                    .text_xs()
-                    .text_color(t.muted)
-                    .child("Click Refresh to query `ork monitor`."),
+                  div().text_xs().text_color(t.muted).child("Click Refresh to query `ork quota`."),
                 ),
             ]
           : this.quotaAccounts.map((acc) =>
@@ -1409,7 +1494,9 @@ export default class OrkestMod extends View {
                             .text_color(t.foreground)
                             .child(acc.label),
                         )
-                        .child(div().text_xs().text_color(t.muted).child(acc.provider)),
+                        .when(!isRedundantHarnessBadge(acc.label, acc.provider), (el) =>
+                          el.child(div().text_xs().text_color(t.muted).child(acc.provider)),
+                        ),
                     )
                     .child(
                       acc.expiringSoon
@@ -1425,21 +1512,41 @@ export default class OrkestMod extends View {
                     ),
                 )
                 .child(
-                  this.renderQuotaBar(`q5-${acc.id}`, "5h window", acc.fiveHour, acc.fiveReset, t),
+                  this.renderQuotaBar(
+                    `q5-${acc.id}`,
+                    "5h window",
+                    acc.fiveHour,
+                    acc.fiveReset,
+                    Boolean(acc.isRemaining),
+                    t,
+                  ),
                 )
                 .child(
-                  this.renderQuotaBar(`q7-${acc.id}`, "7d window", acc.weekly, acc.weekReset, t),
+                  this.renderQuotaBar(
+                    `q7-${acc.id}`,
+                    "7d window",
+                    acc.weekly,
+                    acc.weekReset,
+                    Boolean(acc.isRemaining),
+                    t,
+                  ),
                 ),
             ),
       );
   }
 
   render(cx) {
-    // Restart polling if the window became visible again after hiding.
-    if (!checking()) this.ensurePolling(cx);
+    const isWindowVisible = herdrWindow()?.visible !== false;
+    if (!checking() && isWindowVisible && !this.wasWindowVisible) {
+      cx.spawn(async (asyncCx) => {
+        await this.refreshAll(asyncCx);
+      });
+    }
+    this.wasWindowVisible = isWindowVisible;
 
     const t = theme();
     const rows = this.currentSwarmRows();
+    this.syncAgentOrder(rows);
     const counts = summarizeCounts(rows);
 
     let body;
@@ -1462,8 +1569,11 @@ export default class OrkestMod extends View {
     }
 
     return v_flex()
+      .id("orkest")
       .size_full()
-      .bg(t.surface)
+      .min_h(0)
+      .overflow_hidden()
+      .bg(this.isBare ? t.background : t.surface)
       .text_color(t.foreground)
       .track_focus(this.focusHandle)
       .on_key_down((ev, keyCx) => {

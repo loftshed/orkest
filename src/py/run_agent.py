@@ -1704,6 +1704,8 @@ def finish_run(
             completion_hook=completion_hook,
             extra=extra_event_fields,
         )
+    with contextlib.suppress(Exception):
+        (result_path.parent / ".hc-mirror-stop").write_text("done\n", encoding="utf-8")
     print_summary(result, result_path)
     return int(result["exit_code"])
 
@@ -2455,11 +2457,13 @@ def doctor_main(argv: list[str] | None = None) -> int:
     hc_bin = hc_ctx.resolve_hc_cli()
     app_bin = hc_ctx.resolve_app_cli()
     mod_main = hc_ctx.app_home() / "mods" / "orkest" / "main.js"
+    layout_json = hc_ctx.app_home() / "layouts" / "orkest.json"
     herdr_desktop = {
         "herdr_core_bin": hc_bin,
         "herdr_app_bin": app_bin,
         "herdr_app_running": hc_ctx.is_app_running(),
         "orkest_mod_installed": mod_main.is_file(),
+        "orkest_layout_installed": layout_json.is_file(),
         "orkest_mod_path": str(mod_main.parent),
         "active_terminal": hc_ctx.terminal_id(os.environ.get("HC_TERMINAL_ID")) or None,
     }
@@ -2503,10 +2507,12 @@ def doctor_main(argv: list[str] | None = None) -> int:
         print(f"  mailbox {harness}: {summary}")
     if herdr_desktop["herdr_core_bin"] or herdr_desktop["herdr_app_bin"]:
         mod_state = "installed" if herdr_desktop["orkest_mod_installed"] else "not installed"
+        layout_state = "installed" if herdr_desktop["orkest_layout_installed"] else "not installed"
         app_state = "running" if herdr_desktop["herdr_app_running"] else "not running"
         print(
             f"  herdr-desktop: core={herdr_desktop['herdr_core_bin'] or 'missing'}, "
-            f"app={herdr_desktop['herdr_app_bin'] or 'missing'} ({app_state}), orkest mod={mod_state}"
+            f"app={herdr_desktop['herdr_app_bin'] or 'missing'} ({app_state}), "
+            f"orkest mod={mod_state}, layout={layout_state}"
         )
     migration = report["path_migration"]
     if migration["total"]:
@@ -3296,6 +3302,16 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
     remaining = deadline_remaining(args.deadline)
     if remaining is not None and remaining <= 0:
         raise RunnerError("task deadline expired before executor dispatch", 28)
+    hc_worker_mirror = bundled_module("herdr_core_worker_view").start_worker_mirror(
+        engine=args.engine,
+        model=model,
+        cwd=executor_cwd,
+        out_dir=out_dir,
+        mailbox_info=mailbox_info,
+        task_summary=str((task_spec or {}).get("title") or (task_spec or {}).get("summary") or ""),
+    )
+    if isinstance(hc_worker_mirror, dict) and hc_worker_mirror.get("terminalId"):
+        base_result["hc_worker_terminal"] = hc_worker_mirror["terminalId"]
     usage_module = bundled_module("usage")
     usage_baseline = (previous_result or {}).get("usage", {}).get("cumulative")
     usage_baseline_cost = None

@@ -1,31 +1,64 @@
 {
   "name": "Orkest",
   "about": "Orkest swarm coordinator, Chief overview, live peers, and quota monitor",
+  "place": "none",
   "focusable": true,
   "overlay": {
-    "width": 520,
-    "height": 660
+    "width": 480,
+    "height": 640
   },
   "palette": [
     {
-      "name": "Orkest: Swarm View",
-      "command": "orkest.swarm"
+      "title": "Orkest: Open Swarm Panel",
+      "command": "pane.split",
+      "args": {
+        "direction": "right",
+        "mod": "orkest",
+        "props": {
+          "mode": "swarm"
+        }
+      },
+      "words": "swarm horde agents room coordinator"
     },
     {
-      "name": "Orkest: Chief Overview",
-      "command": "orkest.chief"
+      "title": "Orkest: Chief Overview Tab",
+      "command": "tab.new",
+      "args": {
+        "name": "Orkest Chief",
+        "mod": "orkest",
+        "props": {
+          "mode": "chief"
+        }
+      },
+      "words": "chief master rooms overview"
     },
     {
-      "name": "Orkest: Live Peers",
-      "command": "orkest.peers"
+      "title": "Orkest: Floating Desk",
+      "command": "mod.open",
+      "args": {
+        "name": "orkest"
+      },
+      "words": "peers mailbox overlay desk window"
     },
     {
-      "name": "Orkest: Quota Monitor",
-      "command": "orkest.quota"
+      "title": "Orkest: Quota Monitor",
+      "command": "pane.split",
+      "args": {
+        "direction": "right",
+        "mod": "orkest",
+        "props": {
+          "mode": "quota"
+        }
+      },
+      "words": "quota monitor usage limits"
     },
     {
-      "name": "Orkest: Floating Desk Window",
-      "command": "orkest.window"
+      "title": "Orkest: Switch to Orkest Layout",
+      "command": "layout.switch",
+      "args": {
+        "name": "orkest"
+      },
+      "words": "layout workspace dock sidebar"
     }
   ]
 }

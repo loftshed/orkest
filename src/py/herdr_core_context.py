@@ -174,9 +174,13 @@ def run_hc(
     exe = binary or resolve_hc_cli(env)
     if not exe:
         return False, None, "herdr-core CLI not found"
-    command = [exe, *args]
-    if expect_json and "--json" not in args:
-        command.append("--json")
+    arg_list = list(args)
+    if expect_json and "--json" not in arg_list:
+        if "--" in arg_list:
+            arg_list.insert(arg_list.index("--"), "--json")
+        else:
+            arg_list.append("--json")
+    command = [exe, *arg_list]
     try:
         completed = subprocess.run(
             command,
@@ -393,6 +397,16 @@ def app_ls(
 ) -> Any:
     ok, payload, _ = run_app(["ls"], binary=binary, env=env, timeout=timeout, expect_json=True)
     return payload if ok else None
+
+
+def app_status(
+    *,
+    binary: str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    ok, payload, _ = run_app(["status"], binary=binary, env=env, timeout=timeout, expect_json=True)
+    return payload if ok and isinstance(payload, dict) else None
 
 
 def app_do(

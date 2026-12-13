@@ -6,7 +6,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { focusAgentPane } from "../../../src/bin/horde-tui.mjs";
 import { createAgentPreview } from "../../../src/lib/agent-preview.mjs";
 import { chiefPaneTarget } from "../../../src/lib/chief-view.mjs";
-import { launchSiblingPane, selectInteractiveBackend } from "../../../src/lib/chief.mjs";
+import {
+  interactivePreviewArgv,
+  launchSiblingPane,
+  selectInteractiveBackend,
+} from "../../../src/lib/chief.mjs";
 import { createCompanionDismissMonitor } from "../../../src/lib/companion-dismiss.mjs";
 import { HC_VIEW_SCHEMA } from "../../../src/lib/herdr-core-context.mjs";
 import { macosHudTarget } from "../../../src/lib/macos-hud.mjs";
@@ -144,6 +148,60 @@ describe("herdr-core Slice 4 integrations", () => {
       "--json",
       "--",
       "/tmp/launch.sh",
+    ]);
+  });
+
+  it("opens Chief interactive missions as named background tabs and sibling handoffs via pane.split in Herdr Desktop", () => {
+    writeFileSync(path.join(root, "herdr-app.sock"), "");
+    const env = {
+      HC_TERMINAL_ID: "t1",
+      HC_TERMINAL_SOCKET: "/tmp/core.sock",
+      HC_SESSION: "dev",
+      HERDR_CORE_BIN: "/bin/sh",
+      HERDR_APP_BIN: "/bin/sh",
+      HERDR_APP_HOME: root,
+    };
+    const selection = selectInteractiveBackend(env);
+    expect(selection.backend).toBe("herdr-core");
+    expect(selection.appCli).toBe("/bin/sh");
+
+    const preview = interactivePreviewArgv(selection, {
+      workspace: "/tmp/work",
+      launcher: "/tmp/mission.sh",
+      tabName: "Fix Auth",
+    });
+    expect(preview).toEqual([
+      "/bin/sh",
+      "do",
+      "tab.new",
+      JSON.stringify({
+        name: "Fix Auth",
+        folder: "/tmp/work",
+        argv: ["/tmp/mission.sh"],
+        focus: false,
+      }),
+    ]);
+
+    const calls = [];
+    const fakeSyncExec = (bin, args) => {
+      calls.push([bin, args]);
+      if (args[0] === "get") return JSON.stringify({ state: "live" });
+      return JSON.stringify({ pane: "p22", terminal: "t22" });
+    };
+    const sibling = launchSiblingPane({
+      workspace: "/tmp/work",
+      launcher: "/tmp/handoff.sh",
+      env,
+      exec: fakeSyncExec,
+    });
+    expect(sibling).toMatchObject({
+      backend: "herdr-core",
+      hcTerminalId: "t22",
+      paneId: "p22",
+    });
+    expect(calls[1]).toEqual([
+      "/bin/sh",
+      ["do", "pane.split", JSON.stringify({ direction: "right", argv: ["/tmp/handoff.sh"] })],
     ]);
   });
 });

@@ -2,11 +2,16 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildSwarmRows,
+  cleanTerminalTaskTitle,
   detectNotificationTransitions,
+  extractPeersFromChiefStatus,
   formatResetCountdown,
   formatTerminalRows,
+  harnessIconSpec,
   harnessLabel,
+  isRedundantHarnessBadge,
   normalizeQuotaAccounts,
+  normalizeStatus,
   shortMartianName,
   summarizeCounts,
 } from "../../../adapters/herdr-app/mods/orkest/model.js";
@@ -170,5 +175,83 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       ],
     });
     expect(lines).toEqual(["hi"]);
+    expect(normalizeStatus({ app: "antigravity", state: "working" }, "")).toBe("working");
+    expect(harnessIconSpec("claude")).toEqual({ icon: "icons/claude.svg", tint: true });
+    expect(harnessIconSpec("gemini")).toEqual({ icon: "icons/antigravity.svg", tint: false });
+    expect(isRedundantHarnessBadge("Codex", "Codex")).toBe(true);
+    expect(isRedundantHarnessBadge("Antigravity", "Agy")).toBe(true);
+    expect(isRedundantHarnessBadge("flopoz", "Agy")).toBe(false);
+    expect(
+      cleanTerminalTaskTitle("Geneyus — Search | 01a266bb-30ac-7cc3...", "/tmp/geneyus", "main"),
+    ).toBe("Geneyus — Search");
+    expect(cleanTerminalTaskTitle("user@host:/tmp/geneyus", "/tmp/geneyus", "main")).toBe(
+      "geneyus · main",
+    );
+
+    const monitorSnapshot = normalizeQuotaAccounts(
+      {
+        schema: "monitor.snapshot.v1",
+        accounts: [{ id: "claude", label: "Claude", provider: "claude" }],
+        sections: [
+          {
+            windowMins: 300,
+            label: "5h",
+            entries: [{ accountId: "claude", pool: "all", pct: 84.4, resetsAt: null }],
+          },
+          {
+            windowMins: 10_080,
+            label: "wk",
+            entries: [
+              {
+                accountId: "claude",
+                pool: "all",
+                pct: 12.1,
+                expiring: true,
+                resetsAt: new Date(now + 180 * 60_000).toISOString(),
+              },
+            ],
+          },
+        ],
+      },
+      now,
+    );
+    expect(monitorSnapshot[0]).toMatchObject({
+      label: "Claude",
+      fiveHour: 84,
+      weekly: 12,
+      weekReset: "3h",
+      expiringSoon: true,
+      isRemaining: true,
+    });
+
+    const peers = extractPeersFromChiefStatus({
+      rooms: [
+        {
+          id: "r1",
+          title: "Ship Desktop",
+          repo: { name: "orkest" },
+          stage: "working",
+          coordinator: {
+            session: "s-coord",
+            name: "frekek-agy-orkest-01",
+            engine: "agy",
+            status: "working",
+          },
+        },
+      ],
+      standalone: [
+        {
+          session: "s-peer",
+          name: "flopoz-agy-orkest-86",
+          engine: "agy",
+          status: "idle",
+          repo: { name: "orkest" },
+          task: "Audit UI",
+        },
+      ],
+    });
+    expect(peers).toHaveLength(2);
+    expect(peers[0]).toMatchObject({ session: "s-coord", state: "busy", role: "Coordinator" });
+    expect(peers[1]).toMatchObject({ session: "s-peer", state: "idle" });
   });
 });

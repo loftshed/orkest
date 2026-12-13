@@ -3413,8 +3413,11 @@ function interactiveLauncher({
   ].join("\n");
 }
 
-/** The argv a backend would run for the split and launch, shown by dry-run without running it. */
-function interactivePreviewArgv(selection, { workspace, launcher }) {
+/** The argv a backend would run for the split/tab and launch, shown by dry-run without running it. */
+export function interactivePreviewArgv(
+  selection,
+  { workspace, launcher, tabName = "", sibling = false },
+) {
   if (selection.backend === "herdr")
     return [
       "herdr",
@@ -3429,11 +3432,24 @@ function interactivePreviewArgv(selection, { workspace, launcher }) {
     ];
   if (selection.backend === "herdr-core") {
     if (selection.appCli) {
+      if (sibling) {
+        return [
+          selection.appCli,
+          "do",
+          "pane.split",
+          JSON.stringify({ direction: "right", argv: [launcher] }),
+        ];
+      }
       return [
         selection.appCli,
         "do",
-        "pane.split",
-        JSON.stringify({ direction: "right", folder: workspace, argv: [launcher] }),
+        "tab.new",
+        JSON.stringify({
+          ...(tabName && { name: tabName }),
+          folder: workspace,
+          argv: [launcher],
+          focus: false,
+        }),
       ];
     }
     return [selection.cli, "run", "--bg", "--keep", "--cwd", workspace, "--json", "--", launcher];
@@ -3470,7 +3486,10 @@ function interactivePreviewArgv(selection, { workspace, launcher }) {
  * Splits the caller's pane (or tab/terminal) and starts the launcher there. Returns the persisted
  * identity; never retries a launch, since a timed-out split may already have opened a pane.
  */
-function launchInteractive(selection, { workspace, launcher, exec, env, sibling = false }) {
+function launchInteractive(
+  selection,
+  { workspace, launcher, exec, env, sibling = false, tabName = "" },
+) {
   if (selection.backend === "herdr") {
     const split = JSON.parse(
       exec(
@@ -3487,15 +3506,19 @@ function launchInteractive(selection, { workspace, launcher, exec, env, sibling 
   }
   if (selection.backend === "herdr-core") {
     if (selection.appCli) {
-      const stdout = exec(
-        selection.appCli,
-        [
-          "do",
-          "pane.split",
-          JSON.stringify({ direction: "right", folder: workspace, argv: [launcher] }),
-        ],
-        { env },
-      );
+      const commandArgs = sibling
+        ? ["do", "pane.split", JSON.stringify({ direction: "right", argv: [launcher] })]
+        : [
+            "do",
+            "tab.new",
+            JSON.stringify({
+              ...(tabName && { name: tabName }),
+              folder: workspace,
+              argv: [launcher],
+              focus: false,
+            }),
+          ];
+      const stdout = exec(selection.appCli, commandArgs, { env });
       let parsed;
       try {
         parsed = JSON.parse(stdout || "{}");
@@ -3505,10 +3528,13 @@ function launchInteractive(selection, { workspace, launcher, exec, env, sibling 
       const tid = hcTerminalId(
         parsed?.terminal || parsed?.terminal_id || parsed?.pane?.terminal || parsed?.address,
       );
-      const pid = parsed?.pane_id || parsed?.paneId || parsed?.id || parsed?.pane?.id;
+      const pid =
+        parsed?.pane || parsed?.pane_id || parsed?.paneId || parsed?.id || parsed?.pane?.id;
+      const tabId = typeof parsed?.tab === "string" && parsed.tab ? parsed.tab : "";
       return {
         ...(tid && { hcTerminalId: tid }),
         ...(typeof pid === "string" && pid && { paneId: pid }),
+        ...(tabId && { hcTabId: tabId }),
         hcSocket: selection.context.socket,
         hcSession: selection.context.session,
       };
@@ -3893,6 +3919,7 @@ export async function chiefSpawn({
       ? interactivePreviewArgv(selection, {
           workspace: plannedWorkspace,
           launcher: interactiveLauncherPath,
+          tabName: missionTitle || roomId,
         })
       : command,
     ...(dryRun && { brief }),
@@ -3991,6 +4018,7 @@ export async function chiefSpawn({
         launcher: interactiveLauncherPath,
         exec: interactiveExec,
         env,
+        tabName: missionTitle || roomId,
       });
     } catch (error) {
       const message = oneLine(error.message, 400);

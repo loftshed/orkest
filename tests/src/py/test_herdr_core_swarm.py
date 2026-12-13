@@ -84,6 +84,24 @@ class TestHerdrCoreWake(unittest.TestCase):
         self.assertIsNone(res)
         tmux_srv.assert_not_called()
 
+    def test_wake_hc_terminal_handles_object_status_from_hc_get(self) -> None:
+        target = {
+            "session": "s1-obj",
+            "harness": "codex",
+            "state": "idle",
+            "hcTerminalId": "t4",
+            "hcBinary": "/usr/bin/herdr-core",
+        }
+        with mock.patch.object(
+            herdr_core_context,
+            "hc_get",
+            return_value={"state": "live", "status": {"app": "codex", "state": "working"}},
+        ):
+            res = mailbox_wake.wake_terminal_pane(self.base, target, {"id": "msg-obj"})
+        assert res is not None
+        self.assertEqual(res["status"], "unavailable")
+        self.assertEqual(res["phase"], "pre_submit")
+
     def test_kiro_health_skips_tmux_when_hc_bound(self) -> None:
         peer = {
             "session": "kiro-1",
@@ -140,6 +158,7 @@ class TestHerdrCoreSwarmToggle(unittest.TestCase):
 
         with (
             mock.patch.object(herdr_core_context, "resolve_app_cli", return_value="/usr/bin/herdr-app"),
+            mock.patch.object(herdr_core_context, "app_status", return_value={"layout": "main"}),
             mock.patch.object(herdr_core_context, "app_ls", side_effect=lambda **_kw: {"panes": list(live_state)}),
             mock.patch.object(herdr_core_context, "app_do", side_effect=fake_app_do),
         ):
@@ -169,6 +188,49 @@ class TestHerdrCoreSwarmToggle(unittest.TestCase):
                 "open", base=self.base, room="room-demo", respect_closed=True, env=self.env
             )
             self.assertEqual(skipped["status"], "already_closed")
+
+    def test_toggle_uses_native_panel_dock_when_orkest_layout_is_active(self) -> None:
+        mod_file = self.app_home / "mods" / "orkest" / "main.js"
+        mod_file.parent.mkdir(parents=True, exist_ok=True)
+        mod_file.write_text("export default class Orkest {}\n", encoding="utf-8")
+        layout_file = self.app_home / "layouts" / "orkest.json"
+        layout_file.parent.mkdir(parents=True, exist_ok=True)
+        layout_file.write_text(
+            '{"id":"root","type":"row","children":[{"id":"panel","type":"column","hidden":true,'
+            '"children":[{"id":"panel-body","type":"stack","active":"orkest",'
+            '"children":[{"id":"orkest","type":"block","content":{"mod":"orkest"}}]}]}]}\n',
+            encoding="utf-8",
+        )
+
+        app_calls: list[tuple[str, dict]] = []
+
+        def fake_app_do(command: str, params=None, **_kwargs):
+            app_calls.append((command, dict(params or {})))
+            return True, {}, ""
+
+        with (
+            mock.patch.object(herdr_core_context, "resolve_app_cli", return_value="/usr/bin/herdr-app"),
+            mock.patch.object(herdr_core_context, "app_status", return_value={"layout": "orkest"}),
+            mock.patch.object(
+                herdr_core_context, "app_ls", return_value={"panes": [{"id": "p-src", "terminal": "t1"}]}
+            ),
+            mock.patch.object(herdr_core_context, "app_do", side_effect=fake_app_do),
+        ):
+            opened = herdr_core_swarm.toggle("toggle", base=self.base, room="room-demo", env=self.env)
+            self.assertEqual(opened["status"], "opened")
+            self.assertEqual(opened["method"], "herdr-app-dock")
+            self.assertEqual(opened["pane"], "panel:orkest")
+            self.assertEqual(
+                app_calls[:2],
+                [
+                    ("layout.select", {"stack": "panel-body", "child": "orkest"}),
+                    ("layout.show", {"id": "panel"}),
+                ],
+            )
+            closed = herdr_core_swarm.toggle("toggle", base=self.base, room="room-demo", env=self.env)
+            self.assertEqual(closed["status"], "closed")
+            self.assertEqual(closed["method"], "herdr-app-dock")
+            self.assertEqual(app_calls[-1], ("layout.hide", {"id": "panel"}))
 
     def test_toggle_falls_back_to_tui_split_when_mod_not_installed(self) -> None:
         captured: list[tuple[str, dict]] = []

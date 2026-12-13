@@ -540,7 +540,8 @@ def wake_hc_terminal(target: dict[str, Any], prompt_text: str) -> dict[str, Any]
         return None
     if info.get("alive") is False:
         return None
-    status = str(info.get("status") or "").lower()
+    raw_status = info.get("status")
+    status = str(raw_status.get("state") if isinstance(raw_status, dict) else raw_status or "").lower()
     if status in {"working", "blocked"}:
         return {
             "status": "unavailable",

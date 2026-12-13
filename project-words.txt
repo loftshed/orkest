@@ -74,6 +74,7 @@ unleased
 unparseable
 unstarted
 unstub
+unzoom
 urandom
 vtsls
 xcrun

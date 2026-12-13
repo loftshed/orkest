@@ -662,14 +662,19 @@ def install_herdr_integration(home: Path, ork_cli: Path | None = None, *, dry_ru
     return True
 
 
-def _herdr_app_source_dir(ork_cli: Path | None = None) -> Path | None:
+def _herdr_app_adapter_root(ork_cli: Path | None = None) -> Path | None:
     source_root = _herdr_source_root(ork_cli)
     if source_root is not None:
-        candidate = source_root / "adapters/herdr-app/mods/orkest"
-        if (candidate / "main.js").is_file():
+        candidate = source_root / "adapters/herdr-app"
+        if (candidate / "mods/orkest/main.js").is_file():
             return candidate
-    repo_fallback = Path(__file__).resolve().parents[2] / "adapters/herdr-app/mods/orkest"
-    return repo_fallback if (repo_fallback / "main.js").is_file() else None
+    repo_fallback = Path(__file__).resolve().parents[2] / "adapters/herdr-app"
+    return repo_fallback if (repo_fallback / "mods/orkest/main.js").is_file() else None
+
+
+def _herdr_app_source_dir(ork_cli: Path | None = None) -> Path | None:
+    adapter = _herdr_app_adapter_root(ork_cli)
+    return adapter / "mods/orkest" if adapter is not None else None
 
 
 def _herdr_app_home(home: Path) -> Path:
@@ -682,12 +687,206 @@ def _herdr_app_home(home: Path) -> Path:
     return home / ".config/herdr-app"
 
 
-HERDR_APP_MOD_FILES = ("mod.json", "model.js", "main.js")
+HERDR_APP_MOD_FILES = ("mod.json", "model.js", "main.js", "orkest.svg")
+HERDR_APP_MOD_BUNDLES: dict[str, tuple[str, ...]] = {
+    "orkest": HERDR_APP_MOD_FILES,
+    "orkest-tabs": ("mod.json", "sidebar.js", "main.js", "foot-left.svg", "foot-right.svg"),
+    "orkest-pane": ("mod.json", "main.js"),
+}
+HERDR_APP_LAYOUT_FILES = ("orkest.json", "orkest.svg")
 HERDR_APP_MANAGED_MARKER = ".orkest-managed.json"
+
+HERDR_APP_PROGRAMS: dict[str, dict[str, Any]] = {
+    "ork-claude": {
+        "name": "Orkest · Claude",
+        "icon": "icons/claude.svg",
+        "tint": True,
+        "tile": "#d97757",
+        "color": "#ffffff",
+        "run": ["ork", "claude"],
+    },
+    "ork-codex": {
+        "name": "Orkest · Codex",
+        "icon": "icons/codex.svg",
+        "tint": True,
+        "tile": "#10a37f",
+        "color": "#ffffff",
+        "run": ["ork", "codex"],
+    },
+    "ork-agy": {
+        "name": "Orkest · Antigravity",
+        "icon": "icons/antigravity.svg",
+        "tint": False,
+        "run": ["ork", "agy"],
+    },
+    "ork-opencode": {
+        "name": "Orkest · OpenCode",
+        "icon": "icons/opencode.svg",
+        "tint": True,
+        "tile": "#334155",
+        "color": "#ffffff",
+        "run": ["ork", "opencode"],
+    },
+}
+
+HERDR_APP_KEY_BINDINGS: dict[str, dict[str, Any]] = {
+    "global": {
+        "ctrl-alt-o": "mod.open:orkest",
+        "ctrl-alt-s": {
+            "command": "pane.split",
+            "args": {"direction": "right", "mod": "orkest"},
+        },
+    },
+    "layout:orkest": {
+        "ctrl-alt-s": "orkest-tabs.toggle",
+    },
+}
+
+
+def _read_herdr_app_root_marker(app_home_dir: Path) -> dict[str, Any]:
+    marker_path = app_home_dir / HERDR_APP_MANAGED_MARKER
+    if not marker_path.is_file():
+        return {}
+    try:
+        data = json.loads(marker_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _sync_herdr_app_dir(
+    src_dir: Path,
+    dst_dir: Path,
+    filenames: tuple[str, ...],
+    *,
+    dry_run: bool,
+) -> bool:
+    pending: list[tuple[str, bytes]] = []
+    for filename in filenames:
+        src_file = src_dir / filename
+        if not src_file.is_file():
+            continue
+        data = src_file.read_bytes()
+        dst_file = dst_dir / filename
+        if not dst_file.is_file() or dst_file.read_bytes() != data:
+            pending.append((filename, data))
+    marker_path = dst_dir / HERDR_APP_MANAGED_MARKER
+    if not pending and marker_path.is_file():
+        return False
+    if dry_run:
+        return True
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for filename, data in pending:
+        dst_file = dst_dir / filename
+        if dst_file.exists():
+            backup(dst_file)
+        dst_file.write_bytes(data)
+    marker = {
+        "schema": "orkest.herdr-app-mod.v1",
+        "source": str(src_dir),
+        "files": list(filenames),
+    }
+    marker_path.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def _merge_herdr_app_programs(
+    app_home_dir: Path,
+    previously_owned: set[str],
+    *,
+    dry_run: bool,
+) -> tuple[bool, list[str]]:
+    programs_path = app_home_dir / "programs.json"
+    existing: dict[str, Any] = {}
+    if programs_path.is_file():
+        try:
+            loaded = json.loads(programs_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            print(f"• Herdr Desktop programs.json is not valid JSON; left untouched: {programs_path}")
+            return False, sorted(previously_owned)
+        if not isinstance(loaded, dict):
+            return False, sorted(previously_owned)
+        existing = json.loads(json.dumps(loaded))
+
+    programs_table = existing.get("programs")
+    if programs_table is None:
+        programs_table = {}
+    elif not isinstance(programs_table, dict):
+        return False, sorted(previously_owned)
+
+    owned = set(previously_owned)
+    mutated = False
+    for key, spec in HERDR_APP_PROGRAMS.items():
+        if key in programs_table and key not in owned and programs_table[key] != spec:
+            # Respect a user-authored entry with the same key.
+            continue
+        owned.add(key)
+        if programs_table.get(key) != spec:
+            programs_table[key] = spec
+            mutated = True
+
+    if not mutated:
+        return False, sorted(owned)
+    if dry_run:
+        return True, sorted(owned)
+    existing["programs"] = programs_table
+    app_home_dir.mkdir(parents=True, exist_ok=True)
+    if programs_path.exists():
+        backup(programs_path)
+    programs_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return True, sorted(owned)
+
+
+def _merge_herdr_app_keys(
+    app_home_dir: Path,
+    previously_owned: set[tuple[str, str]],
+    *,
+    dry_run: bool,
+) -> tuple[bool, list[list[str]]]:
+    keys_path = app_home_dir / "keys.json"
+    existing: dict[str, Any] = {}
+    if keys_path.is_file():
+        try:
+            loaded = json.loads(keys_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            print(f"• Herdr Desktop keys.json is not valid JSON; left untouched: {keys_path}")
+            return False, [list(pair) for pair in sorted(previously_owned)]
+        if not isinstance(loaded, dict):
+            return False, [list(pair) for pair in sorted(previously_owned)]
+        existing = json.loads(json.dumps(loaded))
+
+    owned = set(previously_owned)
+    mutated = False
+    for section, bindings in HERDR_APP_KEY_BINDINGS.items():
+        sec_map = existing.get(section)
+        if sec_map is None:
+            sec_map = {}
+        elif not isinstance(sec_map, dict):
+            continue
+        for chord, action in bindings.items():
+            pair = (section, chord)
+            if chord in sec_map and pair not in owned and sec_map[chord] != action:
+                # Never overwrite a shortcut the user already bound to another command.
+                continue
+            owned.add(pair)
+            if sec_map.get(chord) != action:
+                sec_map[chord] = action
+                existing[section] = sec_map
+                mutated = True
+
+    if not mutated:
+        return False, [list(pair) for pair in sorted(owned)]
+    if dry_run:
+        return True, [list(pair) for pair in sorted(owned)]
+    app_home_dir.mkdir(parents=True, exist_ok=True)
+    if keys_path.exists():
+        backup(keys_path)
+    keys_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return True, [list(pair) for pair in sorted(owned)]
 
 
 def install_herdr_app_integration(home: Path, ork_cli: Path | None = None, *, dry_run: bool = False) -> bool:
-    """Install or update the native GPUI Orkest mod in `~/.config/herdr-app/mods/orkest/`."""
+    """Install or update Orkest GPUI mods, layout, launchers, and shortcuts in `~/.config/herdr-app/`."""
     import herdr_core_context
 
     app_home_dir = _herdr_app_home(home)
@@ -696,56 +895,135 @@ def install_herdr_app_integration(home: Path, ork_cli: Path | None = None, *, dr
     )
     if not detected:
         return False
-    source_dir = _herdr_app_source_dir(ork_cli)
-    if source_dir is None:
+    adapter_root = _herdr_app_adapter_root(ork_cli)
+    if adapter_root is None:
         return False
-    target_dir = app_home_dir / "mods" / "orkest"
-    pending: list[tuple[str, bytes]] = []
-    for filename in HERDR_APP_MOD_FILES:
-        src_file = source_dir / filename
-        if not src_file.is_file():
+
+    root_meta = _read_herdr_app_root_marker(app_home_dir)
+    prev_programs = {str(item) for item in (root_meta.get("programs") or []) if isinstance(item, str)}
+    prev_keys = {
+        (str(pair[0]), str(pair[1]))
+        for pair in (root_meta.get("keys") or [])
+        if isinstance(pair, list | tuple) and len(pair) == 2
+    }
+
+    changed = False
+    for mod_name, files in HERDR_APP_MOD_BUNDLES.items():
+        src_mod = adapter_root / "mods" / mod_name
+        if not src_mod.is_dir():
             continue
-        data = src_file.read_bytes()
-        dst_file = target_dir / filename
-        if not dst_file.is_file() or dst_file.read_bytes() != data:
-            pending.append((filename, data))
-    if not pending:
+        if _sync_herdr_app_dir(src_mod, app_home_dir / "mods" / mod_name, files, dry_run=dry_run):
+            changed = True
+
+    src_layouts = adapter_root / "layouts"
+    if src_layouts.is_dir() and _sync_herdr_app_dir(
+        src_layouts, app_home_dir / "layouts", HERDR_APP_LAYOUT_FILES, dry_run=dry_run
+    ):
+        changed = True
+
+    prog_changed, owned_programs = _merge_herdr_app_programs(app_home_dir, prev_programs, dry_run=dry_run)
+    keys_changed, owned_keys = _merge_herdr_app_keys(app_home_dir, prev_keys, dry_run=dry_run)
+    if prog_changed or keys_changed:
+        changed = True
+
+    if not changed:
         return False
     if dry_run:
-        print(f"would install Herdr Desktop Orkest mod into: {target_dir}")
+        print(f"would install Herdr Desktop Orkest integration into: {app_home_dir}")
         return True
-    target_dir.mkdir(parents=True, exist_ok=True)
-    for filename, data in pending:
-        dst_file = target_dir / filename
-        if dst_file.exists():
-            backup(dst_file)
-        dst_file.write_bytes(data)
-    marker = {
-        "schema": "orkest.herdr-app-mod.v1",
-        "source": str(source_dir),
-        "files": list(HERDR_APP_MOD_FILES),
+
+    new_meta = {
+        "schema": "orkest.herdr-app-integration.v2",
+        "source": str(adapter_root),
+        "mods": sorted(HERDR_APP_MOD_BUNDLES.keys()),
+        "layouts": list(HERDR_APP_LAYOUT_FILES),
+        "programs": owned_programs,
+        "keys": owned_keys,
     }
-    (target_dir / HERDR_APP_MANAGED_MARKER).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
-    print(f"✓ Herdr Desktop Orkest mod installed: {target_dir}")
+    (app_home_dir / HERDR_APP_MANAGED_MARKER).write_text(json.dumps(new_meta, indent=2) + "\n", encoding="utf-8")
+    print(f"✓ Herdr Desktop Orkest integration installed: {app_home_dir}")
     return True
 
 
 def uninstall_herdr_app_integration(home: Path, *, dry_run: bool = False) -> bool:
-    """Remove only the Orkest-managed mod files in `~/.config/herdr-app/mods/orkest/`."""
-    target_dir = _herdr_app_home(home) / "mods" / "orkest"
-    marker_file = target_dir / HERDR_APP_MANAGED_MARKER
-    if not marker_file.is_file():
+    """Remove only Orkest-managed mods, layout, launchers, and shortcuts from `~/.config/herdr-app/`."""
+    app_home_dir = _herdr_app_home(home)
+    root_marker = app_home_dir / HERDR_APP_MANAGED_MARKER
+    root_meta = _read_herdr_app_root_marker(app_home_dir)
+
+    managed_dirs: list[tuple[Path, tuple[str, ...], bool]] = []
+    for mod_name, files in HERDR_APP_MOD_BUNDLES.items():
+        mod_dir = app_home_dir / "mods" / mod_name
+        if (mod_dir / HERDR_APP_MANAGED_MARKER).is_file():
+            managed_dirs.append((mod_dir, files, True))
+    layouts_dir = app_home_dir / "layouts"
+    if (layouts_dir / HERDR_APP_MANAGED_MARKER).is_file():
+        managed_dirs.append((layouts_dir, HERDR_APP_LAYOUT_FILES, False))
+
+    if not managed_dirs and not root_marker.is_file():
         return False
     if dry_run:
-        print(f"would remove Orkest-managed Herdr Desktop mod: {target_dir}")
+        print(f"would remove Orkest-managed Herdr Desktop integration from: {app_home_dir}")
         return True
-    for filename in (*HERDR_APP_MOD_FILES, HERDR_APP_MANAGED_MARKER):
-        candidate = target_dir / filename
-        if candidate.is_file():
-            candidate.unlink()
-    with contextlib.suppress(OSError):
-        target_dir.rmdir()
-    print(f"✓ Herdr Desktop Orkest mod removed: {target_dir}")
+
+    for target_dir, files, remove_empty_dir in managed_dirs:
+        for filename in (*files, HERDR_APP_MANAGED_MARKER):
+            candidate = target_dir / filename
+            if candidate.is_file():
+                candidate.unlink()
+        if remove_empty_dir:
+            with contextlib.suppress(OSError):
+                target_dir.rmdir()
+
+    programs_path = app_home_dir / "programs.json"
+    owned_programs = {str(item) for item in (root_meta.get("programs") or []) if isinstance(item, str)}
+    if owned_programs and programs_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            prog_data = json.loads(programs_path.read_text(encoding="utf-8"))
+            if isinstance(prog_data, dict) and isinstance(prog_data.get("programs"), dict):
+                prog_table = prog_data["programs"]
+                removed_prog = False
+                for key in owned_programs:
+                    if key in prog_table and prog_table[key] == HERDR_APP_PROGRAMS.get(key):
+                        del prog_table[key]
+                        removed_prog = True
+                if removed_prog:
+                    backup(programs_path)
+                    if not prog_table and set(prog_data.keys()) == {"programs"}:
+                        programs_path.unlink()
+                    else:
+                        if not prog_table:
+                            prog_data.pop("programs", None)
+                        programs_path.write_text(
+                            json.dumps(prog_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                        )
+
+    keys_path = app_home_dir / "keys.json"
+    owned_keys = [
+        (str(pair[0]), str(pair[1]))
+        for pair in (root_meta.get("keys") or [])
+        if isinstance(pair, list | tuple) and len(pair) == 2
+    ]
+    if owned_keys and keys_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            keys_data = json.loads(keys_path.read_text(encoding="utf-8"))
+            if isinstance(keys_data, dict):
+                removed_key = False
+                for section, chord in owned_keys:
+                    expected_action = HERDR_APP_KEY_BINDINGS.get(section, {}).get(chord)
+                    sec_map = keys_data.get(section)
+                    if isinstance(sec_map, dict) and chord in sec_map and sec_map[chord] == expected_action:
+                        del sec_map[chord]
+                        removed_key = True
+                        if not sec_map and section.startswith("layout:orkest"):
+                            keys_data.pop(section, None)
+                if removed_key:
+                    backup(keys_path)
+                    keys_path.write_text(json.dumps(keys_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    if root_marker.is_file():
+        root_marker.unlink()
+    print(f"✓ Herdr Desktop Orkest integration removed: {app_home_dir}")
     return True
 
 

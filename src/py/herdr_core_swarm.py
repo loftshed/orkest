@@ -188,6 +188,35 @@ def _mod_installed(env: Mapping[str, str] | None = None) -> bool:
     return mod_entry.is_file()
 
 
+def _layout_has_orkest_dock(layout_name: str, env: Mapping[str, str] | None = None) -> bool:
+    clean = layout_name.strip() if isinstance(layout_name, str) else ""
+    if not clean or "/" in clean or ".." in clean:
+        return False
+    layout_path = herdr_core_context.app_home(env) / "layouts" / f"{clean}.json"
+    tree = herdr_core_context.load_json(layout_path)
+    if not isinstance(tree, dict):
+        return False
+
+    has_panel = False
+    has_orkest_stack_child = False
+
+    def walk(node: Any) -> None:
+        nonlocal has_panel, has_orkest_stack_child
+        if not isinstance(node, dict):
+            return
+        if node.get("id") == "panel":
+            has_panel = True
+        if node.get("id") == "panel-body" and node.get("type") == "stack":
+            for child in node.get("children") or []:
+                if isinstance(child, dict) and child.get("id") == "orkest":
+                    has_orkest_stack_child = True
+        for child in node.get("children") or []:
+            walk(child)
+
+    walk(tree)
+    return has_panel and has_orkest_stack_child
+
+
 def view_argv(
     room: str | None,
     state: Path,
@@ -300,6 +329,100 @@ def toggle(
     if record and (record.get("schema") != herdr_core_context.VIEW_SCHEMA or (record.get("room") or "") != current):
         record = None
 
+    use_mod = _mod_installed(environment)
+    status_info = herdr_core_context.app_status(binary=app_bin, env=environment) if use_mod else None
+    active_layout = str(status_info.get("layout") or "") if isinstance(status_info, dict) else ""
+    if use_mod and _layout_has_orkest_dock(active_layout, environment):
+        is_dock_open = bool(record and not record.get("closed") and record.get("method") == "herdr-app-dock")
+        if action == "close" or (action == "toggle" and is_dock_open):
+            hide_ok, _, hide_err = herdr_core_context.app_do(
+                "layout.hide", {"id": "panel"}, binary=app_bin, env=environment
+            )
+            if not hide_ok:
+                return {
+                    "status": "error",
+                    "reason": hide_err or "could not hide Herdr Desktop Orkest dock panel",
+                    "room": current,
+                    "backend": "herdr-core",
+                }
+            if record and not record.get("closed"):
+                herdr_core_context.save_json(state, {**record, "closed": True, "closedAt": _stamp()})
+            if current:
+                statusline._update_room_metadata(base, current, hcViewPaneId=None, hcViewTerminalId=None)
+            return {
+                "status": "closed" if is_dock_open else "already_closed",
+                "room": current,
+                "backend": "herdr-core",
+                "method": "herdr-app-dock",
+                **({"chief": True} if is_chief else {}),
+            }
+
+        select_ok, _, select_err = herdr_core_context.app_do(
+            "layout.select",
+            {"stack": "panel-body", "child": "orkest"},
+            binary=app_bin,
+            env=environment,
+        )
+        show_ok, _, show_err = herdr_core_context.app_do(
+            "layout.show", {"id": "panel"}, binary=app_bin, env=environment
+        )
+        if not (select_ok and show_ok):
+            return {
+                "status": "error",
+                "reason": select_err or show_err or "could not show Herdr Desktop Orkest dock panel",
+                "room": current,
+                "backend": "herdr-core",
+            }
+        with contextlib.suppress(Exception):
+            herdr_core_context.app_do(
+                "orkest.chief" if is_chief else "orkest.swarm",
+                None,
+                binary=app_bin,
+                env=environment,
+            )
+        dock_title = (
+            f"{herdr_core_context.VIEW_TITLE_PREFIX} · {current}"
+            if current
+            else f"{herdr_core_context.VIEW_TITLE_PREFIX} · Chief"
+        )
+        herdr_core_context.save_json(
+            state,
+            {
+                "schema": herdr_core_context.VIEW_SCHEMA,
+                "room": current,
+                "paneId": "panel:orkest",
+                "terminalId": "",
+                "sourceTerminalId": source,
+                "socket": socket_path,
+                "title": dock_title,
+                "method": "herdr-app-dock",
+                "chief": is_chief,
+                "openedAt": _stamp(),
+                "closed": False,
+            },
+        )
+        if current:
+            room_data = None
+            with contextlib.suppress(OSError, ValueError):
+                room_data = room_store.read_room(base, current)
+            coordinator = room_data.get("hcCoordinatorTerminalId") if isinstance(room_data, dict) else None
+            statusline._update_room_metadata(
+                base,
+                current,
+                hcViewPaneId="panel:orkest",
+                hcViewTerminalId=None,
+                hcSocket=socket_path,
+                **({"hcCoordinatorTerminalId": source} if not coordinator else {}),
+            )
+        return {
+            "status": "opened",
+            "room": current,
+            "backend": "herdr-core",
+            "method": "herdr-app-dock",
+            "pane": "panel:orkest",
+            **({"chief": True} if is_chief else {}),
+        }
+
     recorded_pane = herdr_core_context.pane_id(record.get("paneId")) if record else ""
     recorded_terminal = herdr_core_context.terminal_id(record.get("terminalId")) if record else ""
     is_open = bool(record and not record.get("closed") and recorded_pane and recorded_pane in live_pane_ids)
@@ -337,7 +460,6 @@ def toggle(
             **({"chief": True} if is_chief else {}),
         }
 
-    use_mod = _mod_installed(environment)
     params: dict[str, Any] = {"direction": "right"}
     if source_pane:
         params["pane"] = source_pane
@@ -352,8 +474,6 @@ def toggle(
         method = "herdr-app-mod"
     else:
         params["argv"] = view_argv(current, state, environment, chief=is_chief)
-        if cwd:
-            params["folder"] = cwd
         method = "herdr-app-tui"
 
     split_ok, split_result, split_err = herdr_core_context.app_do("pane.split", params, binary=app_bin, env=environment)
