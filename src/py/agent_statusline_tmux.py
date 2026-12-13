@@ -855,6 +855,14 @@ def _saved_swarm_open(base: Path, room: str, environment: dict[str, str]) -> boo
         import herdr_swarm_restore as restoration
 
         return restoration.saved_open(restoration.state_path(base.parent, room, environment), room, environment)
+    import herdr_core_context
+
+    if herdr_core_context.is_active(environment):
+        import herdr_core_swarm
+
+        return herdr_core_swarm.saved_open(
+            base, room, herdr_core_context.canonical_socket(herdr_core_context.default_socket(environment))
+        )
     if not environment.get("TMUX") and not environment.get("ORKEST_TERMINAL_SERVER"):
         import orca_context
         import orca_swarm_restore
@@ -880,7 +888,17 @@ def _legacy_tmux_view_open(base: Path, room: str, room_data: dict[str, object]) 
     """
     if room_data.get("closedAt") or room_data.get("status") == "closed":
         return False
-    if any(room_data.get(key) for key in ("herdrEndpoint", "herdrViewPaneId", "herdrCoordinatorPaneId")):
+    if any(
+        room_data.get(key)
+        for key in (
+            "herdrEndpoint",
+            "herdrViewPaneId",
+            "herdrCoordinatorPaneId",
+            "hcSocket",
+            "hcViewPaneId",
+            "hcCoordinatorTerminalId",
+        )
+    ):
         return False
     import orca_context
 
@@ -1201,6 +1219,21 @@ def toggle_swarm_view(
                 chief=chief,
             )
         return {"status": "unavailable", "reason": "Herdr is not installed on PATH", "backend": "herdr"}
+    import herdr_core_context
+
+    if herdr_core_context.is_active():
+        import herdr_core_swarm
+
+        return herdr_core_swarm.toggle(
+            action,
+            base=base,
+            room=room,
+            session_id=session_id,
+            harness=harness,
+            cwd=cwd,
+            respect_closed=respect_closed,
+            chief=chief,
+        )
     if not os.environ.get("TMUX") and not socket:
         import orca_context
 
@@ -1491,9 +1524,32 @@ def main(arguments: list[str]) -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("ork label needs an interactive terminal", file=sys.stderr)
         return 2
+    import herdr_core_context
+
     herdr_active = os.environ.get("HERDR_ENV") == "1"
+    hc_active = herdr_core_context.is_active()
     explicit_room = bool(room)
     restore_view = explicit_room
+    if attach and hc_active and room:
+        room_data = None
+        with contextlib.suppress(ValueError):
+            room_data = room_store.read_room(mailbox.root(), room)
+        coord_terminal = (
+            herdr_core_context.terminal_id(room_data.get("hcCoordinatorTerminalId"))
+            if isinstance(room_data, dict)
+            else ""
+        )
+        room_socket = room_data.get("hcSocket") if isinstance(room_data, dict) else None
+        if coord_terminal and herdr_core_context.hc_get(coord_terminal, socket=room_socket):
+            app_bin = herdr_core_context.resolve_app_cli()
+            if app_bin:
+                ok, _, _ = herdr_core_context.app_do("agent.focus", {"terminal": coord_terminal}, binary=app_bin)
+                if not ok:
+                    ok, _, _ = herdr_core_context.app_do("pane.focus", {"terminal": coord_terminal}, binary=app_bin)
+                if ok:
+                    return 0
+        print("This swarm has no live coordinator terminal. Use --view to inspect its recorded work.", file=sys.stderr)
+        return 2
     if attach and herdr_active and room:
         herdr = os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr")
         room_data = None
@@ -1576,8 +1632,9 @@ def main(arguments: list[str]) -> int:
                 if member and not mailbox.room_session_peers(base_dir, matched, member):
                     room = matched["id"]
         if harness == "codex":
-            titles = '["thread-title","session-id"]' if herdr_active else '["session-id"]'
-            command = [command[0], "-c", f"tui.terminal_title={titles}", *command[1:]]
+            titles = '["thread-title","session-id"]' if (herdr_active or hc_active) else '["session-id"]'
+            extra_codex = ["--no-daemon"] if hc_active and "--no-daemon" not in command[1:] else []
+            command = [command[0], *extra_codex, "-c", f"tui.terminal_title={titles}", *command[1:]]
         if resume_swarm and room:
             base_dir = mailbox.root()
             selected = room_store.read_room(base_dir, room)
@@ -1588,6 +1645,46 @@ def main(arguments: list[str]) -> int:
                 room = None
         if room and not explicit_room:
             restore_view = _saved_swarm_open(mailbox.root(), room, dict(os.environ))
+        # Inside Herdr Core / Herdr Desktop, exec directly in the hc pane (no nested private tmux).
+        if hc_active and (harness != "kiro" or room):
+            environment = dict(os.environ)
+            environment.pop("TMUX", None)
+            environment.pop("TMUX_PANE", None)
+            environment.pop("ORKEST_TERMINAL_SERVER", None)
+            environment.pop("ORKEST_RESUME_SWARM", None)
+            environment.pop("ORKEST_RESUME_TARGET", None)
+            environment.pop("ORKEST_SWARM_ROOM", None)
+            environment["ORKEST_TERMINAL_HARNESS"] = harness
+            if resume_swarm and not explicit_room and room:
+                environment["ORKEST_RESUME_SWARM"] = "1"
+                if resumed_session:
+                    environment["ORKEST_RESUME_TARGET"] = resumed_session
+            if room:
+                environment["ORKEST_SWARM_ROOM"] = room
+            if room and (explicit_room or restore_view):
+                import herdr_core_swarm
+
+                outcome = herdr_core_swarm.toggle(
+                    "open",
+                    base=mailbox.root(),
+                    room=room,
+                    harness=harness,
+                    cwd=cwd,
+                    respect_closed=not explicit_room,
+                    env=environment,
+                )
+                if outcome.get("status") not in {"opened", "already_open", "already_closed"}:
+                    print(
+                        "Swarm view could not open; the coordinator terminal is still available.",
+                        file=sys.stderr,
+                    )
+            try:
+                if cwd:
+                    os.chdir(cwd)
+                os.execvpe(command[0], command, environment)
+            except OSError as error:
+                print(f"Could not launch {command[0]} in Herdr Core: {error}", file=sys.stderr)
+                return 2
         # Kiro has no custom status-line renderer in Herdr. Use the existing
         # private footer for standalone Kiro sessions in either terminal host.
         if herdr_active and (harness != "kiro" or room):

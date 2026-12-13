@@ -22,7 +22,20 @@ class Target:
     cwd: str
 
 
-def read_target(tmux: str | None, pane: str) -> Target:
+def read_target(tmux: str | None, pane: str, *, hc_terminal: str | None = None) -> Target:
+    if hc_terminal:
+        import herdr_core_context
+
+        info = herdr_core_context.hc_get(hc_terminal)
+        if not info:
+            raise ValueError("The original herdr-core terminal is unavailable")
+        labels = info.get("labels") if isinstance(info.get("labels"), dict) else {}
+        return Target(
+            hc_terminal,
+            str(info.get("address") or hc_terminal),
+            str(labels.get("orkest.session") or ""),
+            str(info.get("cwd") or os.getcwd()),
+        )
     if tmux:
         fields = (
             subprocess.check_output(
@@ -120,15 +133,15 @@ def pick(screen, local: dict[str, str], all_peers: dict[str, str]) -> tuple[str,
             query, selected = query + key, 0
 
 
-def insert(tmux: str | None, pane: str) -> int:
-    target = read_target(tmux, pane)
+def insert(tmux: str | None, pane: str, *, hc_terminal: str | None = None) -> int:
+    target = read_target(tmux, pane, hc_terminal=hc_terminal)
     if not target.terminal or not os.path.isabs(target.cwd):
         raise ValueError("Could not identify the originating terminal and project")
     base = mailbox.root()
     selection = curses.wrapper(pick, *choices(base, target))
     if selection is None:
         return 0
-    current = read_target(tmux, pane)
+    current = read_target(tmux, pane, hc_terminal=hc_terminal)
     if (current.terminal, current.session) != (target.terminal, target.session):
         raise ValueError("The original prompt has changed")
     session, across_projects = selection
@@ -136,6 +149,13 @@ def insert(tmux: str | None, pane: str) -> int:
     name = (all_peers if across_projects else local).get(session)
     if not name:
         raise ValueError("The selected agent is no longer available")
+    if hc_terminal:
+        import herdr_core_context
+
+        ok, _, err = herdr_core_context.run_hc(["keys", hc_terminal, *list(name)], expect_json=True)
+        if not ok:
+            raise ValueError(err or "Could not send keys to herdr-core terminal")
+        return 0
     command = (
         ["tmux", "-L", tmux, "send-keys", "-t", current.pane, "-l", "--"]
         if tmux
@@ -148,12 +168,18 @@ def insert(tmux: str | None, pane: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tmux", metavar="SOCKET", help=argparse.SUPPRESS)
+    parser.add_argument("--hc", metavar="TERMINAL", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    pane = os.environ.get("ORKEST_MENTION_PANE" if args.tmux else "HERDR_ACTIVE_PANE_ID")
+    hc_terminal = args.hc or (
+        os.environ.get("HC_TERMINAL_ID")
+        if not args.tmux and os.environ.get("HERDR_ENV") != "1" and not os.environ.get("HERDR_ACTIVE_PANE_ID")
+        else None
+    )
+    pane = hc_terminal or os.environ.get("ORKEST_MENTION_PANE" if args.tmux else "HERDR_ACTIVE_PANE_ID")
     if not pane or not sys.stdin.isatty():
-        parser.exit(2, "Open the agent picker with Ctrl+Alt+A in Herdr or an Orkest tmux prompt.\n")
+        parser.exit(2, "Open the agent picker with Ctrl+Alt+A in Herdr, Herdr Core, or an Orkest tmux prompt.\n")
     try:
-        return insert(args.tmux, pane)
+        return insert(args.tmux, pane, hc_terminal=hc_terminal)
     except KeyboardInterrupt:
         return 0
     except (KeyError, OSError, ValueError, subprocess.SubprocessError, curses.error) as error:

@@ -492,6 +492,7 @@ def wake_kiro_pane(base: Path, target: dict[str, Any], server: str, pane: str, m
         or current.get("cwdSource") != "hook"
         or current.get("terminalServer") != server
         or current.get("herdrPaneId")
+        or current.get("hcTerminalId")
         or not unread(base, target, message_id)
     ):
         return {"status": "queued", "reason": "Kiro or its inbox changed before the wake"}
@@ -509,6 +510,82 @@ def wake_kiro_pane(base: Path, target: dict[str, Any], server: str, pane: str, m
     if sent is not None and sent.returncode == 0:
         return {"status": "scheduled", "transport": "tmux-pane", "pane": pane}
     return {"status": "unavailable", "phase": "unknown", "reason": "tmux did not confirm the Kiro wake"}
+
+
+def wake_hc_terminal(target: dict[str, Any], prompt_text: str) -> dict[str, Any] | None:
+    """Wake an idle agent running inside a `herdr-core` (`hc`) terminal via draft-aware `hc send --if idle`."""
+    import herdr_core_context
+
+    hc_tid = herdr_core_context.terminal_id(target.get("hcTerminalId"))
+    if not hc_tid:
+        return None
+    hc_binary = target.get("hcBinary")
+    if not isinstance(hc_binary, str) or not Path(hc_binary).is_absolute():
+        hc_binary = herdr_core_context.resolve_hc_cli()
+    if not hc_binary:
+        return None
+    hc_socket = target.get("hcSocket") if isinstance(target.get("hcSocket"), str) else None
+    hc_session = target.get("hcSession") if isinstance(target.get("hcSession"), str) else None
+    info = herdr_core_context.hc_get(
+        hc_tid,
+        binary=hc_binary,
+        socket=hc_socket,
+        session=hc_session,
+        timeout=3.0,
+    )
+    if not info:
+        return None
+    state = str(info.get("state") or "").lower()
+    if state and state != "live":
+        return None
+    if info.get("alive") is False:
+        return None
+    status = str(info.get("status") or "").lower()
+    if status in {"working", "blocked"}:
+        return {
+            "status": "unavailable",
+            "transport": "herdr-core",
+            "phase": "pre_submit",
+            "reason": f"herdr-core terminal is {status}; message remains queued for turn hooks",
+        }
+    if target.get("harness") == "gemini":
+        hc_env = {
+            **os.environ,
+            **({"HC_TERMINAL_SOCKET": hc_socket, "HC_SOCKET": hc_socket} if hc_socket else {}),
+            **({"HC_SESSION": hc_session} if hc_session else {}),
+        }
+        if gate := agy_terminal_gate([hc_binary, "read", "--lines", "40", hc_tid], hc_env):
+            return {**gate, "transport": "herdr-core"}
+    ok, _, err = herdr_core_context.hc_send(
+        hc_tid,
+        prompt_text,
+        if_status="idle",
+        binary=hc_binary,
+        socket=hc_socket,
+        session=hc_session,
+        timeout=5.0,
+    )
+    if ok:
+        return {
+            "status": "scheduled",
+            "transport": "herdr-core",
+            "terminal": hc_tid,
+            "phase": "submitted",
+        }
+    lowered = err.lower()
+    if any(token in lowered for token in ("not idle", "blocked", "working", "busy", "status")):
+        return {
+            "status": "unavailable",
+            "transport": "herdr-core",
+            "phase": "pre_submit",
+            "reason": "herdr-core terminal is not idle; message remains queued for turn hooks",
+        }
+    return {
+        "status": "unavailable",
+        "transport": "herdr-core",
+        "phase": "unknown",
+        "reason": "herdr-core did not confirm prompt submission; message remains queued",
+    }
 
 
 def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, Any]) -> dict[str, Any] | None:
@@ -602,6 +679,12 @@ def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, An
         return None
     if isinstance(herdr_pane_id, str) and herdr_pane_id.strip():
         return None
+    hc_result = wake_hc_terminal(target, prompt_text)
+    if hc_result is not None:
+        return hc_result
+    if isinstance(target.get("hcTerminalId"), str) and target["hcTerminalId"].strip():
+        # A herdr-core binding owns this conversation. Never send keys to an older tmux binding.
+        return None
     if server := private_tmux_server(target):
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             listed = subprocess.run(
@@ -693,7 +776,7 @@ def wake(target: dict, message_id: str, *, base: Path | None = None, retry: bool
             if not unread(base, target, message_id):
                 return with_phase({"status": "queued", "reason": "message already handled or outside this project"})
             if target["harness"] == "kiro":
-                if peer.get("herdrPaneId") or not private_tmux_server(peer):
+                if peer.get("herdrPaneId") or peer.get("hcTerminalId") or not private_tmux_server(peer):
                     return with_phase({"status": "queued", "reason": "Kiro checks its mailbox on the next prompt"})
                 return with_phase(
                     wake_terminal_pane(base, peer, {"id": message_id})
@@ -789,7 +872,7 @@ def wake_health(target: dict, *, base: Path | None = None) -> dict:
             "opencode-queue", native, "native OpenCode session" if native else "no native OpenCode session id"
         )
     if harness == "kiro":
-        if not peer.get("herdrPaneId") and private_tmux_server(peer):
+        if not peer.get("herdrPaneId") and not peer.get("hcTerminalId") and private_tmux_server(peer):
             return health("tmux-pane", True, "Orkest footer recorded; pane and empty prompt are checked on send")
         return health("turn-hook", False, "Kiro checks its mailbox on the next prompt")
     return health("none", False, "this harness has no mailbox wake adapter")
