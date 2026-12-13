@@ -24,7 +24,7 @@ function normalizeTarget(rawTarget) {
   if (!rawTarget || typeof rawTarget !== "object") return null;
   const kind = cleanText(rawTarget.kind).toLowerCase();
   const id = cleanText(rawTarget.id);
-  if (!["herdr", "orca"].includes(kind) || !id || id.startsWith("-")) return null;
+  if (!["herdr", "herdr-core", "orca"].includes(kind) || !id || id.startsWith("-")) return null;
   const bin = cleanText(rawTarget.bin);
   return bin ? { bin, id, kind } : { id, kind };
 }
@@ -36,6 +36,13 @@ export function macosHudTarget(env = process.env) {
       const bin = cleanText(env.HERDR_BIN_PATH);
       return bin ? { bin, id: paneId, kind: "herdr" } : { id: paneId, kind: "herdr" };
     }
+  }
+  const hcTerminal = env?.HERDR_ENV === "1" ? "" : cleanText(env?.HC_TERMINAL_ID);
+  if (hcTerminal) {
+    const bin = cleanText(env?.HERDR_APP_BIN);
+    return bin
+      ? { bin, id: hcTerminal, kind: "herdr-core" }
+      : { id: hcTerminal, kind: "herdr-core" };
   }
   const terminal = cleanText(env?.ORCA_TERMINAL_HANDLE);
   if (terminal) {

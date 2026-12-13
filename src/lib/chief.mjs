@@ -35,6 +35,13 @@ import {
 import { readFoundryState } from "./foundry.mjs";
 import { herdrEndpoint } from "./herdr-context.mjs";
 import {
+  hcContext,
+  hcTerminalId,
+  isHerdrAppRunning,
+  resolveHcCli,
+  resolveHerdrAppCli,
+} from "./herdr-core-context.mjs";
+import {
   CHIEF_FOCUS_TEXT,
   cleanNonChiefFocus,
   isClosedRoom,
@@ -342,6 +349,9 @@ function paneFields(...sources) {
     return null;
   };
   return {
+    hcSession: pick("hcSession"),
+    hcSocket: pick("hcSocket"),
+    hcTerminalId: pick("hcTerminalId"),
     herdrEndpoint: pick("herdrEndpoint"),
     herdrPaneId: pick("herdrPaneId"),
     orcaEnvironment: pick("orcaEnvironment"),
@@ -779,6 +789,9 @@ export async function bindChief({
   const peers = readPeers(root, { now });
   const peer = findPeerForSession(peers, self);
   const panes = paneFields(peer, {
+    hcSession: env.HC_SESSION,
+    hcSocket: env.HC_TERMINAL_SOCKET || env.HC_SOCKET,
+    hcTerminalId: env.HERDR_ENV === "1" ? undefined : env.HC_TERMINAL_ID,
     herdrPaneId: env.HERDR_PANE_ID,
     orcaEnvironment: env.ORCA_ENVIRONMENT,
     orcaPaneKey: env.ORCA_PANE_KEY || env.ORCA_AGENT_PANE,
@@ -1250,6 +1263,9 @@ function coordinatorOf(room, peers) {
     pid: Number.isSafeInteger(pid) ? pid : null,
     live: isLive,
     ...paneFields(peer, conductor, {
+      hcSession: room.hcSession,
+      hcSocket: room.hcSocket,
+      hcTerminalId: room.hcCoordinatorTerminalId,
       herdrEndpoint: room.herdrEndpoint,
       herdrPaneId: room.herdrCoordinatorPaneId,
       orcaEnvironment: room.orcaEnvironment,
@@ -3321,7 +3337,7 @@ function tmuxPaneOrEmpty(env, exec) {
   }
 }
 
-/** Herdr, then Orca, then tmux. A binary on PATH alone never establishes a session. */
+/** Herdr, then Herdr Core, then Orca, then tmux. A binary on PATH alone never establishes a session. */
 export function selectInteractiveBackend(env = process.env, { exec = defaultExec } = {}) {
   if (env.HERDR_ENV === "1") {
     if (!executableOnPath("herdr", env))
@@ -3329,6 +3345,16 @@ export function selectInteractiveBackend(env = process.env, { exec = defaultExec
         "Herdr is the active session, but its herdr executable is not on PATH",
       );
     return { backend: "herdr", endpoint: herdrEndpoint(env) };
+  }
+  const hc = hcContext(env);
+  if (hc) {
+    const cli = resolveHcCli(env);
+    if (!cli)
+      throw interactiveError(
+        "Herdr Core is the active session, but no herdr-core (hc) CLI is available",
+      );
+    const appCli = isHerdrAppRunning(env) ? resolveHerdrAppCli(env) : null;
+    return { backend: "herdr-core", cli, appCli, context: hc };
   }
   const context = orcaPaneContext(env);
   if (context) {
@@ -3344,7 +3370,9 @@ export function selectInteractiveBackend(env = process.env, { exec = defaultExec
       throw interactiveError("TMUX_PANE does not identify a current tmux pane");
     return { backend: "tmux", pane: env.TMUX_PANE, server: env.TMUX?.split(",", 1)[0] || null };
   }
-  throw interactiveError("No interactive session: run --interactive inside Herdr, Orca or tmux");
+  throw interactiveError(
+    "No interactive session: run --interactive inside Herdr, Herdr Core, Orca or tmux",
+  );
 }
 
 /** The private launcher runs the harness on the child PTY with the account environment and brief. */
@@ -3399,6 +3427,17 @@ function interactivePreviewArgv(selection, { workspace, launcher }) {
       workspace,
       "--no-focus",
     ];
+  if (selection.backend === "herdr-core") {
+    if (selection.appCli) {
+      return [
+        selection.appCli,
+        "do",
+        "pane.split",
+        JSON.stringify({ direction: "right", folder: workspace, argv: [launcher] }),
+      ];
+    }
+    return [selection.cli, "run", "--bg", "--keep", "--cwd", workspace, "--json", "--", launcher];
+  }
   if (selection.backend === "orca")
     return [
       selection.cli,
@@ -3445,6 +3484,48 @@ function launchInteractive(selection, { workspace, launcher, exec, env, sibling 
       throw new Error("Herdr split did not return a pane ID");
     exec("herdr", ["pane", "run", paneId, shellSingleQuote(launcher)], { env });
     return { herdrPaneId: paneId, herdrEndpoint: selection.endpoint, paneId };
+  }
+  if (selection.backend === "herdr-core") {
+    if (selection.appCli) {
+      const stdout = exec(
+        selection.appCli,
+        [
+          "do",
+          "pane.split",
+          JSON.stringify({ direction: "right", folder: workspace, argv: [launcher] }),
+        ],
+        { env },
+      );
+      let parsed;
+      try {
+        parsed = JSON.parse(stdout || "{}");
+      } catch {
+        parsed = {};
+      }
+      const tid = hcTerminalId(
+        parsed?.terminal || parsed?.terminal_id || parsed?.pane?.terminal || parsed?.address,
+      );
+      const pid = parsed?.pane_id || parsed?.paneId || parsed?.id || parsed?.pane?.id;
+      return {
+        ...(tid && { hcTerminalId: tid }),
+        ...(typeof pid === "string" && pid && { paneId: pid }),
+        hcSocket: selection.context.socket,
+        hcSession: selection.context.session,
+      };
+    }
+    const stdout = exec(
+      selection.cli,
+      ["run", "--bg", "--keep", "--cwd", workspace, "--json", "--", launcher],
+      { env },
+    );
+    const created = JSON.parse(stdout || "{}");
+    const tid = hcTerminalId(created?.address || created?.id);
+    if (!tid) throw new Error("herdr-core run did not return a terminal address");
+    return {
+      hcTerminalId: tid,
+      hcSocket: selection.context.socket,
+      hcSession: selection.context.session,
+    };
   }
   if (selection.backend === "orca") {
     let stdout;
@@ -3508,18 +3589,30 @@ export function launchSiblingPane({ workspace, launcher, env = process.env, exec
   try {
     if (env.HERDR_ENV === "1" && !env.HERDR_PANE_ID) return null;
     selection = selectInteractiveBackend(env, { exec });
-    if (selection.backend === "herdr") {
-      const current = JSON.parse(exec("herdr", ["pane", "current", "--current"], { env }));
-      if (!current?.result?.pane?.pane_id) return null;
-    } else if (selection.backend === "orca") {
-      const terminals = JSON.parse(exec(selection.cli, ["terminal", "list", "--json"], { env }));
-      const rows = (terminals?.result || terminals)?.terminals;
-      if (
-        !selection.context.terminalHandle ||
-        !Array.isArray(rows) ||
-        rows.every((row) => row.handle !== selection.context.terminalHandle)
-      )
-        return null;
+    switch (selection.backend) {
+      case "herdr": {
+        const current = JSON.parse(exec("herdr", ["pane", "current", "--current"], { env }));
+        if (!current?.result?.pane?.pane_id) return null;
+        break;
+      }
+      case "herdr-core": {
+        const info = JSON.parse(
+          exec(selection.cli, ["get", selection.context.terminalId, "--json"], { env }),
+        );
+        if (!info || (info.state && info.state !== "live")) return null;
+        break;
+      }
+      case "orca": {
+        const terminals = JSON.parse(exec(selection.cli, ["terminal", "list", "--json"], { env }));
+        const rows = (terminals?.result || terminals)?.terminals;
+        if (
+          !selection.context.terminalHandle ||
+          !Array.isArray(rows) ||
+          rows.every((row) => row.handle !== selection.context.terminalHandle)
+        )
+          return null;
+        break;
+      }
     }
   } catch {
     return null;

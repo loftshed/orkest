@@ -24,6 +24,14 @@ import {
   herdrPaneIdsFromRoom,
   isCurrentHerdrAgent,
 } from "../lib/herdr-context.mjs";
+import {
+  agentHcTerminal,
+  createHcLifecycleSubscriber,
+  herdrAppFocusTerminal,
+  isCurrentHcAgent,
+  isHerdrCoreActive,
+  markHcViewClosed,
+} from "../lib/herdr-core-context.mjs";
 import { markHerdrViewClosed, syncHerdrViewLabel } from "../lib/herdr-view-state.mjs";
 import { createRoom, mailboxRoot, readRoom, updateRawRoom } from "../lib/horde-room.mjs";
 import { fit, formatWorktreeBadge, HordeView, shortAgentName } from "../lib/horde-view.mjs";
@@ -349,6 +357,12 @@ export async function focusAgentPane(
         : null;
     if (pane && (await runExec(exec, binary, ["agent", "focus", pane], env))) return true;
     return openAgentWorktree(agent, herdrPaneId, { exec, env, root });
+  }
+  const hcTerminal = agentHcTerminal(agent);
+  if (hcTerminal) {
+    if (!isCurrentHcAgent(agent, env)) return false;
+    const focused = await herdrAppFocusTerminal(hcTerminal, { env, exec });
+    return Boolean(focused?.ok);
   }
   const orcaTerminal = agentOrcaTerminal(agent);
   if (orcaTerminal) {
@@ -1834,10 +1848,23 @@ export async function runHordeTui(
           paneIds: herdrPaneIdsFromRoom(initialRoom, env),
         })
       : null;
+  const hcSubscriber =
+    !herdrSubscriber && isHerdrCoreActive(env)
+      ? createHcLifecycleSubscriber({
+          env,
+          onEvent: () => {
+            if (!isStopped) void refresh();
+          },
+          onReconnect: () => {
+            if (!isStopped) void refresh();
+          },
+        })
+      : null;
   const cleanup = () => {
     if (isStopped) return;
     isStopped = true;
     herdrSubscriber?.stop();
+    hcSubscriber?.close();
     clearInterval(timer);
     clearInterval(refreshTimer);
     input.off("data", onData);
@@ -1876,6 +1903,7 @@ export async function runHordeTui(
   const closeView = async () => {
     try {
       await markHerdrViewClosed(initialRoom.id, env, exec);
+      if (env.ORKEST_HC_VIEW_STATE) await markHcViewClosed(env.ORKEST_HC_VIEW_STATE);
       if (env.ORKEST_ORCA_VIEW_STATE) await markOrcaViewClosed(env.ORKEST_ORCA_VIEW_STATE);
       if (env.ORKEST_TMUX_VIEW_ROOM && env.ORKEST_TMUX_VIEW_ROOM === initialRoom.id) {
         await updateRawRoom(

@@ -496,6 +496,9 @@ export function normalizeAgent(agent, room) {
   const paneId = agent.paneId || agent.progress?.paneId;
   const orcaTerminalHandle = agent.orcaTerminalHandle || agent.progress?.orcaTerminalHandle;
   const orcaEnvironment = agent.orcaEnvironment || agent.progress?.orcaEnvironment;
+  const hcTerminalId = agent.hcTerminalId || agent.progress?.hcTerminalId;
+  const hcSocket = agent.hcSocket || agent.progress?.hcSocket;
+  const hcSession = agent.hcSession || agent.progress?.hcSession;
   return {
     ...agent,
     _cachedWorktree: worktree,
@@ -505,12 +508,17 @@ export function normalizeAgent(agent, room) {
     ...(paneId && { paneId }),
     ...(orcaTerminalHandle && { orcaTerminalHandle }),
     ...(orcaEnvironment && { orcaEnvironment }),
+    ...(hcTerminalId && { hcTerminalId }),
+    ...(hcSocket && { hcSocket }),
+    ...(hcSession && { hcSession }),
   };
 }
 
-/** The agent runs in a terminal pane that `o` can focus: Herdr, Orca or Orkest tmux. */
+/** The agent runs in a terminal pane that `o` can focus: Herdr, Herdr Core, Orca or Orkest tmux. */
 function hasTerminalPane(agent) {
-  return Boolean(agent && (agent.herdrPaneId || agent.paneId || agent.orcaTerminalHandle));
+  return Boolean(
+    agent && (agent.herdrPaneId || agent.hcTerminalId || agent.paneId || agent.orcaTerminalHandle),
+  );
 }
 
 export function agentFolder(member, room) {
@@ -1525,6 +1533,11 @@ export class HordeView {
           orcaTerminalHandle: this.room.orcaCoordinatorTerminalId,
         }),
         ...(this.room.orcaEnvironment && { orcaEnvironment: this.room.orcaEnvironment }),
+        ...(this.room.hcCoordinatorTerminalId && {
+          hcTerminalId: this.room.hcCoordinatorTerminalId,
+        }),
+        ...(this.room.hcSocket && { hcSocket: this.room.hcSocket }),
+        ...(this.room.hcSession && { hcSession: this.room.hcSession }),
       };
     return this.room.agents.find((agent) => agent.id === this.focusId);
   }
@@ -1532,6 +1545,8 @@ export class HordeView {
   isCurrentAgent(agent) {
     const pane = this.room.herdrCoordinatorPaneId || this.room.conductor?.herdrPaneId;
     if (pane) return agent.herdrPaneId === pane;
+    const hcTerminal = this.room.hcCoordinatorTerminalId || this.room.conductor?.hcTerminalId;
+    if (hcTerminal) return agent.hcTerminalId === hcTerminal;
     const orcaTerminal =
       this.room.orcaCoordinatorTerminalId || this.room.conductor?.orcaTerminalHandle;
     if (orcaTerminal) return agent.orcaTerminalHandle === orcaTerminal;
@@ -2812,7 +2827,12 @@ export class HordeView {
         hasAgentTree ? "start" : "",
       ),
     ];
-    if (room.herdrCoordinatorPaneId || room.orcaCoordinatorTerminalId || hasTerminalPane(lead))
+    if (
+      room.herdrCoordinatorPaneId ||
+      room.hcCoordinatorTerminalId ||
+      room.orcaCoordinatorTerminalId ||
+      hasTerminalPane(lead)
+    )
       this.addTargets([
         {
           id: "current-session",
