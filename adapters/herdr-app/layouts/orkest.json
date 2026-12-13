@@ -10,7 +10,7 @@
       "kind": "choice",
       "label": "Pane gaps",
       "description": "Space between split panes.",
-      "default": "6",
+      "default": "off",
       "choices": [
         { "value": "off", "label": "Off" },
         { "value": "4", "label": "4" },
@@ -19,29 +19,6 @@
         { "value": "12", "label": "12" }
       ],
       "set": {
-        "off": {
-          "sheet": {
-            "background": "background",
-            "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" },
-            "gap": 0,
-            "divider": { "width": 1, "color": "border" }
-          },
-          "main": {
-            "background": "border",
-            "content": {
-              "pane": {
-                "gap": 1,
-                "border": { "width": 1, "color": "background" },
-                "corners": null
-              }
-            }
-          },
-          "panel": {
-            "background": null,
-            "corners": null,
-            "padding": [1, 0]
-          }
-        },
         "4": {
           "sheet": {
             "background": "chrome",
@@ -54,6 +31,29 @@
             "content": {
               "pane": {
                 "gap": 4,
+                "border": { "width": 1, "color": "border" },
+                "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" }
+              }
+            }
+          },
+          "panel": {
+            "background": "background",
+            "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" },
+            "padding": 0
+          }
+        },
+        "6": {
+          "sheet": {
+            "background": "chrome",
+            "corners": null,
+            "gap": 6,
+            "divider": null
+          },
+          "main": {
+            "background": "chrome",
+            "content": {
+              "pane": {
+                "gap": 6,
                 "border": { "width": 1, "color": "border" },
                 "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" }
               }
@@ -240,31 +240,34 @@
             {
               "id": "sheet",
               "type": "row",
-              "background": "chrome",
-              "gap": 6,
+              "background": "background",
+              "corners": {
+                "radii": [11, 11, 11, 11],
+                "outside": "chrome"
+              },
+              "divider": {
+                "width": 1,
+                "color": "border"
+              },
               "children": [
                 {
                   "id": "main",
                   "type": "block",
-                  "background": "chrome",
+                  "background": "border",
                   "content": {
                     "tab": "active",
                     "pane": {
-                      "gap": 6,
+                      "gap": 1,
                       "background": "background",
-                      "border": { "width": 1, "color": "border" },
+                      "border": { "width": 1, "color": "background" },
                       "focus": { "width": 1, "color": "accent" },
                       "focus_lone": false,
                       "veil": 0.15,
                       "lone": true,
-                      "corners": {
-                        "radii": [11, 11, 11, 11],
-                        "outside": "chrome"
-                      },
                       "header": {
                         "content": { "mod": "orkest-pane" },
                         "program_background": true,
-                        "height": 38
+                        "height": 34
                       }
                     }
                   }
@@ -273,15 +276,10 @@
                   "id": "panel",
                   "type": "column",
                   "hidden": true,
-                  "size": { "px": 392 },
-                  "min": 310,
+                  "size": { "px": 384 },
+                  "min": 300,
                   "max": 900,
-                  "background": "background",
-                  "corners": {
-                    "radii": [11, 11, 11, 11],
-                    "outside": "chrome"
-                  },
-                  "padding": 0,
+                  "padding": [1, 0],
                   "children": [
                     {
                       "id": "panel-body",
