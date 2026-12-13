@@ -123,7 +123,7 @@ export function renderReport(
     const credits = creditBalance(account);
     if (credits)
       out.push(
-        `   ${pad("credit balance", 22)} ${c(LEVEL_COLOR[credits.level], credits.text)} left`,
+        `   ${pad("credit balance", 22)} ${c(LEVEL_COLOR[credits.level], credits.text)} left${credits.resetDate ? ` · plan resets ${credits.resetDate}` : ""}`,
       );
     for (const detail of resetDetails(account, now)) out.push(`   ${c("dim", detail)}`);
     for (const notice of resetAnnouncements(account, now)) {
@@ -138,9 +138,11 @@ export function renderReport(
   }
 
   const lanes = buildLanes(accounts, now);
-  out.push(
-    ` ${c("bold", "Where to spend next")}  ${c("dim", "(pts = weekly % left minus what even use would leave)")}`,
-  );
+  if (lanes.length > 0) {
+    out.push(
+      ` ${c("bold", "Where to spend next")}  ${c("dim", "(pts = weekly % left minus what even use would leave)")}`,
+    );
+  }
   let rank = 0;
   for (const lane of lanes) {
     if (lane.redundant) continue;
@@ -155,6 +157,54 @@ export function renderReport(
     );
   }
   if (footer) out.push("", c("dim", ` ${footer}`));
+  return out.join("\n");
+}
+
+export function renderCompactReport(
+  accounts,
+  { color = false, now = Date.now(), width = 100, refreshing = false, footer = "" } = {},
+) {
+  const c = painter(color);
+  const out = [`${c("bold", "Monitor")}  ${c("dim", refreshing ? "refreshing…" : "remaining")}`];
+  const labelWidth = Math.min(23, Math.floor(width / 3));
+  const indent = " ".repeat(labelWidth + 2);
+  for (const account of accounts) {
+    const blocked = blockedWindows(account, now);
+    const cells = effectiveWindows(account, now).map((window) => {
+      const reset = window.resetAwaitingRefresh ? "↻ due" : timeLeft(window.resetsAt, now);
+      const percent = c(
+        LEVEL_COLOR[blocked.has(window.id) ? "out" : level(window.remainingPct)],
+        blocked.has(window.id) ? "blocked" : `${Math.floor(window.remainingPct)}%`,
+      );
+      const label = window.label.replace(/\bweekly$/i, "7d").replace(/\b5-hour$/i, "5h");
+      return `${label} ${percent}${reset ? ` ${c("dim", reset)}` : ""}`;
+    });
+    const credits = creditBalance(account);
+    if (credits) {
+      cells.push(c(LEVEL_COLOR[credits.level], credits.text));
+      if (credits.resetDate) cells.push(c("dim", `plan ↻ ${credits.resetDate}`));
+    }
+    if (account.ok === false) {
+      cells.push(c("red", cells.length > 0 ? "stale" : "unavailable"));
+    }
+    if (cells.length === 0) cells.push(c("dim", "unavailable"));
+    const label =
+      account.label.length > labelWidth
+        ? `${account.label.slice(0, labelWidth - 1)}…`
+        : account.label;
+    let row = pad(c("bold", label), labelWidth) + "  ";
+    for (const [index, cell] of cells.entries()) {
+      const separator = index === 0 ? "" : "  ·  ";
+      if (visibleLength(row + separator + cell) > width && visibleLength(row) > indent.length) {
+        out.push(row);
+        row = indent + cell;
+      } else {
+        row += separator + cell;
+      }
+    }
+    out.push(row);
+  }
+  if (footer) out.push(c("dim", footer));
   return out.join("\n");
 }
 
@@ -239,6 +289,7 @@ function gaugeText(g, now) {
 }
 
 function poolText(p, now) {
+  if (p.credits && !p.weekly) return p.credits.text;
   if (p.credits) return `${gaugeText(p.weekly, now)}, on credits ${p.credits.text}`;
   if (p.weekly?.exhausted) return gaugeText(p.weekly, now);
   return [p.short, p.weekly]

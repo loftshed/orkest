@@ -29,7 +29,13 @@ import {
   renderTable,
   wrapText,
 } from "../lib/horde-view.mjs";
-import { jsonView, renderLine, renderReport, shouldUseColor } from "../lib/monitor/render.mjs";
+import {
+  jsonView,
+  renderCompactReport,
+  renderLine,
+  renderReport,
+  shouldUseColor,
+} from "../lib/monitor/render.mjs";
 import { getAccounts } from "../lib/monitor/store.mjs";
 import { coordinatorBrief, newRoom, observeRoom, writeCoordinatorBrief } from "../lib/rooms.mjs";
 import { cacheHome, configPath, orkFastBin, runtimeReference } from "../lib/runtime-paths.mjs";
@@ -67,12 +73,12 @@ ork rooms --help                (alias for ork hall)
 ork herdr-status                     (focused Herdr pane agent, plain text)
 ork setup [--dry-run] [--trust-codex-hooks] [--trust-orkest-commands|--untrust-orkest-commands]   (install mailbox, hooks and shell wrapper shortcuts)
 ork setup --trust-worktree [--cwd <repo>] [--json]   (review and approve the repository's .orkest/worktree.json setup command)
-ork label [--lines 1|2] -- codex|claude|agy|opencode|kiro [arguments]   (direct in Herdr; tmux footer elsewhere)
+ork label [--lines 1|2] -- codex|claude|agy|opencode|kiro [arguments]   (tmux footer outside Herdr and for standalone Kiro)
 ork progress --session ID --goal TEXT --task TEXT --stage working [--role ROLE]
 ork mention                         (agent name picker, opened by Ctrl+Alt+A)
 ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
 ork routes [--archetype <name>] [--json] [--width 120]
-ork quota [--line [--width N]|--json] [--refresh]
+ork quota [--details|--line [--width N]|--json] [--refresh]
 ork telemetry [--runs-dir <directory>] [--json] [--width 120]
 
 Interactive Horde opens a coordinator conversation alongside its swarm tree (default: Codex).
@@ -342,6 +348,7 @@ async function summaryCommand(argv, stdout) {
     command === "quota"
       ? {
           ...common,
+          details: { type: "boolean" },
           line: { type: "boolean" },
           refresh: { type: "boolean" },
           width: { type: "string" },
@@ -360,6 +367,8 @@ async function summaryCommand(argv, stdout) {
   }
   if (command === "quota") {
     if (values.line && values.json) throw new Error("Choose --line or --json");
+    if (values.details && (values.line || values.json))
+      throw new Error("--details requires the quota report");
     if (values.width !== undefined && !values.line) throw new Error("--width applies to --line");
     const lineWidth = values.width === undefined ? undefined : Number(values.width);
     if (lineWidth !== undefined && (!Number.isSafeInteger(lineWidth) || lineWidth < 20))
@@ -368,7 +377,10 @@ async function summaryCommand(argv, stdout) {
     let output;
     if (values.json) output = JSON.stringify(jsonView(accounts), null, 2);
     else if (values.line) output = renderLine(accounts, Date.now(), { width: lineWidth });
-    else output = renderReport(accounts, { color: shouldUseColor(stdout) });
+    else {
+      const render = values.details ? renderReport : renderCompactReport;
+      output = render(accounts, { color: shouldUseColor(stdout), width: stdout.columns });
+    }
     stdout.write(`${output}\n`);
     return accounts;
   }

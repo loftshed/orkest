@@ -1029,7 +1029,11 @@ fn sanitize_peer_message_tags(body: &str) -> String {
 }
 
 #[must_use]
-pub fn render_message(message: &Value, recipient: Option<&str>) -> String {
+pub fn render_message(
+    message: &Value,
+    recipient: Option<&str>,
+    coordinator_room: Option<&str>,
+) -> String {
     let sender = message.get("from").unwrap_or(&Value::Null);
     let addressed = message.get("to").unwrap_or(&Value::Null);
     let msg_id = message.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1082,17 +1086,30 @@ pub fn render_message(message: &Value, recipient: Option<&str>) -> String {
             xml_escape(post_id)
         ));
     }
+    if let Some(room) = coordinator_room {
+        attributes.push_str(&format!(" coordinator-room=\"{}\"", xml_escape(room)));
+    }
     let text = message.get("text").and_then(Value::as_str).unwrap_or("");
     let body = sanitize_peer_message_tags(text);
     format!("<peer-message {attributes}>\n{body}\n</peer-message>")
 }
 
 #[must_use]
-pub fn render_all(found: &[Value], recipient: Option<&str>) -> String {
+pub fn render_all(
+    found: &[Value],
+    recipient: Option<&str>,
+    roles: &BTreeMap<String, String>,
+) -> String {
     if found.is_empty() {
         return String::new();
     }
-    let blocks: Vec<String> = found.iter().map(|m| render_message(m, recipient)).collect();
+    let blocks: Vec<String> = found
+        .iter()
+        .map(|message| {
+            let room = message["id"].as_str().and_then(|id| roles.get(id));
+            render_message(message, recipient, room.map(String::as_str))
+        })
+        .collect();
     let mut hint = String::from(
         "Reply only when an answer or action is needed, using send(to=sender, replyTo=id). \
          Use wake=false for FYI or progress updates. Do not send standalone acknowledgement-only replies. \
@@ -1108,6 +1125,10 @@ pub fn render_all(found: &[Value], recipient: Option<&str>) -> String {
              send(channel=<that channel>, replyTo=id), or only its sender with send(to=sender, replyTo=id); channel \
              posts always go through the peer mailbox.",
         );
+    }
+    if !roles.is_empty() {
+        hint.insert(0, '\n');
+        hint.insert_str(0, crate::mailbox_coordination::NOTICE);
     }
     format!("{}\n\n{NOTICE}\n{hint}", blocks.join("\n\n"))
 }

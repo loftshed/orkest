@@ -12,23 +12,33 @@ PlasmoidItem {
 
     property var snapshot: null
     property bool refreshing: false
-    property bool iconOnly: false
+    property bool iconOnly: true
+    property string openAccount: ""
     property string failure: ""
     readonly property var accounts: snapshot ? snapshot.accounts : []
     readonly property bool vertical: Plasmoid.formFactor === PlasmaCore.Types.Vertical
     readonly property string summary: accounts.length ? accounts.map(function(account) {
-        return account.short + " " + (account.headline ? account.headline.text : "?");
-    }).join(vertical ? "\n" : "  ·  ") : "Monitor"
+        return account.short + " " + accountReading(account);
+    }).join(vertical ? "\n" : " · ") : "Monitor"
     readonly property string hoverDetails: accounts.length ? accounts.map(function(account) {
         const windows = (account.windows || []).map(function(w) {
             return w.label + " " + Math.floor(w.remainingPct) + "%";
         }).join(", ");
-        return account.label + ": " + (windows || (account.headline ? account.headline.text : "?"));
-    }).join("\n") : "Subscription quota remaining · Click for limits and reset times"
+        const credit = account.credits ? account.credits.text : "";
+        return account.label + ": " + ([windows, credit].filter(Boolean).join(" · ") || "Unavailable")
+            + (account.ok === false && (windows || credit) ? " (stale)" : "");
+    }).join("\n") : "Click for quota and balances"
 
     preferredRepresentation: compactRepresentation
-    toolTipMainText: "Monitor · " + summary
+    toolTipMainText: "Monitor"
     toolTipSubText: failure || hoverDetails
+
+    function accountReading(account) {
+        const headline = account.headline;
+        if (!headline || headline.text === "?") return "—";
+        const value = headline.unit ? headline.text : headline.text + "%";
+        return value + (account.ok === false ? " !" : "");
+    }
 
     function refresh(force) {
         if (refreshing) return;
@@ -91,18 +101,18 @@ PlasmoidItem {
     }
 
     fullRepresentation: ColumnLayout {
-        Layout.minimumWidth: Kirigami.Units.gridUnit * 22
-        Layout.preferredWidth: Kirigami.Units.gridUnit * 26
-        Layout.minimumHeight: Kirigami.Units.gridUnit * 20
-        Layout.preferredHeight: Kirigami.Units.gridUnit * 30
+        Layout.minimumWidth: Kirigami.Units.gridUnit * 15
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 18
+        Layout.minimumHeight: Kirigami.Units.gridUnit * 12
+        Layout.preferredHeight: Kirigami.Units.gridUnit * (root.openAccount ? 23 : 14)
         spacing: Kirigami.Units.smallSpacing
 
         RowLayout {
             Layout.fillWidth: true
-            Layout.margins: Kirigami.Units.largeSpacing
+            Layout.margins: Kirigami.Units.smallSpacing
             Kirigami.Heading {
                 text: "Monitor"
-                level: 2
+                level: 3
                 Layout.fillWidth: true
             }
             QQC2.BusyIndicator {
@@ -132,7 +142,7 @@ PlasmoidItem {
 
             ColumnLayout {
                 width: parent.width
-                spacing: Kirigami.Units.largeSpacing
+                spacing: Kirigami.Units.smallSpacing
 
                 PlasmaComponents.Label {
                     Layout.fillWidth: true
@@ -148,29 +158,50 @@ PlasmoidItem {
                     delegate: ColumnLayout {
                         id: accountSection
                         required property var modelData
+                        readonly property bool detailsOpen: root.openAccount === modelData.id
                         Layout.fillWidth: true
-                        Layout.leftMargin: Kirigami.Units.largeSpacing
-                        Layout.rightMargin: Kirigami.Units.largeSpacing
+                        Layout.leftMargin: Kirigami.Units.smallSpacing
+                        Layout.rightMargin: Kirigami.Units.smallSpacing
+                        spacing: Kirigami.Units.smallSpacing
 
-                        Kirigami.Heading {
+                        QQC2.ItemDelegate {
                             Layout.fillWidth: true
-                            level: 3
                             text: accountSection.modelData.label
+                            Accessible.name: text + " · " + root.accountReading(accountSection.modelData)
+                            highlighted: accountSection.detailsOpen
+                            onClicked: root.openAccount = accountSection.detailsOpen ? "" : accountSection.modelData.id
+                            contentItem: RowLayout {
+                                PlasmaComponents.Label {
+                                    Layout.fillWidth: true
+                                    text: accountSection.modelData.label
+                                    elide: Text.ElideRight
+                                }
+                                PlasmaComponents.Label {
+                                    text: root.accountReading(accountSection.modelData)
+                                    font.bold: true
+                                }
+                                Kirigami.Icon {
+                                    source: accountSection.detailsOpen ? "go-up-symbolic" : "go-down-symbolic"
+                                    implicitHeight: Kirigami.Units.iconSizes.small
+                                    implicitWidth: implicitHeight
+                                }
+                            }
                         }
                         PlasmaComponents.Label {
                             Layout.fillWidth: true
-                            visible: accountSection.modelData.ok === false
+                            visible: accountSection.detailsOpen && accountSection.modelData.ok === false
                             text: accountSection.modelData.error || "Quota unavailable"
                             wrapMode: Text.Wrap
                             color: Kirigami.Theme.neutralTextColor
                         }
                         PlasmaComponents.Label {
-                            visible: accountSection.modelData.ok === false && accountSection.modelData.windows.length > 0
+                            visible: accountSection.detailsOpen && accountSection.modelData.ok === false
+                                && (accountSection.modelData.windows.length > 0 || accountSection.modelData.credits)
                             text: "Showing the last successful reading"
                             color: Kirigami.Theme.neutralTextColor
                         }
                         Repeater {
-                            model: accountSection.modelData.windows
+                            model: accountSection.detailsOpen ? accountSection.modelData.windows : []
                             delegate: ColumnLayout {
                                 id: quota
                                 required property var modelData
@@ -189,13 +220,6 @@ PlasmoidItem {
                                         font.bold: true
                                     }
                                 }
-                                QQC2.ProgressBar {
-                                    Layout.fillWidth: true
-                                    from: 0
-                                    to: 100
-                                    value: quota.modelData.remainingPct
-                                    Accessible.name: quota.modelData.label + " quota remaining"
-                                }
                                 PlasmaComponents.Label {
                                     Layout.fillWidth: true
                                     text: root.resetText(quota.modelData)
@@ -212,8 +236,22 @@ PlasmoidItem {
                             }
                         }
                         PlasmaComponents.Label {
-                            visible: Boolean(accountSection.modelData.credits)
-                            text: accountSection.modelData.credits ? "Credit balance: " + accountSection.modelData.credits.text : ""
+                            readonly property var credits: accountSection.modelData.credits
+                            Layout.fillWidth: true
+                            visible: accountSection.detailsOpen && Boolean(credits)
+                            wrapMode: Text.Wrap
+                            text: credits ? credits.text + " left" + (credits.resetDate ? " · plan resets " + credits.resetDate : "") : ""
+                        }
+                        Repeater {
+                            model: accountSection.detailsOpen && accountSection.modelData.provider === "kiro"
+                                ? (accountSection.modelData.notes || []) : []
+                            delegate: PlasmaComponents.Label {
+                                required property string modelData
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                text: modelData
+                                opacity: 0.8
+                            }
                         }
                         Kirigami.Separator { Layout.fillWidth: true }
                     }

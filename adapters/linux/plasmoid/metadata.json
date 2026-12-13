@@ -3,7 +3,7 @@
   "KPlugin": {
     "Id": "com.loftshed.monitor",
     "Name": "Monitor",
-    "Description": "Remaining Claude, Codex and Antigravity quota",
+    "Description": "Remaining AI quota and credit balances",
     "Icon": "office-chart-bar",
     "Category": "System Information",
     "License": "MIT",

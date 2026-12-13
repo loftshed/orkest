@@ -465,6 +465,52 @@ def agy_terminal_gate(command: list[str], env: dict[str, str] | None = None) -> 
     return None
 
 
+def private_tmux_server(target: dict[str, Any]) -> str | None:
+    server = target.get("terminalServer")
+    if isinstance(server, str) and re.fullmatch(r"orkest-label-[0-9a-f]{12}", server) and shutil.which("tmux"):
+        return server
+    return None
+
+
+def wake_kiro_pane(base: Path, target: dict[str, Any], server: str, pane: str, message_id: str) -> dict:
+    """Wake Kiro only from its empty V3 prompt. A draft or dialog lacks the empty-input hint."""
+    import peer_mailbox as mailbox
+
+    marker = base / "wakes" / mailbox.session_key(target["session"]) / "kiro-wake.json"
+    if recent_marker(marker, base, target):
+        return {"status": "queued", "reason": "mailbox wake already queued for this recipient"}
+    command = ["tmux", "-L", server]
+    screen = subprocess.run(
+        [*command, "capture-pane", "-p", "-J", "-t", pane], capture_output=True, text=True, timeout=3, check=False
+    )
+    lines = [line.strip() for line in screen.stdout.splitlines() if line.strip()]
+    if screen.returncode or not lines or not re.fullmatch(r"›\s+ask a question or describe a task\s+↵", lines[-1]):
+        return {"status": "queued", "reason": "Kiro is not showing an empty prompt"}
+    current = mailbox.load(mailbox.peer_path(base, target["session"])) or {}
+    if (
+        current.get("state") != "idle"
+        or current.get("cwdSource") != "hook"
+        or current.get("terminalServer") != server
+        or current.get("herdrPaneId")
+        or not unread(base, target, message_id)
+    ):
+        return {"status": "queued", "reason": "Kiro or its inbox changed before the wake"}
+    mailbox.write(marker, {"id": message_id, "requestedAt": mailbox.stamp()})
+    try:
+        sent = subprocess.run(
+            [*command, "send-keys", "-t", pane, "-l", notification(message_id), ";", "send-keys", "-t", pane, "Enter"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        sent = None
+    if sent is not None and sent.returncode == 0:
+        return {"status": "scheduled", "transport": "tmux-pane", "pane": pane}
+    return {"status": "unavailable", "phase": "unknown", "reason": "tmux did not confirm the Kiro wake"}
+
+
 def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, Any]) -> dict[str, Any] | None:
     """Terminal-level PTY wake fallback (Herdr pane or Orkest tmux pane) when native harness control is unavailable."""
     if target.get("isSubagent") or target.get("delegatedRun"):
@@ -556,8 +602,7 @@ def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, An
         return None
     if isinstance(herdr_pane_id, str) and herdr_pane_id.strip():
         return None
-    server = target.get("terminalServer")
-    if isinstance(server, str) and re.fullmatch(r"orkest-label-[0-9a-f]{12}", server) and shutil.which("tmux"):
+    if server := private_tmux_server(target):
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             listed = subprocess.run(
                 [
@@ -591,6 +636,10 @@ def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, An
                             pane_in_mode = (getattr(mode_check, "stdout", "") or "").strip() or "0"
                             if pane_in_mode != "0":
                                 return None
+                            if target.get("harness") == "kiro":
+                                if mode_check.returncode or mode_check.stdout.strip() != "0":
+                                    return None
+                                return wake_kiro_pane(base, target, server, pane_id, message_id)
                             if target.get("harness") == "gemini" and (
                                 gate := agy_terminal_gate(["tmux", "-L", server, "capture-pane", "-p", "-t", pane_id])
                             ):
@@ -623,9 +672,7 @@ def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, An
 def wake(target: dict, message_id: str, *, base: Path | None = None, retry: bool = False) -> dict:
     """Try once to wake an idle recipient for unread mail. `retry` marks an automatic recovery attempt, which
     holds back wherever a first attempt may still submit (a Claude session waiting for input)."""
-    if target.get("harness") == "kiro":
-        return with_phase({"status": "queued", "reason": "Kiro checks its mailbox on the next prompt"})
-    if target.get("harness") not in {"codex", "opencode", "claude", "gemini"}:
+    if target.get("harness") not in {"codex", "opencode", "claude", "gemini", "kiro"}:
         return with_phase(
             {"status": "unsupported", "reason": "this harness has no mailbox wake adapter; message remains queued"}
         )
@@ -645,6 +692,13 @@ def wake(target: dict, message_id: str, *, base: Path | None = None, retry: bool
                 return with_phase({"status": "queued", "reason": "recipient is resting after a quota handoff"})
             if not unread(base, target, message_id):
                 return with_phase({"status": "queued", "reason": "message already handled or outside this project"})
+            if target["harness"] == "kiro":
+                if peer.get("herdrPaneId") or not private_tmux_server(peer):
+                    return with_phase({"status": "queued", "reason": "Kiro checks its mailbox on the next prompt"})
+                return with_phase(
+                    wake_terminal_pane(base, peer, {"id": message_id})
+                    or {"status": "queued", "reason": "Kiro is busy or its Orkest pane is unavailable"}
+                )
             adapter = {"codex": wake_codex, "gemini": wake_gemini, "claude": wake_claude}.get(
                 target["harness"], wake_opencode
             )
@@ -735,5 +789,7 @@ def wake_health(target: dict, *, base: Path | None = None) -> dict:
             "opencode-queue", native, "native OpenCode session" if native else "no native OpenCode session id"
         )
     if harness == "kiro":
+        if not peer.get("herdrPaneId") and private_tmux_server(peer):
+            return health("tmux-pane", True, "Orkest footer recorded; pane and empty prompt are checked on send")
         return health("turn-hook", False, "Kiro checks its mailbox on the next prompt")
     return health("none", False, "this harness has no mailbox wake adapter")

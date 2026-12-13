@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -19,9 +20,17 @@ import { normalizeAccountTags } from "./policy.mjs";
 import { fetchAntigravity } from "./providers/antigravity.mjs";
 import { fetchClaude } from "./providers/claude.mjs";
 import { fetchCodex } from "./providers/codex.mjs";
+import { fetchKiro } from "./providers/kiro.mjs";
+import { fetchOpenRouter, openRouterAuthPath, openRouterKey } from "./providers/openrouter.mjs";
 import { observeResets } from "./resets.mjs";
 
-const FETCHERS = { claude: fetchClaude, codex: fetchCodex, antigravity: fetchAntigravity };
+const FETCHERS = {
+  claude: fetchClaude,
+  codex: fetchCodex,
+  antigravity: fetchAntigravity,
+  kiro: fetchKiro,
+  openrouter: fetchOpenRouter,
+};
 
 export const CONFIG_PATH = expandHome(
   process.env.MONITOR_CONFIG ?? path.join(homedir(), ".config", "monitor", "config.json"),
@@ -172,6 +181,7 @@ function isMatchingCachedProbe(entry, provider, probe) {
     typeof entry.accountHome === "string" &&
     probe.accountHome != null &&
     entry.accountHome === probe.accountHome &&
+    entry.credentialId === probe.credentialId &&
     (provider !== "antigravity" || !hasAntigravityProbeMismatch(entry, probe))
   );
 }
@@ -192,6 +202,7 @@ function staleIds(config, snapshot, maxAgeMs, now) {
       const expectedHome = probe.accountHome;
       const hasHomeChanged =
         (entry?.accountHome != null && entry.accountHome !== expectedHome) ||
+        entry?.credentialId !== probe.credentialId ||
         (a.provider === "antigravity" && hasAntigravityProbeMismatch(entry, probe));
       const lastAttempt = Math.max(entry?.fetchedAt ?? 0, entry?.errorAt ?? 0);
       const limit = maxAgeMs < 0 ? maxAgeMs : Math.max(maxAgeMs, floor);
@@ -238,6 +249,26 @@ function normalizeProviderEnv(env, keys) {
  */
 function resolveAccountProbe(account, config = {}) {
   const mergedConfigEnv = { ...config.env, ...account.env };
+  if (account.provider === "kiro") {
+    const env = childEnv(mergedConfigEnv);
+    const home = canonicalPath(env.HOME || homedir());
+    const kiroHome =
+      env.KIRO_HOME && path.isAbsolute(env.KIRO_HOME) ? canonicalPath(env.KIRO_HOME) : null;
+    const accountHome =
+      kiroHome && !`${home}/`.startsWith(`${kiroHome.replace(/\/$/, "")}/`)
+        ? kiroHome
+        : canonicalPath(path.join(home, ".kiro"));
+    return { accountHome, envOverrides: { KIRO_HOME: accountHome } };
+  }
+  if (account.provider === "openrouter") {
+    const env = childEnv(mergedConfigEnv);
+    const accountHome = canonicalPath(openRouterAuthPath(env, env.HOME || homedir()));
+    const openRouterApiKey = openRouterKey(account, env, accountHome);
+    const credentialId = openRouterApiKey
+      ? createHash("sha256").update(openRouterApiKey).digest("hex")
+      : null;
+    return { accountHome, credentialId, openRouterApiKey, envOverrides: {} };
+  }
   if (account.provider === "claude") {
     const rawHome =
       typeof mergedConfigEnv.HOME === "string" && mergedConfigEnv.HOME.trim()
@@ -339,7 +370,7 @@ async function fetchAccount(account, config, previous) {
   try {
     const data = await FETCHERS[account.provider](
       { ...account, timeoutMs, env: { ...config.env, ...account.env, ...envOverrides } },
-      { now: started },
+      { now: started, openRouterApiKey: probe.openRouterApiKey },
     );
     const now = Date.now();
     const elapsedMs = Math.round(performance.now() - startTick);
@@ -347,6 +378,7 @@ async function fetchAccount(account, config, previous) {
       id: account.id,
       provider: account.provider,
       accountHome,
+      ...(probe.credentialId !== undefined && { credentialId: probe.credentialId }),
       ...(account.provider === "claude" && {
         claudeConfigDir: data.claudeConfigDir ?? claudeConfigDir ?? null,
         unsetClaudeConfigDir: data.unsetClaudeConfigDir ?? unsetClaudeConfigDir ?? false,
@@ -377,6 +409,7 @@ async function fetchAccount(account, config, previous) {
       id: account.id,
       provider: account.provider,
       accountHome: accountHome ?? (isSameHome ? (previous.accountHome ?? null) : null),
+      ...(probe.credentialId !== undefined && { credentialId: probe.credentialId }),
       ...(account.provider === "antigravity" && {
         appDataDir: appDataDir ?? null,
         geminiCliHome: geminiCliHome ?? null,

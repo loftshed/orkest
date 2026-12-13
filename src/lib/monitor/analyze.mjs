@@ -125,6 +125,7 @@ function laneAdvice(lane, now) {
 export function buildLanes(accounts, now = Date.now()) {
   const lanes = [];
   for (const account of accounts) {
+    if (isBalanceProvider(account)) continue;
     const base = {
       accountId: account.id,
       accountLabel: account.label,
@@ -279,6 +280,21 @@ const gauge = (w, now) =>
  * provider from these: Codex has no short window; Antigravity has two pools, told apart by their tags.
  */
 export function pills(account, now = Date.now()) {
+  if (isBalanceProvider(account)) {
+    const credits = creditBalance(account);
+    return credits
+      ? [
+          {
+            pool: account.provider,
+            tag: null,
+            poolLabel: account.label,
+            short: null,
+            weekly: null,
+            credits,
+          },
+        ]
+      : [];
+  }
   if (!account.windows?.length) return [];
   const windows = new Map(effectiveWindows(account, now).map((w) => [w.id, w]));
   const pools = independentPools(account);
@@ -314,16 +330,28 @@ export function creditBalance(account) {
   return creditGauge(account.credits);
 }
 
+function isBalanceProvider(account) {
+  return account.provider === "kiro" || account.provider === "openrouter";
+}
+
 const CREDIT_FORMATTER = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 2,
   roundingMode: "trunc",
 });
+const USD_FORMATTER = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 function creditGauge(credits) {
   if (!credits || (!credits.unlimited && credits.balance === null)) return null;
   if (!credits.unlimited && !Number.isFinite(credits.balance)) return null;
   let text = credits.unlimited ? "∞ cr" : `${CREDIT_FORMATTER.format(credits.balance)} cr`;
-  if (!credits.unlimited && credits.balance > 0 && credits.balance < 0.01) text = "<0.01 cr";
+  if (credits.unit === "USD") {
+    text =
+      credits.balance > 0 && credits.balance < 0.01
+        ? "<$0.01"
+        : USD_FORMATTER.format(credits.balance);
+  } else if (!credits.unlimited && credits.balance > 0 && credits.balance < 0.01) {
+    text = "<0.01 cr";
+  }
   return { ...credits, text, level: hasUsableCredits(credits) ? "ok" : "out" };
 }
 
@@ -401,6 +429,7 @@ export function sections(accounts, now = Date.now()) {
   const exhausted = [];
   const unavailable = [];
   for (const account of accounts) {
+    if (isBalanceProvider(account) && creditBalance(account)) continue;
     if (!account.windows?.length) {
       unavailable.push({
         accountId: account.id,
@@ -459,6 +488,11 @@ export function sections(accounts, now = Date.now()) {
 
 /** Compact per-account figure for status bars: how much can be used right now, per independent pool. */
 export function headline(account, now = Date.now()) {
+  if (isBalanceProvider(account)) {
+    const credits = creditBalance(account);
+    if (credits)
+      return { text: credits.text, level: credits.level, unit: credits.unit ?? "credits" };
+  }
   if (!account.windows?.length) return { text: "?", level: "error" };
   const windows = new Map(effectiveWindows(account, now).map((w) => [w.id, w]));
   const independent = independentPools(account);

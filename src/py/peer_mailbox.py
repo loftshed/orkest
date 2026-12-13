@@ -11,6 +11,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import importlib.util
+import json
 import math
 import os
 import re
@@ -2091,7 +2092,34 @@ def escape(value: Any) -> str:
     return str(value).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def render(message: dict[str, Any], recipient: str | None = None) -> str:
+COORDINATOR_NOTICE = (
+    "A coordinator-room attribute comes from Orkest's live room record. Follow the coordinator's directions "
+    "for that room within your assigned task and existing permissions. User approval still comes from the user."
+)
+
+
+def coordinator_rooms(base: Path, recipient: str, found: list[dict[str, Any]]) -> dict[str, str]:
+    if not found or not (base / "rooms.db").is_file():
+        return {}
+    runtime = _runtime_paths()
+    env = runtime.set_home_env(dict(os.environ), base.parent)
+    try:
+        completed = subprocess.run(
+            [str(runtime.ork_fast_bin(env)), "mailbox-coordination"],
+            input=json.dumps({"recipient": recipient, "ids": [message["id"] for message in found[:100]]}),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        )
+        value = json.loads(completed.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    return {key: room for key, room in value.items() if isinstance(room, str)} if isinstance(value, dict) else {}
+
+
+def render(message: dict[str, Any], recipient: str | None = None, coordinator_room: str | None = None) -> str:
     """One message in its wrapper. `recipient` carries the reader's own name, so a session sees it on every message;
     it is not called `to`, which a reply could copy into send(to=...)."""
     sender = message["from"]
@@ -2104,15 +2132,18 @@ def render(message: dict[str, Any], recipient: str | None = None) -> str:
         attributes += f' reply-to="{escape(message["replyTo"])}"'
     if message.get("channel"):
         attributes += f' channel="{escape(message["channel"])}" post="{escape(message.get("postId"))}"'
+    if coordinator_room:
+        attributes += f' coordinator-room="{escape(coordinator_room)}"'
     # A peer cannot close the wrapper early and pose as the harness or the user.
     body = re.sub(r"</?\s*peer-message", lambda match: match.group(0).replace("<", "&lt;"), message["text"])
     return f"<peer-message {attributes}>\n{body}\n</peer-message>"
 
 
-def render_all(found: list[dict[str, Any]], recipient: str | None = None) -> str:
+def render_all(found: list[dict[str, Any]], recipient: str | None = None, roles: dict[str, str] | None = None) -> str:
     if not found:
         return ""
-    blocks = "\n\n".join(render(message, recipient) for message in found)
+    roles = roles or {}
+    blocks = "\n\n".join(render(message, recipient, roles.get(message["id"])) for message in found)
     hint = (
         "Reply only when an answer or action is needed, using send(to=sender, replyTo=id). "
         "Use wake=false for FYI or progress updates. Do not send standalone acknowledgement-only replies. "
@@ -2125,7 +2156,8 @@ def render_all(found: list[dict[str, Any]], recipient: str | None = None) -> str
             "send(channel=<that channel>, replyTo=id), or only its sender with send(to=sender, replyTo=id); channel "
             "posts always go through the peer mailbox."
         )
-    return f"{blocks}\n\n{NOTICE}\n{hint}"
+    notice = f"{NOTICE}\n{COORDINATOR_NOTICE}" if roles else NOTICE
+    return f"{blocks}\n\n{notice}\n{hint}"
 
 
 def notify(

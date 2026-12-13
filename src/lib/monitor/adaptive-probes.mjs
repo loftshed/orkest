@@ -3,7 +3,13 @@ const WINDOW = 128;
 const WARMUP = 5;
 const MAX_BACKOFF_MS = 5 * 60_000;
 
-export const PROBE_CEILINGS_MS = { claude: 90_000, codex: 30_000, antigravity: 60_000 };
+export const PROBE_CEILINGS_MS = {
+  claude: 90_000,
+  codex: 30_000,
+  antigravity: 60_000,
+  kiro: 15_000,
+  openrouter: 10_000,
+};
 
 export function probeTimeoutError(message) {
   return Object.assign(new Error(message), { code: "MONITOR_PROBE_TIMEOUT" });

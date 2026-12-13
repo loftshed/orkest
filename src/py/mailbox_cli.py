@@ -710,7 +710,8 @@ def main(argv: list[str] | None = None) -> int:
                 if request:
                     output["feedbackRequest"] = request
             if args.format == "context" and "messages" in output:
-                print(_MB.render_all(output["messages"]))
+                found = output["messages"]
+                print(_MB.render_all(found, roles=_MB.coordinator_rooms(base, me["session"], found)))
                 return 12 if output.get("status") == "timed_out" else 0
         print(json.dumps(output, ensure_ascii=True, indent=None if args.format == "json" else 2))
         if isinstance(output, dict) and output.get("status") == "timed_out":

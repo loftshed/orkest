@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import { resolveBinary } from "./exec.mjs";
+import { openRouterAuthPath, openRouterKey } from "./providers/openrouter.mjs";
 
 const has = (name) => {
   try {
@@ -43,7 +44,7 @@ function discoverProfileNames(home, prefix, markers) {
 /**
  * Builds a starter config from what is installed on this machine: default profiles and any extra
  * `~/.claude-<name>`, `~/.codex-<name>`, and `~/.antigravity-<name>` multi-account directories.
- * Only checks that files exist; never reads credentials or guesses account categories.
+ * Checks whether an OpenRouter credential is present without copying it into the generated config.
  */
 export function detectConfig({ home = homedir(), binaries = has, env = process.env } = {}) {
   const accounts = [];
@@ -118,6 +119,17 @@ export function detectConfig({ home = homedir(), binaries = has, env = process.e
         },
       });
     }
+  }
+  if (binaries("kiro-cli")) {
+    accounts.push({ id: "kiro", provider: "kiro", label: "Kiro", short: "KI" });
+  }
+  if (openRouterKey({}, env, openRouterAuthPath(env, home))) {
+    accounts.push({
+      id: "openrouter",
+      provider: "openrouter",
+      label: "OpenCode · OpenRouter",
+      short: "OR",
+    });
   }
   // Corporate TLS inspection: carry an extra CA bundle through to the child CLIs.
   const configEnv = env.NODE_EXTRA_CA_CERTS

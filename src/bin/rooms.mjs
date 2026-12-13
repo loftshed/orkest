@@ -54,6 +54,7 @@ ork rooms start-fresh [--cwd PATH] [--objective TEXT] [--team TEAM] [--engine EN
 ork rooms reactivate --room ID   (explicit resume of an archived room)
 ork rooms cancel --room ID [--member ID] [--reason TEXT]   (stop owned runs; native interruption is reported uncertain)
 ork hall promote [--session ID] [--room ID] [--objective TEXT] [--cwd PATH]   (adopt this live conversation as coordinator)
+                 [--announce-coordinator]   (identify this coordinator in room members' Orkest mail)
 ork rooms resume-status [--cwd PATH] [--json]   (read-only resume history)
 ork rooms show --room ID [--json]
 ork hall marks --room ID --member ID [--json]   (read marked diff lines; also ork rooms marks)
@@ -131,6 +132,7 @@ export async function roomsCommand(
       "confirm-low-quota": { type: "boolean" },
       all: { type: "boolean" },
       "keep-worktree": { type: "boolean" },
+      "announce-coordinator": { type: "boolean" },
       "verify-command": { type: "string", multiple: true },
       "protect-path": { type: "string", multiple: true },
       ...Object.fromEntries(
@@ -235,6 +237,7 @@ export async function roomsCommand(
           objective: values.objective,
           cwd: values.cwd,
           engine: values.engine,
+          announceCoordinator: values["announce-coordinator"],
         },
         { root, env, ...(refreshTerminal && { refresh: refreshTerminal }) },
       );

@@ -29,6 +29,10 @@ import peer_mailbox as mailbox  # noqa: E402
 import room_store  # noqa: E402
 
 
+def bar_with_usage(left, usage, width=200):
+    return f"{left:<{width - len(usage)}}{usage}\n"
+
+
 class AgentStatuslineTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -36,6 +40,11 @@ class AgentStatuslineTests(unittest.TestCase):
         self.home = Path(temporary.name)
         self.base = self.home / "mailbox-v1"
         self.environment = {**os.environ, "AGENT_EXECUTOR_HOME": str(self.home)}
+        self.environment.update(
+            MONITOR_CACHE_DIR=str(self.home / "monitor-cache"),
+            MONITOR_CONFIG=str(self.home / "monitor-config.json"),
+            MONITOR_BIN="/usr/bin/false",
+        )
         self.environment.pop("NO_COLOR", None)
         self.environment.pop("ORK_GLYPHS", None)
         self.peer("claude-123", "snorfle-opus-high-project-23", "claude")
@@ -72,6 +81,54 @@ class AgentStatuslineTests(unittest.TestCase):
     def fields(self, session="claude-123"):
         return json.loads(self.run_status("--session", session, "--json", "--width", "200"))
 
+    def test_kiro_footer_shows_the_full_routing_name(self):
+        self.peer("kiro-87", "snorfle-project-87", "kiro", person="snorfle")
+        line = self.run_status("--session", "kiro-87", "--harness", "kiro", "--plain", "--width", "200")
+        self.assertEqual(
+            line,
+            bar_with_usage(
+                "snorfle-project-87 | — / — | repo : project | stage : not set | goal : not set | task : not set",
+                "cr —",
+            ),
+        )
+
+    def test_footer_keeps_the_current_accounts_weekly_badge_in_a_narrow_pane(self):
+        profile = self.home / "codex-work"
+        self.peer("codex-usage", "snorfle-gpt-high-project-42", "codex", accountHome=str(profile), model="gpt-6.2-sol")
+        cache = Path(self.environment["MONITOR_CACHE_DIR"])
+        cache.mkdir()
+        windows = [
+            {"id": "weekly", "windowMins": 10_080, "remainingPct": 42.5},
+            {"id": "5h", "windowMins": 300, "remainingPct": 5},
+        ]
+        (cache / "snapshot.json").write_text(
+            json.dumps(
+                {
+                    "accounts": {
+                        "codex-work": {
+                            "provider": "codex",
+                            "accountHome": str(profile),
+                            "fetchedAt": int(time.time() * 1000),
+                            "ok": True,
+                            "windows": windows,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        for width in (32, 42, 72, 120):
+            with self.subTest(width=width):
+                args = ("--session", "codex-usage", "--width", str(width))
+                line = self.run_status(*args, "--plain").rstrip("\n")
+                self.assertTrue(line.endswith("  7d 42%"), line)
+                self.assertEqual(len(line), width)
+                identity = json.loads(self.run_status(*args, "--json"))
+                self.assertEqual(identity["label"] + identity["details"], line)
+                tmux_line = re.sub(r"#\[[^]]*\]", "", self.run_status(*args, "--tmux")).rstrip("\n")
+                self.assertTrue(tmux_line.endswith("7d 42%   "), tmux_line)
+                self.assertEqual(len(tmux_line), width)
+
     def room(self, *, title="Build a footer", session="claude-123", name="room-a", dispatch=None):
         member = {
             "id": "agent-1",
@@ -103,7 +160,10 @@ class AgentStatuslineTests(unittest.TestCase):
         )
         self.assertEqual(
             line,
-            "snorfle | opus-4 / high | repo : project | stage : not set | goal : not set | task : not set\n",
+            bar_with_usage(
+                "snorfle | opus-4 / high | repo : project | stage : not set | goal : not set | task : not set",
+                "7d —",
+            ),
         )
         line = self.run_status(
             "--plain",
@@ -113,7 +173,10 @@ class AgentStatuslineTests(unittest.TestCase):
         )
         self.assertEqual(
             line,
-            "snoobix | gemini-pro / low | repo : project | stage : not set | goal : not set | task : not set\n",
+            bar_with_usage(
+                "snoobix | gemini-pro / low | repo : project | stage : not set | goal : not set | task : not set",
+                "7d —",
+            ),
         )
         deduped = self.run_status(
             "--plain",
@@ -130,7 +193,10 @@ class AgentStatuslineTests(unittest.TestCase):
         )
         self.assertEqual(
             deduped,
-            "snoobix | Gemini 4 Argon / medium | repo : project | stage : not set | goal : not set | task : not set\n",
+            bar_with_usage(
+                "snoobix | Gemini 4 Argon / medium | repo : project | stage : not set | goal : not set | task : not set",
+                "7d —",
+            ),
         )
         self.peer("gemini-456", "snoobix-gemini-4-argon-medium-project-56", "gemini", model="gemini-4-argon-medium")
         fields = self.fields("gemini-456")
@@ -255,7 +321,11 @@ class AgentStatuslineTests(unittest.TestCase):
         )
         self.assertEqual(
             re.sub(r"\x1b\[[0-9;]*m", "", colored),
-            " 󰚩   snorfle | — / — | repo : project | stage : not set | goal : not set | task : not set\n",
+            bar_with_usage(
+                " 󰚩   snorfle | — / — | repo : project | stage : not set | goal : not set | task : not set",
+                "7d —",
+                width=197,
+            ),
         )
         self.assertNotIn("\x1b[48;5;", colored[28:])
         unicode_colored = self.run_status(
@@ -538,7 +608,7 @@ class AgentStatuslineTests(unittest.TestCase):
             "1",
             payload={"session_id": "claude-123", "model": {"id": "opus-4"}, "effort": {"level": "high"}},
         )
-        self.assertEqual(line1, "snorfle | opus-4 / high | repo : project\n")
+        self.assertEqual(line1, bar_with_usage("snorfle | opus-4 / high | repo : project", "7d —"))
         line2 = self.run_status(
             "--plain",
             "--width",

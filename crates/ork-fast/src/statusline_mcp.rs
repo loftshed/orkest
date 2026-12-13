@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{self, BufRead, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -102,7 +103,7 @@ pub(crate) fn minimal_tree(state: &Value) -> Value {
 }
 
 /// The same parts, colors and weights as the `ork-fast statusline` bar, as a Codex UI tree.
-pub(crate) fn identity_tree(item: &Value, width: usize, nerd: bool) -> Value {
+fn identity_tree(item: &Value, width: usize, nerd: bool, justify_usage: bool) -> Value {
     let color = item
         .get("color")
         .and_then(Value::as_u64)
@@ -133,7 +134,14 @@ pub(crate) fn identity_tree(item: &Value, width: usize, nerd: bool) -> Value {
         )],
     });
     let mut children = Vec::new();
-    for (key, text) in statusline::line_parts(item, width.saturating_sub(pad), 0) {
+    let mut usage = None;
+    for (key, mut text) in statusline::line_parts(item, width.saturating_sub(pad), 0) {
+        if key == "usage-gap" {
+            if justify_usage {
+                continue;
+            }
+            text = " | ".to_string();
+        }
         let mut props = serde_json::Map::new();
         if let Some(c) = statusline::part_color(&key, name_color, stage, health) {
             props.insert("color".to_string(), json!(xterm_hex(c)));
@@ -141,13 +149,27 @@ pub(crate) fn identity_tree(item: &Value, width: usize, nerd: bool) -> Value {
         if statusline::part_bold(&key) {
             props.insert("weight".to_string(), json!("bold"));
         }
-        children.push(text_node(text, Value::Object(props)));
+        if justify_usage && key == "usage" {
+            // Keep the label and amount in a single field even when the composer narrows.
+            usage = Some(text_node(text.replace(' ', "\u{a0}"), Value::Object(props)));
+        } else {
+            children.push(text_node(text, Value::Object(props)));
+        }
     }
-    json!({
+    let identity = json!({
         "type": "row",
         "props": {"gap": 1, "wrap": "nowrap"},
         "children": [swatch, {"type": "text", "children": children}],
-    })
+    });
+    if let Some(usage) = usage {
+        json!({
+            "type": "row",
+            "props": {"gap": 2, "wrap": "nowrap", "justify": "between"},
+            "children": [identity, usage],
+        })
+    } else {
+        identity
+    }
 }
 
 fn tmux_socket_exists(server: &str) -> bool {
@@ -188,12 +210,36 @@ pub(crate) fn tmux_footer_draws(peer: Option<&Value>) -> bool {
 }
 
 fn bar_width() -> usize {
-    env::var("COLUMNS")
+    std::fs::File::open("/dev/tty")
         .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|&w| w > 0)
+        .and_then(|tty| statusline::tty_columns_fd(tty.as_raw_fd()))
+        .or_else(|| {
+            env::var("COLUMNS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .filter(|&w| w > 0)
+        })
         .unwrap_or(DEFAULT_WIDTH)
         .clamp(32, 1000)
+}
+
+fn supports_row_justify(state: &Value) -> bool {
+    if state["app"]["ui_extensions_version"]
+        .as_u64()
+        .is_some_and(|version| version >= 1)
+    {
+        return true;
+    }
+    // Row alignment entered the preview contract in 0.173.
+    let mut version = str_at(state, &["app", "cli_version"]).split('.');
+    match (
+        version.next().and_then(|n| n.parse::<u32>().ok()),
+        version.next().and_then(|n| n.parse::<u32>().ok()),
+    ) {
+        (Some(0), Some(minor)) => minor >= 173,
+        (Some(major), Some(_)) => major > 0,
+        _ => false,
+    }
 }
 
 fn nerd_glyphs() -> bool {
@@ -228,7 +274,14 @@ pub(crate) fn render_tree(base: &Path, state: &Value) -> Value {
     });
     statusline::peer_identity_item(base, thread_id, &peer, &payload).map_or_else(
         || minimal_tree(state),
-        |item| identity_tree(&item, bar_width(), nerd_glyphs()),
+        |item| {
+            identity_tree(
+                &item,
+                bar_width(),
+                nerd_glyphs(),
+                supports_row_justify(state),
+            )
+        },
     )
 }
 
@@ -257,6 +310,7 @@ struct Shared {
 /// Everything in the snapshot that changes the tree.
 fn cache_key(state: &Value) -> String {
     [
+        &["app", "cli_version"][..],
         &["thread", "id"][..],
         &["thread", "model", "id"],
         &["thread", "model", "display_name"],
@@ -265,6 +319,11 @@ fn cache_key(state: &Value) -> String {
     ]
     .iter()
     .map(|path| str_at(state, path))
+    .chain([if supports_row_justify(state) {
+        "aligned"
+    } else {
+        "inline"
+    }])
     .collect::<Vec<_>>()
     .join("\n")
 }
@@ -528,7 +587,7 @@ mod tests {
             "repo": "orkest", "stage": "working", "goal": "Ship", "task": "Verify",
             "statusHealth": "fresh",
         });
-        let tree = identity_tree(&item, 200, true);
+        let tree = identity_tree(&item, 200, true, false);
         let row = tree["children"].as_array().unwrap();
         assert_eq!(row[0]["props"]["background"], "#ff5f5f");
         // Codex trims spaces at a text node's edges, but not no-break spaces.
@@ -551,6 +610,31 @@ mod tests {
         let serialized = tree.to_string();
         assert!(serialized.len() < 64 * 1024);
         assert!(children.len() < 256);
+    }
+
+    #[test]
+    fn codex_places_usage_in_a_separate_right_hand_field() {
+        let modern = json!({"app": {"cli_version": "0.177.1"}});
+        let legacy = json!({"app": {"cli_version": "0.171.0"}});
+        let item = json!({"name": "ziggy", "model": "gpt-5.5", "usage": "7d 42%"});
+        let tree = identity_tree(&item, 42, true, supports_row_justify(&modern));
+        assert_eq!(tree["props"]["justify"], "between");
+        assert_eq!(
+            tree["children"][0]["children"][1]["children"][0]["children"][0],
+            "ziggy"
+        );
+        assert_eq!(tree["children"][1]["children"][0], "7d\u{a0}42%");
+
+        let tree = identity_tree(&item, 42, true, supports_row_justify(&legacy));
+        assert!(tree["props"].get("justify").is_none());
+        assert_eq!(
+            tree["children"][1]["children"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["children"][0],
+            "7d 42%"
+        );
     }
 
     #[test]

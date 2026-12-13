@@ -476,7 +476,10 @@ STATUS_ITEM_OUTPUT = object_schema(
     }
 )
 MESSAGE_OUTPUT = object_schema(
-    {**_str_props("id", "from", "harness", "sentAt", "channel", "postId", "text"), "replyTo": _NULLABLE_STR},
+    {
+        **_str_props("id", "from", "harness", "sentAt", "channel", "postId", "text", "coordinatorRoom"),
+        "replyTo": _NULLABLE_STR,
+    },
     ["id", "from", "harness", "sentAt", "replyTo"],
 )
 MAIL_OUTPUT = object_schema(
@@ -751,7 +754,9 @@ def mail_response(
     status: str = "messages",
     include_text: bool = False,
     text: str | None = None,
+    roles: dict[str, str] | None = None,
 ) -> ToolResponse:
+    roles = roles or {}
     metadata = [
         {
             "id": m["id"],
@@ -760,13 +765,20 @@ def mail_response(
             "sentAt": m["sentAt"],
             "replyTo": m.get("replyTo"),
             **({"channel": m["channel"], "postId": m["postId"]} if m.get("channel") else {}),
+            **({"coordinatorRoom": roles[m["id"]]} if m["id"] in roles else {}),
             **({"text": m["text"]} if include_text else {}),
         }
         for m in found
     ]
-    body = text if text is not None else "\n\n".join(mailbox.render(m) for m in found) or "no unread peer messages"
+    body = (
+        text
+        if text is not None
+        else "\n\n".join(mailbox.render(m, coordinator_room=roles.get(m["id"])) for m in found)
+        or "no unread peer messages"
+    )
+    notice = f"{mailbox.NOTICE}\n{mailbox.COORDINATOR_NOTICE}" if roles else mailbox.NOTICE
     if found:
-        body += "\n" + mailbox.NOTICE
+        body += "\n" + notice
     if more:
         body += "\nMore unread mail remains; read the next page."
     return ToolResponse(
@@ -776,7 +788,7 @@ def mail_response(
             "messages": metadata,
             "has_more": more,
             "next_offset": offset,
-            **({"notice": mailbox.NOTICE} if include_text and found else {}),
+            **({"notice": notice} if include_text and found else {}),
         },
     )
 
@@ -1131,6 +1143,7 @@ class Server:
                 more=more,
                 offset=(0 if mark else offset + len(found)) if more else None,
                 include_text=include_text,
+                roles=mailbox.coordinator_rooms(self.base, me["session"], found),
             )
         if name == "wait":
             requested = arguments.get("timeoutSeconds")
@@ -1183,7 +1196,12 @@ class Server:
                         else:
                             found = result["messages"]
                     if found:
-                        return mail_response(found, more=result.get("has_more", False), include_text=include_text)
+                        return mail_response(
+                            found,
+                            more=result.get("has_more", False),
+                            include_text=include_text,
+                            roles=mailbox.coordinator_rooms(self.base, me["session"], found),
+                        )
                     # A concurrent wait claimed this mail first; keep waiting for the rest of the timeout.
             finally:
                 # Only a record that still exists: the session may have ended while it waited.

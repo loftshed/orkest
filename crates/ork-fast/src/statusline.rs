@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::identity;
 use crate::paths;
+use crate::quota_line;
 use crate::rooms_work;
 use crate::sha256;
 use crate::sqlite;
@@ -231,6 +232,7 @@ fn shorten_name(s: &str, width: usize) -> String {
 }
 
 pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(String, String)> {
+    const USAGE_GAP: usize = 2;
     let get_str = |key: &str| -> String {
         item.get(key)
             .and_then(Value::as_str)
@@ -238,6 +240,12 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
             .to_string()
     };
 
+    let usage = get_str("usage");
+    let usage_cols = display_width(&usage);
+    let show_usage = line != 2 && usage_cols > 0 && usage_cols + 9 <= width;
+    if show_usage {
+        width -= usage_cols + USAGE_GAP;
+    }
     let (keys, minima_limits, fixed_len): (Vec<&str>, Vec<usize>, usize) = if line == 1 {
         (
             vec!["name", "model", "effort", "repo"],
@@ -362,15 +370,38 @@ pub(crate) fn line_parts(item: &Value, mut width: usize, line: u32) -> Vec<(Stri
             break;
         }
         let w = display_width(&v);
-        fitted.push((k, shorten(&v, width)));
-        width = width.saturating_sub(w);
+        if show_usage && (k == "separator" || k == "label") && w >= width {
+            break;
+        }
+        let clipped = w > width;
+        let text = shorten(&v, width);
+        width -= display_width(&text);
+        fitted.push((k, text));
+        if clipped {
+            break;
+        }
+    }
+    if show_usage {
+        while fitted
+            .last()
+            .is_some_and(|(key, _)| key == "label" || key == "separator")
+        {
+            if let Some((_, text)) = fitted.pop() {
+                width += display_width(&text);
+            }
+        }
+        fitted.push(("usage-gap".to_string(), " ".repeat(width + USAGE_GAP)));
+        fitted.push(("usage".to_string(), usage));
     }
     fitted
 }
 
 /// Whether a `line_parts` key renders bold in every bar renderer.
 pub(crate) fn part_bold(key: &str) -> bool {
-    matches!(key, "name" | "model" | "effort" | "repo" | "stage" | "task")
+    matches!(
+        key,
+        "name" | "model" | "effort" | "repo" | "stage" | "task" | "usage"
+    )
 }
 
 /// The xterm-256 foreground of a `line_parts` key; `None` keeps the terminal default.
@@ -379,6 +410,7 @@ pub(crate) fn part_color(key: &str, name_color: u32, stage: &str, health: &str) 
         "name" => Some(name_color),
         "model" => Some(117),
         "effort" => Some(180),
+        "usage" => Some(150),
         "separator" => Some(245),
         "stage" => stage_color(stage, health),
         _ => None,
@@ -402,7 +434,7 @@ fn stage_color(stage: &str, health: &str) -> Option<u32> {
     }
 }
 
-fn tty_columns_fd(fd: libc::c_int) -> Option<usize> {
+pub(crate) fn tty_columns_fd(fd: libc::c_int) -> Option<usize> {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
     if rc == 0 && ws.ws_col > 0 {
@@ -758,11 +790,15 @@ pub(crate) fn peer_identity_item(
     let (norm_model, norm_effort) = normalize_model_and_effort(&raw_model, &raw_effort);
     let digest = sha256::sha256_digest(session.as_bytes());
     let color_num = COLORS[(digest[0] as usize) % COLORS.len()];
-    let display_name = short_display_name(
-        name,
-        peer.get("person").and_then(Value::as_str),
-        Some(&repo),
-    );
+    let display_name = if peer["harness"] == "kiro" {
+        name.to_string()
+    } else {
+        short_display_name(
+            name,
+            peer.get("person").and_then(Value::as_str),
+            Some(&repo),
+        )
+    };
     let reported_at = progress
         .as_ref()
         .map_or(Value::Null, |p| Value::String(p.updated_at.clone()));
@@ -782,6 +818,9 @@ pub(crate) fn peer_identity_item(
         "statusHealth": health,
         "reportedAt": reported_at,
     });
+    if let Some(usage) = quota_line::agent_badge(peer, &raw_model) {
+        obj["usage"] = Value::String(usage);
+    }
     if let Some(selection) = selected.filter(|s| s["planner"].is_string()) {
         obj["planner"] = selection["planner"].clone();
         obj["executor"] = selection["executor"].clone();
@@ -876,9 +915,12 @@ pub fn run(args: &[String], fallback_script: Option<&Path>) -> io::Result<()> {
             }
             "--harness" => {
                 let val = take_val(&mut idx);
-                if !matches!(val.as_str(), "claude" | "codex" | "gemini" | "opencode") {
+                if !matches!(
+                    val.as_str(),
+                    "claude" | "codex" | "gemini" | "opencode" | "kiro"
+                ) {
                     cli_error(&format!(
-                        "--harness: invalid choice '{val}' (choose from claude, codex, gemini, opencode)"
+                        "--harness: invalid choice '{val}' (choose from claude, codex, gemini, opencode, kiro)"
                     ));
                 }
                 harness_opt = Some(val);

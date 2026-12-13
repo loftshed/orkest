@@ -1278,7 +1278,8 @@ mod tests {
         assert!(!has_unread(&root.0, "dest"));
         assert!(mailbox_lifecycle::take(&root.0, "dest", false, 5).is_empty());
 
-        let notice = mailbox_lifecycle::render_all(std::slice::from_ref(&stored), None);
+        let notice =
+            mailbox_lifecycle::render_all(std::slice::from_ref(&stored), None, &Default::default());
         assert!(notice.contains("abc1-0a0b0c"));
         assert_eq!(
             mailbox_lifecycle::replied_to(&root.0, "src"),

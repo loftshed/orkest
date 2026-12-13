@@ -199,12 +199,12 @@ ork rooms --help                (alias for ork hall)
 ork herdr-status                     (focused Herdr pane agent, plain text)
 ork setup [--dry-run] [--trust-codex-hooks] [--trust-orkest-commands|--untrust-orkest-commands]   (install mailbox, hooks and shell wrapper shortcuts)
 ork setup --trust-worktree [--cwd <repo>] [--json]   (review and approve the repository's .orkest/worktree.json setup command)
-ork label [--lines 1|2] -- codex|claude|agy|opencode|kiro [arguments]   (direct in Herdr; tmux footer elsewhere)
+ork label [--lines 1|2] -- codex|claude|agy|opencode|kiro [arguments]   (tmux footer outside Herdr and for standalone Kiro)
 ork progress --session ID --goal TEXT --task TEXT --stage working [--role ROLE]
 ork mention                         (agent name picker, opened by Ctrl+Alt+A)
 ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
 ork routes [--archetype <name>] [--json] [--width 120]
-ork quota [--line [--width N]|--json] [--refresh]
+ork quota [--details|--line [--width N]|--json] [--refresh]
 ork telemetry [--runs-dir <directory>] [--json] [--width 120]
 ```
 

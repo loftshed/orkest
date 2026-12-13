@@ -38,6 +38,18 @@
         "gemini": "agy --model gemini-3.8-flash-medium",
         "claude-gpt": "agy --model claude-opus-4-6-thinking"
       }
+    },
+    {
+      "id": "kiro",
+      "provider": "kiro",
+      "label": "Kiro",
+      "short": "KI"
+    },
+    {
+      "id": "openrouter",
+      "provider": "openrouter",
+      "label": "OpenCode · OpenRouter",
+      "short": "OR"
     }
   ]
 }
