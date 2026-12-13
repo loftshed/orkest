@@ -85,37 +85,44 @@ function compactView(view) {
   return {
     schema: view.schema,
     generatedAt: view.generatedAt,
-    accounts: view.accounts.map((a) => ({
-      id: a.id,
-      label: a.label,
-      provider: a.provider,
-      billing: a.billing,
-      ok: a.ok,
-      error: a.error,
-      ageMinutes: a.ageMinutes,
-      ...(a.resetCredits && { resetCredits: a.resetCredits }),
-      ...(a.resetDetails.length > 0 && { resetDetails: a.resetDetails }),
-      ...(a.resetAnnouncements.length > 0 && {
-        resetAnnouncements: a.resetAnnouncements,
-        announcementPolicy: "Eligibility unverified; never used for pacing",
-      }),
-      ...(a.credits && {
-        credits: {
-          text: a.credits.text,
-          unlimited: a.credits.unlimited,
-          ...(a.credits.unit && { unit: a.credits.unit }),
-          ...(a.credits.resetDate && { resetDate: a.credits.resetDate }),
-        },
-      }),
-      windows: a.windows.map((w) => ({
-        label: w.label,
-        remainingPct: Math.round(w.remainingPct),
-        resetsAt: w.resetsAt,
-        ...(w.resetAwaitingRefresh && { resetAwaitingRefresh: true }),
-        ...(w.exhausted && { exhausted: true }),
-        ...(w.blockedBy && { blockedBy: w.blockedBy }),
-      })),
-    })),
+    accounts: view.accounts.map((a) => {
+      const banked = a.resetCredits;
+      const hasBanked = Boolean(
+        banked && (banked.availableCount > 0 || (banked.credits?.length ?? 0) > 0),
+      );
+      return {
+        id: a.id,
+        label: a.label,
+        provider: a.provider,
+        billing: a.billing,
+        ok: a.ok,
+        error: a.error,
+        ageMinutes: a.ageMinutes,
+        ...(hasBanked && { resetCredits: banked }),
+        ...(a.resetDetails.length > 0 &&
+          !(banked && banked.availableCount === 0) && { resetDetails: a.resetDetails }),
+        ...(a.resetAnnouncements.length > 0 && {
+          resetAnnouncements: a.resetAnnouncements,
+          announcementPolicy: "Eligibility unverified; never used for pacing",
+        }),
+        ...(a.credits && {
+          credits: {
+            text: a.credits.text,
+            ...(a.credits.unlimited && { unlimited: true }),
+            ...(a.credits.unit && { unit: a.credits.unit }),
+            ...(a.credits.resetDate && { resetDate: a.credits.resetDate }),
+          },
+        }),
+        windows: a.windows.map((w) => ({
+          label: w.label,
+          remainingPct: Math.round(w.remainingPct),
+          ...(w.resetsAt != null && { resetsAt: w.resetsAt }),
+          ...(w.resetAwaitingRefresh && { resetAwaitingRefresh: true }),
+          ...(w.exhausted && { exhausted: true }),
+          ...(w.blockedBy && { blockedBy: w.blockedBy }),
+        })),
+      };
+    }),
     lanes: compactLanes(view.lanes, billing),
   };
 }
@@ -130,7 +137,12 @@ function compactLanes(lanes, billing) {
       billing: billing[l.accountId] ?? null,
       families: l.families,
       status: l.status,
-      ...(l.credits && { credits: { text: l.credits.text, unlimited: l.credits.unlimited } }),
+      ...(l.credits && {
+        credits: {
+          text: l.credits.text,
+          ...(l.credits.unlimited && { unlimited: true }),
+        },
+      }),
       availableNowPct: Math.round(l.availableNowPct),
       surplusPts: l.surplusPts,
       blockedUntil: l.blockedUntil,
@@ -262,8 +274,7 @@ export async function callTool(name, rawArgs, options = {}) {
     const head = best
       ? `Best right now: ${best.label}${best.route ? ` (use: ${best.route})` : ""}. ${best.advice}.`
       : "Every matching pool is exhausted right now.";
-    const billing = Object.fromEntries(view.accounts.map((a) => [a.id, a.billing]));
-    return `${expiringSummary(lanes)}${head}\n\n${JSON.stringify({ schema: view.schema, generatedAt: view.generatedAt, lanes: compactLanes(lanes, billing) })}`;
+    return `${expiringSummary(lanes)}${head}\n\n${summarizeLanes(lanes)}`;
   }
   throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32_602 });
 }

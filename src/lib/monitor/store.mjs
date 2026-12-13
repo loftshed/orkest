@@ -186,11 +186,11 @@ function isMatchingCachedProbe(entry, provider, probe) {
   );
 }
 
-function staleIds(config, snapshot, maxAgeMs, now) {
+function staleIds(config, snapshot, maxAgeMs, now, probes = new Map()) {
   return config.accounts
     .filter((a) => {
       const entry = snapshot.accounts[a.id];
-      const probe = resolveAccountProbe(a, config);
+      const probe = probes.get(a.id) ?? resolveAccountProbe(a, config);
       const floor = (a.minRefreshSeconds ?? MIN_REFRESH_SECONDS[a.provider] ?? 0) * 1000;
       if (isMatchingCachedProbe(entry, a.provider, probe)) {
         const retryAt = breakerRetryAt(entry, now);
@@ -351,9 +351,9 @@ export function resolveAccountHome(account, config = {}) {
   return resolveAccountProbe(account, config).accountHome;
 }
 
-async function fetchAccount(account, config, previous) {
+async function fetchAccount(account, config, previous, resolvedProbe) {
   const started = Date.now();
-  const probe = resolveAccountProbe(account, config);
+  const probe = resolvedProbe ?? resolveAccountProbe(account, config);
   const {
     accountHome,
     appDataDir,
@@ -433,17 +433,22 @@ async function fetchAccount(account, config, previous) {
  */
 export async function getAccounts({ maxAgeSeconds, force = false, config = loadConfig() } = {}) {
   const maxAgeMs = force ? -1 : (maxAgeSeconds ?? config.maxAgeSeconds ?? 180) * 1000;
+  // One probe resolution per account for this call: stale checks, fetches and the final view share it.
+  const probes = new Map(
+    config.accounts.map((account) => [account.id, resolveAccountProbe(account, config)]),
+  );
   let snapshot = readSnapshot();
+  const initialUpdatedAt = snapshot.updatedAt;
   let didPublishQuota = false;
   const deadline = Date.now() + 90_000;
-  while (staleIds(config, snapshot, maxAgeMs, Date.now()).length > 0) {
+  while (staleIds(config, snapshot, maxAgeMs, Date.now(), probes).length > 0) {
     if (tryLock()) {
       try {
         snapshot = readSnapshot();
-        const ids = staleIds(config, snapshot, maxAgeMs, Date.now());
+        const ids = staleIds(config, snapshot, maxAgeMs, Date.now(), probes);
         const accounts = config.accounts.filter((a) => ids.includes(a.id));
         const results = await Promise.all(
-          accounts.map((a) => fetchAccount(a, config, snapshot.accounts[a.id])),
+          accounts.map((a) => fetchAccount(a, config, snapshot.accounts[a.id], probes.get(a.id))),
         );
         for (const entry of results) snapshot.accounts[entry.id] = entry;
         // Drop accounts that are no longer configured instead of carrying them forever.
@@ -469,7 +474,7 @@ export async function getAccounts({ maxAgeSeconds, force = false, config = loadC
     // A forced refresh is satisfied by a refresh that completed, not by one that was abandoned.
     if (force && snapshot.updatedAt !== seen) break;
   }
-  if (config.replicationScope && !didPublishQuota) {
+  if (config.replicationScope && !didPublishQuota && snapshot.updatedAt !== initialUpdatedAt) {
     const { publishQuota } = await import("./publish-quota.mjs");
     publishQuota(
       config.accounts.map(({ id }) => snapshot.accounts[id]).filter(Boolean),
@@ -477,7 +482,7 @@ export async function getAccounts({ maxAgeSeconds, force = false, config = loadC
     );
   }
   return config.accounts.map((account) => {
-    const probe = resolveAccountProbe(account, config);
+    const probe = probes.get(account.id) ?? resolveAccountProbe(account, config);
     const cached = snapshot.accounts[account.id];
     const isValidCached = isMatchingCachedProbe(cached, account.provider, probe);
     const entry = isValidCached
