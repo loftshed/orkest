@@ -911,6 +911,15 @@ fn run_on_base(
     }
 
     me = identity::mark_delegated(&base, me);
+    if matches!(event.as_str(), "SessionStart" | "UserPromptSubmit")
+        && !me.get("delegatedRun").is_some_and(paths::is_truthy_json)
+        && me
+            .get("surfacedUnreadIds")
+            .is_some_and(paths::is_truthy_json)
+        && let Some(upd) = mailbox_lifecycle::clear_surfaced(&base, &session)
+    {
+        me = upd;
+    }
     if gemini
         && !is_subagent
         && decisive_toplevel
@@ -1493,12 +1502,25 @@ fn run_on_base(
     let seen = mailbox_lifecycle::roster_key(&me, &mates);
     let mut rule_shown = false;
     if event == "SessionStart" || seen != seen_colleagues_vec(&me) {
-        let mut notice = mailbox_lifecycle::describe_colleagues(&mates, &me, &elsewhere);
-        rule_shown = !mates.is_empty() && !notice.is_empty();
+        let previous_seen = seen_colleagues_vec(&me);
+        let delegated = me.get("delegatedRun").is_some_and(paths::is_truthy_json);
+        // The full preamble and roster are a baseline: a fresh session, a session that has
+        // never listed a colleague, or a resume. Mid-session churn gets a compact delta,
+        // and an empty roster keeps the plain "they have ended" notice below.
+        let baseline =
+            event == "SessionStart" || previous_seen.iter().all(|entry| entry.starts_with('#'));
+        let mut notice = if delegated || (!baseline && mates.is_empty() && elsewhere.is_empty()) {
+            String::new()
+        } else if baseline {
+            mailbox_lifecycle::describe_colleagues(&mates, &me, &elsewhere)
+        } else {
+            mailbox_lifecycle::describe_colleague_delta(&mates, &me, &elsewhere, &previous_seen)
+        };
+        rule_shown = baseline && !delegated && !mates.is_empty() && !notice.is_empty();
         if notice.is_empty()
             && elsewhere.is_empty()
             && me.get("seenColleagues").is_some_and(paths::is_truthy_json)
-            && !me.get("delegatedRun").is_some_and(paths::is_truthy_json)
+            && !delegated
         {
             notice =
                 "The other agent sessions in this project have ended; none is working here now."
@@ -2111,6 +2133,129 @@ mod tests {
         assert_ne!(final_name, assigned_name);
         assert!(re_ctx.contains(&format!("Your agent name is {final_name};")));
         assert_eq!(after["announcedName"], final_name);
+    }
+
+    #[test]
+    fn test_surfaced_mail_is_not_replayed_and_recovers_at_session_start() {
+        let _lock = lock_test_env();
+        let td = TestDir::new("ork-surfaced-mail");
+        let cache_dir = td.path.join("orchestrate");
+        let base = cache_dir.join("mailbox-v1");
+        fs::create_dir_all(base.join("peers")).unwrap();
+        fs::create_dir_all(base.join("inbox")).unwrap();
+        let cwd = td.path.join("proj");
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let mut env = EnvGuard::new();
+        env.set("ORKEST_TEST_MODE", "1");
+        env.set("ORKEST_TEST_HARNESS_PID", std::process::id().to_string());
+        env.set("ORCHESTRATE_HOME", &cache_dir);
+
+        let mut out_start = Vec::new();
+        run_on_base(
+            &base,
+            Some("claude"),
+            Some("SessionStart"),
+            &json!({"session_id": "surfaced-1", "cwd": cwd_str}),
+            &mut out_start,
+        )
+        .unwrap();
+        let pp = paths::peer_path(&base, "surfaced-1").unwrap();
+        let mut peer = paths::read_json_file(&pp).unwrap();
+
+        let now_iso = paths::format_utc_iso_z(paths::utc_now_secs());
+        let inbox = paths::inbox_dir(&base, "surfaced-1").unwrap();
+        // Same plain directory as the peer: project scope resolves through the shared cwd.
+        let sender = json!({
+            "session": "sender-1",
+            "name": "sender",
+            "harness": "claude",
+            "cwd": peer["cwd"].clone(),
+        });
+        let recipient = peer["name"].clone();
+        let write_message = |id: &str, text: &str| {
+            paths::write_json_atomic(
+                &inbox.join(format!("{id}.json")),
+                &json!({
+                    "schema": mailbox_lifecycle::MAIL_SCHEMA,
+                    "id": id,
+                    "sentAt": now_iso.clone(),
+                    "from": sender.clone(),
+                    "to": {"session": "surfaced-1", "name": recipient.clone()},
+                    "text": text,
+                }),
+            )
+            .unwrap();
+        };
+
+        write_message("deadbeef1-123456", "surfaced request");
+        peer["state"] = json!("busy");
+        peer["surfacedUnreadIds"] = json!(["deadbeef1-123456"]);
+        peer["surfacedAt"] = json!(now_iso);
+        paths::write_json_atomic(&pp, &peer).unwrap();
+
+        let mut out_skip = Vec::new();
+        run_on_base(
+            &base,
+            Some("claude"),
+            Some("PreInvocation"),
+            &json!({"session_id": "surfaced-1", "cwd": cwd_str}),
+            &mut out_skip,
+        )
+        .unwrap();
+        let skipped: Value = serde_json::from_slice(&out_skip).unwrap_or_else(|_| json!({}));
+        assert!(!skipped.to_string().contains("surfaced request"));
+        let stored = paths::read_json_file(&inbox.join("deadbeef1-123456.json")).unwrap();
+        assert!(stored.get("readAt").is_none_or(Value::is_null));
+
+        write_message("deadbeef2-123456", "brand new");
+        let mut out_new = Vec::new();
+        run_on_base(
+            &base,
+            Some("claude"),
+            Some("PreInvocation"),
+            &json!({"session_id": "surfaced-1", "cwd": cwd_str}),
+            &mut out_new,
+        )
+        .unwrap();
+        let delivered = String::from_utf8_lossy(&out_new).into_owned();
+        assert!(delivered.contains("brand new"));
+        assert!(!delivered.contains("surfaced request"));
+
+        let mut peer = paths::read_json_file(&pp).unwrap();
+        peer["surfacedAt"] = json!(paths::format_utc_iso_z(paths::utc_now_secs() - 200));
+        paths::write_json_atomic(&pp, &peer).unwrap();
+        let mut out_expired = Vec::new();
+        run_on_base(
+            &base,
+            Some("claude"),
+            Some("PreInvocation"),
+            &json!({"session_id": "surfaced-1", "cwd": cwd_str}),
+            &mut out_expired,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out_expired).contains("surfaced request"),
+            "an expired TTL must surface unacknowledged mail again"
+        );
+
+        write_message("deadbeef3-123456", "start recovery");
+        let mut peer = paths::read_json_file(&pp).unwrap();
+        peer["surfacedUnreadIds"] = json!(["deadbeef3-123456"]);
+        peer["surfacedAt"] = json!(now_iso);
+        paths::write_json_atomic(&pp, &peer).unwrap();
+        let mut out_start2 = Vec::new();
+        run_on_base(
+            &base,
+            Some("claude"),
+            Some("SessionStart"),
+            &json!({"session_id": "surfaced-1", "cwd": cwd_str}),
+            &mut out_start2,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out_start2).contains("start recovery"));
+        let after = paths::read_json_file(&pp).unwrap();
+        assert!(after.get("surfacedUnreadIds").is_none_or(Value::is_null));
     }
 
     #[test]

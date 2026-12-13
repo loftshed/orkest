@@ -324,6 +324,20 @@ class ContractTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in self.tool("inbox")["result"]["structuredContent"]["messages"]], ids[2:])
         self.assertEqual(self.tool("inbox")["result"]["structuredContent"]["status"], "empty")
 
+    def test_read_only_inbox_and_wait_surface_ids_until_ack(self):
+        shown = self.send_fixture("surface me")
+        page = self.tool("inbox", {"markRead": False})["result"]["structuredContent"]
+        self.assertEqual([m["id"] for m in page["messages"]], [shown["id"]])
+        self.assertEqual([m["id"] for m in MAILBOX.incoming(self.base, "fixture-reader")], [shown["id"]])
+        self.assertEqual(MAILBOX.surfaced_ids(self.base, "fixture-reader"), {shown["id"]})
+        acked = self.tool("ack", {"ids": [shown["id"]]})["result"]["structuredContent"]
+        self.assertEqual(acked["acknowledged"], [shown["id"]])
+        self.assertEqual(MAILBOX.surfaced_ids(self.base, "fixture-reader"), set())
+        waited_for = self.send_fixture("wait me")
+        waited = self.tool("wait", {"timeoutSeconds": 0.5, "markRead": False})["result"]["structuredContent"]
+        self.assertEqual([m["id"] for m in waited["messages"]], [waited_for["id"]])
+        self.assertEqual(MAILBOX.surfaced_ids(self.base, "fixture-reader"), {waited_for["id"]})
+
     def test_only_the_live_appointed_coordinator_gets_a_room_label(self):
         def binding(peer):
             return {

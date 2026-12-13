@@ -430,6 +430,80 @@ pub fn join_hint(me: &Value, others: &[Value]) -> String {
     )
 }
 
+fn colleague_line(rows: &[Value], me: &Value, peer: &Value) -> String {
+    let checkout = peer
+        .get("checkout")
+        .or_else(|| peer.get("cwd"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut worktree = Path::new(checkout)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(checkout)
+        .to_string();
+    let has_name_collision = rows.iter().any(|p| {
+        let p_checkout = p
+            .get("checkout")
+            .or_else(|| p.get("cwd"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let p_name = Path::new(p_checkout)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(p_checkout);
+        p_checkout != checkout && p_name == worktree
+    });
+    if has_name_collision {
+        worktree = checkout.to_string();
+    }
+    let my_checkout = me.get("checkout").and_then(Value::as_str);
+    let where_str =
+        if my_checkout.is_some() && peer.get("checkout").and_then(Value::as_str) == my_checkout {
+            "same checkout".to_string()
+        } else {
+            format!("worktree {worktree}")
+        };
+    let role = if peer.get("delegatedRun").is_some_and(paths::is_truthy_json) {
+        ", a delegated run worker"
+    } else {
+        ""
+    };
+    let (native_addr, native_tool) = native_route(
+        peer,
+        me.get("harness").and_then(Value::as_str),
+        me.get("accountHome").and_then(Value::as_str),
+    );
+    let native_hint = if !native_tool.is_empty() {
+        format!(" [same harness: use {native_tool} with native address {native_addr}]")
+    } else {
+        let cross = account_route(
+            peer,
+            me.get("harness").and_then(Value::as_str),
+            me.get("accountHome").and_then(Value::as_str),
+        );
+        if cross.is_empty() {
+            String::new()
+        } else {
+            format!(" [{cross}]")
+        }
+    };
+    let channels = memberships(peer);
+    let tags = if channels.is_empty() {
+        String::new()
+    } else {
+        format!(" in channel {}", channels.join(", "))
+    };
+    let sid = peer.get("session").and_then(Value::as_str).unwrap_or("");
+    let harness = peer.get("harness").and_then(Value::as_str).unwrap_or("");
+    let state = peer.get("state").and_then(Value::as_str).unwrap_or("");
+    let repo = identity::repository_name(peer);
+    let branch = peer.get("branch").and_then(Value::as_str).unwrap_or("?");
+    format!(
+        "- {} [id: {sid}] ({harness}, {state}{role}{tags}) repo {repo} on {branch}, {where_str}{native_hint}",
+        peer_display_label(peer)
+    )
+}
+
 #[must_use]
 pub fn describe_colleagues(
     rows: &[Value],
@@ -474,78 +548,122 @@ pub fn describe_colleagues(
          to agree on a split first ({RULE}). Say what you are working on with the peer \
          mailbox `focus` tool so they can see it too. {NAME_RULE} (for example `{first_name}`)."
     )];
-
-    let my_checkout = me.get("checkout").and_then(Value::as_str);
-    let my_harness = me.get("harness").and_then(Value::as_str);
-    let my_account = me.get("accountHome").and_then(Value::as_str);
-
-    for peer in rows {
-        let checkout = peer
-            .get("checkout")
-            .or_else(|| peer.get("cwd"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let mut worktree = Path::new(checkout)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(checkout)
-            .to_string();
-        let has_name_collision = rows.iter().any(|p| {
-            let p_checkout = p
-                .get("checkout")
-                .or_else(|| p.get("cwd"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let p_name = Path::new(p_checkout)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(p_checkout);
-            p_checkout != checkout && p_name == worktree
-        });
-        if has_name_collision {
-            worktree = checkout.to_string();
-        }
-        let where_str = if my_checkout.is_some()
-            && peer.get("checkout").and_then(Value::as_str) == my_checkout
-        {
-            "same checkout".to_string()
-        } else {
-            format!("worktree {worktree}")
-        };
-        let role = if peer.get("delegatedRun").is_some_and(paths::is_truthy_json) {
-            ", a delegated run worker"
-        } else {
-            ""
-        };
-        let (native_addr, native_tool) = native_route(peer, my_harness, my_account);
-        let native_hint = if !native_tool.is_empty() {
-            format!(" [same harness: use {native_tool} with native address {native_addr}]")
-        } else {
-            let cross = account_route(peer, my_harness, my_account);
-            if cross.is_empty() {
-                String::new()
-            } else {
-                format!(" [{cross}]")
-            }
-        };
-        let channels = memberships(peer);
-        let tags = if channels.is_empty() {
-            String::new()
-        } else {
-            format!(" in channel {}", channels.join(", "))
-        };
-        let sid = peer.get("session").and_then(Value::as_str).unwrap_or("");
-        let harness = peer.get("harness").and_then(Value::as_str).unwrap_or("");
-        let state = peer.get("state").and_then(Value::as_str).unwrap_or("");
-        let repo = identity::repository_name(peer);
-        let branch = peer.get("branch").and_then(Value::as_str).unwrap_or("?");
-        lines.push(format!(
-            "- {} [id: {sid}] ({harness}, {state}{role}{tags}) repo {repo} on {branch}, {where_str}{native_hint}",
-            peer_display_label(peer)
-        ));
-    }
+    lines.extend(rows.iter().map(|peer| colleague_line(rows, me, peer)));
     if !teams.is_empty() {
         lines.push(teams);
+    }
+    lines.join("\n")
+}
+
+fn seen_roster(seen: &[String]) -> (BTreeMap<String, String>, String) {
+    let mut sessions = BTreeMap::new();
+    let mut own = String::new();
+    for entry in seen {
+        if let Some(channels) = entry.strip_prefix('#') {
+            own = channels.to_string();
+        } else if let Some((session, channels)) = entry.split_once(':') {
+            sessions.insert(session.to_string(), channels.to_string());
+        } else {
+            sessions.insert(entry.clone(), String::new());
+        }
+    }
+    (sessions, own)
+}
+
+/// Mid-session peer churn as a compact delta: only joined, changed and departed peers, no full roster.
+#[must_use]
+pub fn describe_colleague_delta(
+    rows: &[Value],
+    me: &Value,
+    elsewhere: &BTreeMap<String, usize>,
+    seen: &[String],
+) -> String {
+    let (previous, previous_channels) = seen_roster(seen);
+    let current: BTreeMap<String, String> = rows
+        .iter()
+        .map(|peer| {
+            (
+                peer.get("session")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                memberships(peer).join(","),
+            )
+        })
+        .collect();
+    let session_of = |peer: &Value| {
+        peer.get("session")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let joined: Vec<&Value> = rows
+        .iter()
+        .filter(|peer| !previous.contains_key(&session_of(peer)))
+        .collect();
+    let changed: Vec<&Value> = rows
+        .iter()
+        .filter(|peer| {
+            let sid = session_of(peer);
+            previous.get(&sid).is_some_and(|channels| {
+                channels.trim() != current.get(&sid).map_or("", String::as_str)
+            })
+        })
+        .collect();
+    let left: Vec<&String> = previous
+        .keys()
+        .filter(|session| !current.contains_key(*session))
+        .collect();
+    let mine = memberships(me).join(",");
+    if joined.is_empty() && changed.is_empty() && left.is_empty() && mine == previous_channels {
+        return String::new();
+    }
+    let mut lines = vec![format!(
+        "Peer roster changed: {} joined, {} changed, {} left.",
+        joined.len(),
+        changed.len(),
+        left.len()
+    )];
+    lines.extend(
+        joined
+            .iter()
+            .map(|peer| format!("- joined {}", &colleague_line(rows, me, peer)[2..])),
+    );
+    lines.extend(
+        changed
+            .iter()
+            .map(|peer| format!("- changed {}", &colleague_line(rows, me, peer)[2..])),
+    );
+    lines.extend(left.iter().map(|session| format!("- left {session}")));
+    if mine != previous_channels {
+        let label = if mine.is_empty() { "none" } else { &mine };
+        lines.push(format!(
+            "Your channels are now {label}; sessions outside them are not listed."
+        ));
+    }
+    let others: Vec<String> = {
+        let mut sorted: Vec<(&String, &usize)> = elsewhere.iter().collect();
+        sorted.sort_by(|a, b| {
+            a.0.is_empty()
+                .cmp(&b.0.is_empty())
+                .then_with(|| a.0.cmp(b.0))
+        });
+        sorted
+            .into_iter()
+            .map(|(name, count)| {
+                if name.is_empty() {
+                    format!("{count} without a channel")
+                } else {
+                    format!("{count} in {name}")
+                }
+            })
+            .collect()
+    };
+    if !others.is_empty() && joined.is_empty() && changed.is_empty() && left.is_empty() {
+        lines.push(format!(
+            "Other sessions in this project: {}; they are not listed here.",
+            others.join(", ")
+        ));
     }
     lines.join("\n")
 }
@@ -943,6 +1061,39 @@ pub fn mark_one(base: &Path, session: &str, id: &str) -> Option<bool> {
     Some(true)
 }
 
+pub const SURFACED_UNREAD_SECS: i64 = 120;
+
+/// Unread ids that a read-only `wait`/`inbox` (`markRead:false`) already showed in this turn.
+#[must_use]
+pub fn surfaced_unread_ids(peer: &Value) -> HashSet<String> {
+    let Some(at) = peer
+        .get("surfacedAt")
+        .and_then(Value::as_str)
+        .and_then(paths::parse_iso8601_utc_secs)
+    else {
+        return HashSet::new();
+    };
+    if paths::utc_now_secs() - at > SURFACED_UNREAD_SECS {
+        return HashSet::new();
+    }
+    peer.get("surfacedUnreadIds")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Forget surfaced ids at a fresh turn boundary so unacknowledged mail is delivered again.
+pub fn clear_surfaced(base: &Path, session: &str) -> Option<Value> {
+    mailbox_records::update_peer(base, session, |obj| {
+        obj.remove("surfacedUnreadIds").is_some() | obj.remove("surfacedAt").is_some()
+    })
+}
+
 #[must_use]
 pub fn reads_at_stop(message: &Value) -> bool {
     if message
@@ -970,12 +1121,19 @@ pub fn take(base: &Path, session: &str, reads_at_stop_only: bool, limit: usize) 
     if paths::session_key(session).is_err() {
         return Vec::new();
     }
+    // A markRead:false wait/inbox in this same turn already showed these ids: leave them
+    // unread (durable recovery) but do not inject the same text again.
+    let surfaced = mailbox_records::read_peer(base, session)
+        .filter(paths::valid_peer)
+        .map(|peer| surfaced_unread_ids(&peer))
+        .unwrap_or_default();
     let mut taken = Vec::new();
     let mut attempted = HashSet::new();
     while taken.len() < limit {
         let unread: Vec<Value> = incoming(base, session, "project")
             .into_iter()
             .filter(|m| !reads_at_stop_only || reads_at_stop(m))
+            .filter(|m| m["id"].as_str().is_none_or(|id| !surfaced.contains(id)))
             .filter(|m| m["id"].as_str().is_some_and(|id| !attempted.contains(id)))
             .take(limit - taken.len())
             .collect();

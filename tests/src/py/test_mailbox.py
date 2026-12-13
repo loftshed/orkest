@@ -1553,6 +1553,40 @@ class MailboxTests(unittest.TestCase):
         )
         self.assertFalse(MAILBOX.peer_path(self.base, "claude-session-5555").exists())
 
+    def test_a_read_only_read_is_not_delivered_again_by_preinvocation(self):
+        session = self.claude["session"]
+        self.lifecycle(session, "UserPromptSubmit")
+        first = MAILBOX.send(self.base, sender=self.codex, to=self.claude["name"], text="surfaced request")
+        module = RUNNER.bundled_module("mailbox_mcp")
+        server = module.Server(base=self.base, environ={})
+        server.identify({"name": "codex-mcp-client"})
+        shown = server.call("inbox", {"markRead": False}, {"sessionId": session})
+        self.assertIn("surfaced request", shown)
+        self.assertEqual(MAILBOX.load(MAILBOX.peer_path(self.base, session))["surfacedUnreadIds"], [first["id"]])
+        # Shown by the tool, still unread in the store, and skipped by the same turn's hook.
+        self.assertEqual([m["id"] for m in MAILBOX.messages(self.base, session)], [first["id"]])
+        skipped = json.dumps(self.lifecycle(session, "PreInvocation") or {})
+        self.assertNotIn("surfaced request", skipped)
+        self.assertEqual([m["id"] for m in MAILBOX.messages(self.base, session)], [first["id"]])
+        # Brand-new mail still arrives, and the surfaced message is not repeated with it.
+        MAILBOX.send(self.base, sender=self.codex, to=self.claude["name"], text="brand new")
+        delivered = json.dumps(self.lifecycle(session, "PreInvocation"))
+        self.assertIn("brand new", delivered)
+        self.assertNotIn("surfaced request", delivered)
+        # An expired TTL surfaces the still-unacked message again.
+        MAILBOX.annotate(self.base, session, surfacedAt=MAILBOX.stamp(MAILBOX.now() - dt.timedelta(seconds=200)))
+        expired = json.dumps(self.lifecycle(session, "PreInvocation"))
+        self.assertIn("surfaced request", expired)
+        # SessionStart clears the surfaced cursor and recovers unacked mail.
+        recovery = MAILBOX.send(self.base, sender=self.codex, to=self.claude["name"], text="start recovery")
+        server.call("inbox", {"markRead": False}, {"sessionId": session})
+        surfaced = MAILBOX.load(MAILBOX.peer_path(self.base, session))["surfacedUnreadIds"]
+        self.assertIn(first["id"], surfaced)
+        self.assertIn(recovery["id"], surfaced)
+        fresh = json.dumps(self.lifecycle(session, "SessionStart") or {})
+        self.assertIn("start recovery", fresh)
+        self.assertNotIn("surfacedUnreadIds", MAILBOX.load(MAILBOX.peer_path(self.base, session)))
+
     def test_antigravity_environment_and_payloads_are_detected(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(MAILBOX.detect_harness(), "unknown")

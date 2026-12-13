@@ -1567,5 +1567,70 @@ class MailboxRecordsCutoverTests(unittest.TestCase):
         self.assertEqual(self.records.get(base, "peer", "", mailbox.session_key(self.sender_session))["focus"], "demo")
 
 
+class SurfacedUnreadAndRosterDeltaTests(unittest.TestCase):
+    """A markRead:false read is shown once, and mid-session churn is a compact roster delta."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name) / "mailbox-v1"
+        self.cwd = str(Path(temporary.name) / "project")
+        subprocess.run(["git", "init", "-q", self.cwd], check=True)
+        self.reader = mailbox.register(
+            self.base, session="surfaced-reader", harness="claude", cwd=self.cwd, pid=os.getpid()
+        )
+        self.sender = mailbox.register(
+            self.base, session="surfaced-sender", harness="codex", cwd=self.cwd, pid=os.getpid()
+        )
+
+    def test_a_read_only_read_surfaces_mail_until_it_is_acked_or_expires(self) -> None:
+        sent = mailbox.send(self.base, sender=self.sender, to=self.reader["session"], text="shown once")
+        mailbox.remember_surfaced(self.base, self.reader["session"], [sent["id"]])
+        self.assertEqual(mailbox.surfaced_ids(self.base, self.reader["session"]), {sent["id"]})
+        # The turn hook skips it, and the durable unread state survives for recovery.
+        self.assertEqual(mailbox.take(self.base, self.reader["session"]), [])
+        self.assertEqual([m["id"] for m in mailbox.messages(self.base, self.reader["session"])], [sent["id"]])
+        # An expired TTL surfaces the unacked mail again.
+        old = mailbox.now() - mailbox.dt.timedelta(seconds=200)
+        mailbox.annotate(self.base, self.reader["session"], surfacedAt=mailbox.stamp(old))
+        self.assertEqual([m["id"] for m in mailbox.take(self.base, self.reader["session"])], [sent["id"]])
+
+    def test_acknowledging_clears_the_surfaced_ids_and_a_new_message_still_arrives(self) -> None:
+        first = mailbox.send(self.base, sender=self.sender, to=self.reader["session"], text="already shown")
+        mailbox.remember_surfaced(self.base, self.reader["session"], [first["id"]])
+        second = mailbox.send(self.base, sender=self.sender, to=self.reader["session"], text="brand new")
+        self.assertEqual([m["id"] for m in mailbox.take(self.base, self.reader["session"])], [second["id"]])
+        mailbox.mark_read(self.base, self.reader["session"], [first["id"]])
+        stored = mailbox.load(mailbox.peer_path(self.base, self.reader["session"]))
+        self.assertNotIn("surfacedUnreadIds", stored)
+        self.assertNotIn("surfacedAt", stored)
+        self.assertEqual(mailbox.take(self.base, self.reader["session"]), [])
+
+    def test_mid_session_churn_is_a_delta_without_the_full_preamble(self) -> None:
+        newcomer = mailbox.register(
+            self.base, session="surfaced-newcomer", harness="claude", cwd=self.cwd, pid=os.getpid()
+        )
+        seen = mailbox.colleague_delta_key(self.reader, [])
+        self.assertEqual(mailbox.describe_colleague_delta([], self.reader, {}, seen), "")
+        row = mailbox.load(mailbox.peer_path(self.base, newcomer["session"]))
+        delta = mailbox.describe_colleague_delta([row], self.reader, {}, seen)
+        self.assertIn("Peer roster changed: 1 joined", delta)
+        self.assertIn(newcomer["name"], delta)
+        self.assertIn(f"[id: {newcomer['session']}]", delta)
+        self.assertIn("claude", delta)
+        self.assertIn("same harness: use SendMessage", delta)
+        self.assertNotIn(mailbox.RULE, delta)
+        self.assertNotIn("never shorten it", delta)
+        # Departed peers are named by session, and an unchanged roster emits nothing.
+        after = mailbox.colleague_delta_key(self.reader, [row])
+        self.assertEqual(mailbox.describe_colleague_delta([row], self.reader, {}, after), "")
+        left = mailbox.describe_colleague_delta([], self.reader, {}, after)
+        self.assertIn(f"- left {newcomer['session']}", left)
+        # The fresh baseline still teaches the full rules.
+        baseline = mailbox.describe_colleagues([row], self.reader)
+        self.assertIn(mailbox.RULE, baseline)
+        self.assertIn("never shorten it", baseline)
+
+
 if __name__ == "__main__":
     unittest.main()

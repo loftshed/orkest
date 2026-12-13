@@ -1081,6 +1081,227 @@ class TestOrkFastIntegration(unittest.TestCase):
         )
         self.assertIn("finish immediately", json.dumps(positive or {}))
 
+    def test_mailbox_hook_skips_a_message_a_read_only_call_already_surfaced(self):
+        """PreInvocation never repeats markRead:false mail, still delivers new mail, and recovers unacked mail."""
+        mailbox_root = runtime_paths.cache_home(env=self.env, home=self.home) / "mailbox-v1"
+        session = "sess-surfaced-hook-1"
+        checkout = (self.home / "repo").resolve()
+        checkout.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        peer_file = self._fast_peer(mailbox_root, session, harness="claude", announcedName="cobalt-nova-cd")
+        ORK_FAST.run_mailbox_hook(
+            {"hook_event_name": "SessionStart", "session_id": session, "cwd": str(checkout)},
+            harness="claude",
+            base=mailbox_root,
+            env=self.env,
+        )
+        repo = str((checkout / ".git").resolve())
+        now = dt.datetime.now(dt.UTC)
+        now_stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        inbox = mailbox_root / "inbox" / peer_mailbox.session_key(session)
+        inbox.mkdir(parents=True)
+
+        def deliver(message_id, text, surfaced):
+            (inbox / f"{message_id}.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "agent-executor.mail.v1",
+                        "id": message_id,
+                        "sentAt": now_stamp,
+                        "from": {
+                            "session": "coord-1",
+                            "name": "coordinator",
+                            "harness": "claude",
+                            "cwd": str(checkout),
+                            "checkout": str(checkout),
+                            "repo": repo,
+                            "remotes": [],
+                        },
+                        "to": {"session": session, "name": "cobalt-nova-cd", "harness": "claude"},
+                        "text": text,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            record = json.loads(peer_file.read_text(encoding="utf-8"))
+            record["state"] = "busy"
+            if surfaced:
+                record["surfacedUnreadIds"] = [message_id]
+                record["surfacedAt"] = now_stamp
+            peer_file.write_text(json.dumps(record), encoding="utf-8")
+
+        def pre_invocation():
+            return json.dumps(
+                ORK_FAST.run_mailbox_hook(
+                    {"hook_event_name": "PreInvocation", "session_id": session, "cwd": str(checkout)},
+                    harness="claude",
+                    base=mailbox_root,
+                    env=self.env,
+                )
+                or {}
+            )
+
+        deliver("deadbeef1-123456", "surfaced request", True)
+        self.assertNotIn("surfaced request", pre_invocation())
+        stored = json.loads((inbox / "deadbeef1-123456.json").read_text(encoding="utf-8"))
+        self.assertFalse(stored.get("readAt"))
+
+        deliver("deadbeef2-123456", "brand new", False)
+        delivered = pre_invocation()
+        self.assertIn("brand new", delivered)
+        self.assertNotIn("surfaced request", delivered)
+        self.assertFalse(json.loads((inbox / "deadbeef1-123456.json").read_text(encoding="utf-8")).get("readAt"))
+        self.assertTrue(json.loads((inbox / "deadbeef2-123456.json").read_text(encoding="utf-8"))["readAt"])
+
+        record = json.loads(peer_file.read_text(encoding="utf-8"))
+        record["surfacedAt"] = (now - dt.timedelta(seconds=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        peer_file.write_text(json.dumps(record), encoding="utf-8")
+        self.assertIn("surfaced request", pre_invocation())
+
+        deliver("deadbeef3-123456", "start recovery", True)
+        fresh = json.dumps(
+            ORK_FAST.run_mailbox_hook(
+                {"hook_event_name": "SessionStart", "session_id": session, "cwd": str(checkout)},
+                harness="claude",
+                base=mailbox_root,
+                env=self.env,
+            )
+            or {}
+        )
+        self.assertIn("start recovery", fresh)
+        self.assertNotIn("surfacedUnreadIds", json.loads(peer_file.read_text(encoding="utf-8")))
+
+    def test_mailbox_hook_sends_a_compact_roster_delta_on_mid_session_churn(self):
+        """A seen roster changes to a delta with only the new peer; the full baseline stays on SessionStart."""
+        mailbox_root = runtime_paths.cache_home(env=self.env, home=self.home) / "mailbox-v1"
+        session = "sess-delta-1"
+        checkout = (self.home / "repo").resolve()
+        checkout.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        self._fast_peer(
+            mailbox_root,
+            "sess-delta-first",
+            harness="claude",
+            name="sapphire-lumen-ab",
+            announcedName="sapphire-lumen-ab",
+            state="idle",
+            repo=str((checkout / ".git").resolve()),
+        )
+        self._fast_peer(
+            mailbox_root,
+            session,
+            harness="claude",
+            announcedName="cobalt-nova-cd",
+            repo=str((checkout / ".git").resolve()),
+        )
+        payload = {"hook_event_name": "SessionStart", "session_id": session, "cwd": str(checkout)}
+
+        baseline = json.dumps(ORK_FAST.run_mailbox_hook(payload, harness="claude", base=mailbox_root, env=self.env))
+        self.assertIn("sapphire-lumen-ab", baseline)
+        self.assertIn("agree on a split first", baseline)
+        self.assertEqual(baseline.count("never shorten it"), 1)
+
+        self._fast_peer(
+            mailbox_root,
+            "sess-delta-second",
+            harness="claude",
+            name="emerald-lyra-xy",
+            announcedName="emerald-lyra-xy",
+            state="idle",
+            repo=str((checkout / ".git").resolve()),
+        )
+        delta = json.dumps(
+            ORK_FAST.run_mailbox_hook(
+                {**payload, "hook_event_name": "UserPromptSubmit"}, harness="claude", base=mailbox_root, env=self.env
+            )
+        )
+        self.assertIn("Peer roster changed: 1 joined", delta)
+        self.assertIn("emerald-lyra-xy", delta)
+        self.assertIn("sess-delta-second", delta)
+        self.assertIn("same harness: use SendMessage", delta)
+        self.assertNotIn("sapphire-lumen-ab", delta)
+        self.assertNotIn("agree on a split first", delta)
+        self.assertNotIn("never shorten it", delta)
+
+        self.assertIsNone(
+            ORK_FAST.run_mailbox_hook(
+                {**payload, "hook_event_name": "UserPromptSubmit"}, harness="claude", base=mailbox_root, env=self.env
+            )
+        )
+        (mailbox_root / "peers" / f"{peer_mailbox.session_key('sess-delta-second')}.json").unlink()
+        left = json.dumps(
+            ORK_FAST.run_mailbox_hook(
+                {**payload, "hook_event_name": "UserPromptSubmit"}, harness="claude", base=mailbox_root, env=self.env
+            )
+        )
+        self.assertIn("sess-delta-second", left)
+        self.assertNotIn("agree on a split first", left)
+
+    def test_progress_reminder_is_compact_on_repeat_and_quiet_when_complete(self):
+        """The SessionStart tutorial lands once; repeats are one line, and a completed report is not re-nudged."""
+        mailbox_root = runtime_paths.cache_home(env=self.env, home=self.home) / "mailbox-v1"
+        session = "sess-progress-repeat-1"
+        checkout = (self.home / "repo").resolve()
+        checkout.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        peer_file = self._fast_peer(mailbox_root, session, harness="claude", announcedName="cobalt-nova-cd")
+
+        tutorial = json.dumps(
+            ORK_FAST.run_mailbox_hook(
+                {"hook_event_name": "SessionStart", "session_id": session, "cwd": str(checkout)},
+                harness="claude",
+                base=mailbox_root,
+                env=self.env,
+            )
+        )
+        self.assertIn("Later, --stage testing", tutorial)
+
+        old = (dt.datetime.now(dt.UTC) - dt.timedelta(minutes=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        record = json.loads(peer_file.read_text(encoding="utf-8"))
+        record["progressReminderAt"] = old
+        peer_file.write_text(json.dumps(record), encoding="utf-8")
+        repeat = json.dumps(
+            ORK_FAST.run_mailbox_hook(
+                {"hook_event_name": "UserPromptSubmit", "session_id": session, "cwd": str(checkout)},
+                harness="claude",
+                base=mailbox_root,
+                env=self.env,
+            )
+        )
+        self.assertIn("Orkest footer progress is not recorded.", repeat)
+        self.assertIn("--goal 'overall goal' --task 'current task' --stage working", repeat)
+        self.assertNotIn("Later,", repeat)
+
+        progress_dir = mailbox_root / "progress"
+        progress_dir.mkdir(parents=True, exist_ok=True)
+        (progress_dir / f"{peer_mailbox.session_key(session)}.json").write_text(
+            json.dumps(
+                {
+                    "schema": "orchestrate.progress.v1",
+                    "session": session,
+                    "harness": "claude",
+                    "machine": socket.gethostname(),
+                    "accountHome": record.get("accountHome"),
+                    "checkout": str(checkout),
+                    "goal": "Ship export",
+                    "task": "Fix parser",
+                    "stage": "complete",
+                    "updatedAt": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        record = json.loads(peer_file.read_text(encoding="utf-8"))
+        record["progressReminderAt"] = old
+        peer_file.write_text(json.dumps(record), encoding="utf-8")
+        done = ORK_FAST.run_mailbox_hook(
+            {"hook_event_name": "UserPromptSubmit", "session_id": session, "cwd": str(checkout)},
+            harness="claude",
+            base=mailbox_root,
+            env=self.env,
+        )
+        self.assertNotIn("footer progress", json.dumps(done or {}))
+
     def _fast_peer(self, mailbox_root: Path, session_id: str, **fields) -> Path:
         checkout_dir = self.home / "repo"
         checkout_dir.mkdir(parents=True, exist_ok=True)

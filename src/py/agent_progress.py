@@ -214,14 +214,22 @@ def reminder(base: Path, peer: dict[str, Any], *, starting: bool = False) -> str
         )
     )
     if not starting:
-        if row and not row["stale"] and not changed and row["stage"] != "complete":
+        # A completed report with no new assignment has nothing left to update.
+        if row and not changed and (row["stage"] == "complete" or not row["stale"]):
             return ""
         last = peer.get("progressReminderAt")
         if mailbox.valid_stamp(last) and mailbox.now() - mailbox.parse_stamp(last) < REMIND_AFTER:
             return ""
+    first = starting or not mailbox.valid_stamp(peer.get("progressReminderAt"))
     mailbox.annotate(base, peer["session"], progressReminderAt=mailbox.stamp())
     command = shlex.join(["python3", str(Path(__file__).resolve()), "--session", peer["session"]])
     health = "out of date" if changed else "stale" if row and row["stale"] else "recorded" if row else "not recorded"
+    if not first:
+        # One line after the first tutorial: the command template already landed at SessionStart.
+        return (
+            f"Orkest footer progress is {health}. Update: "
+            f"{command} --goal 'overall goal' --task 'current task' --stage working."
+        )
     return (
         f"Orkest footer progress is {health}. For substantive work, report your actual goal, task and stage with "
         f"{command} --goal 'overall goal' --task 'current task' --stage working. "

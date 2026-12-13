@@ -1157,6 +1157,9 @@ class Server:
             mark = arguments.get("markRead", self.stdio)
             if mark:
                 found = mailbox.claim(self.base, me["session"], found, scope=scope)
+            elif found:
+                # Read-only paging: the same turn's PreInvocation must not inject this text again.
+                mailbox.remember_surfaced(self.base, me["session"], [message["id"] for message in found])
             return mail_response(
                 found,
                 more=more,
@@ -1214,6 +1217,11 @@ class Server:
                             found = mailbox.claim(self.base, me["session"], result["messages"], scope=scope)
                         else:
                             found = result["messages"]
+                            if found:
+                                # The reply is shown now; keep it unread but skip the duplicate hook injection.
+                                mailbox.remember_surfaced(
+                                    self.base, me["session"], [message["id"] for message in found]
+                                )
                     if found:
                         return mail_response(
                             found,
