@@ -1,7 +1,17 @@
 {
   "schema": "agent-executor.families.v2",
   "note": "A selector (`gpt:sol`, `deepseek`) names a family and a tier. A tier value that is an exact catalog ID (Claude Code aliases, OpenRouter's maintained `~vendor/...-latest` aliases) is used as is. In a family with a prefix, any other value is a keyword: among live IDs that start with the prefix and contain the keyword as whole words (separated by `-` or `/`), the highest version (`6.1`, `v4`) wins. A family without a prefix takes exact IDs only. Optional tier_strengths describe task fit without changing selector resolution. Run `run_agent.py families` to see what each selector resolves to.",
-  "effort_suffixes": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+  "effort_suffixes": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent"
+  ],
   "native_exclusions": ["gemma", "gpt-oss"],
   "families": {
     "gpt": {
@@ -66,24 +76,30 @@
         "fast": "hydrogen-medium|flash-medium",
         "flash": "flash-medium|hydrogen-medium",
         "flash-low": "flash-low|hydrogen-low",
+        "flash-medium": "flash-medium|hydrogen-medium",
         "flash-high": "flash-high|hydrogen-high",
         "pro": "carbon-high|neon-high|argon-high|pro-high",
         "neon": "neon-medium",
         "neon-low": "neon-low",
+        "neon-medium": "neon-medium",
         "neon-high": "neon-high",
         "neon-xhigh": "neon-xhigh",
         "argon": "argon-medium|neon-medium",
         "argon-low": "argon-low|neon-low",
+        "argon-medium": "argon-medium|neon-medium",
         "argon-high": "argon-high|neon-high",
         "carbon": "carbon-medium",
         "carbon-low": "carbon-low",
+        "carbon-medium": "carbon-medium",
         "carbon-high": "carbon-high",
         "hydrogen": "hydrogen-medium",
         "hydrogen-low": "hydrogen-low",
+        "hydrogen-medium": "hydrogen-medium",
         "hydrogen-high": "hydrogen-high",
         "hydrogen-xhigh": "hydrogen-xhigh",
         "orchestrator": "gemini-pro-orchestrator",
-        "orchestrator-neon": "gemini-pro-orchestrator-neon",
+        "orchestrator-carbon": "gemini-pro-orchestrator",
+        "orchestrator-neon": "gemini-pro-orchestrator-neon|gemini-pro-orchestrator",
         "orchestrator-argon": "gemini-pro-orchestrator-argon"
       },
       "capability_tiers": {
@@ -121,6 +137,7 @@
         "fast": ["speed", "cost efficiency", "agentic coding", "routine agent tasks"],
         "flash": ["speed", "cost efficiency", "routine agent tasks"],
         "flash-low": ["low latency", "high-throughput tasks"],
+        "flash-medium": ["speed", "cost efficiency", "routine agent tasks"],
         "flash-high": [
           "long-horizon software engineering",
           "autonomous agents",
@@ -129,6 +146,7 @@
         "pro": ["broad knowledge", "advanced reasoning", "large-context synthesis"],
         "neon": ["fast reasoning", "coding", "steerability", "agentic workflows"],
         "neon-low": ["low latency", "fast reasoning", "routine agent tasks"],
+        "neon-medium": ["fast reasoning", "coding", "steerability", "agentic workflows"],
         "neon-high": ["deep reasoning", "complex software engineering", "1M-context synthesis"],
         "neon-xhigh": [
           "extended reasoning",
@@ -137,12 +155,15 @@
         ],
         "argon": ["balanced reasoning", "coding", "agentic workflows"],
         "argon-low": ["fast reasoning", "low latency", "routine tasks"],
+        "argon-medium": ["balanced reasoning", "coding", "agentic workflows"],
         "argon-high": ["deep reasoning", "complex coding", "multi-step synthesis"],
         "carbon": ["balanced reasoning", "coding", "agentic workflows"],
         "carbon-low": ["fast reasoning", "low latency", "routine tasks"],
+        "carbon-medium": ["balanced reasoning", "coding", "agentic workflows"],
         "carbon-high": ["deep reasoning", "complex coding", "multi-step synthesis"],
         "hydrogen": ["speed", "cost efficiency", "routine agent tasks"],
         "hydrogen-low": ["low latency", "high-throughput tasks"],
+        "hydrogen-medium": ["speed", "cost efficiency", "routine agent tasks"],
         "hydrogen-high": ["agentic coding", "multi-step workflows", "balanced reasoning"],
         "hydrogen-xhigh": [
           "extended reasoning",
@@ -150,6 +171,11 @@
           "high-throughput engineering"
         ],
         "orchestrator": ["multi-agent orchestration", "adaptive routing", "complex synthesis"],
+        "orchestrator-carbon": [
+          "multi-agent orchestration",
+          "adaptive routing",
+          "complex synthesis"
+        ],
         "orchestrator-neon": [
           "multi-agent orchestration",
           "fast reasoning routing",

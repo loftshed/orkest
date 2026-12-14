@@ -34,21 +34,21 @@
     },
     {
       "id": "carbon",
-      "selectors": ["gemini:carbon", "gemini:carbon-high", "gemini:pro"],
+      "selectors": ["gemini:carbon", "gemini:carbon-medium", "gemini:carbon-high", "gemini:pro"],
       "roles": ["hard_task", "conductor", "review", "consultation"],
       "effort_candidate": "medium",
       "prompt_adjustment": "Put key context before the specific question and preserve opaque native tool state in agy. Use medium by default or high for deep reasoning, UI engineering, and 1M-context synthesis ($4/$20 standard rates as of 2026-12-01)."
     },
     {
       "id": "neon",
-      "selectors": ["gemini:neon", "gemini:neon-high", "gemini:neon-xhigh"],
+      "selectors": ["gemini:neon", "gemini:neon-medium", "gemini:neon-high", "gemini:neon-xhigh"],
       "roles": ["conductor", "implementation", "consultation", "review"],
       "effort_candidate": "high",
       "prompt_adjustment": "Put repository context before the bounded question and preserve opaque native tool state in agy. Balanced fast-reasoning Gemini 4 model between Hydrogen and Carbon supporting low..xhigh effort across a 1M context window."
     },
     {
       "id": "argon",
-      "selectors": ["gemini:argon", "gemini:argon-high"],
+      "selectors": ["gemini:argon", "gemini:argon-medium", "gemini:argon-high"],
       "roles": ["conductor", "implementation", "consultation"],
       "effort_candidate": "medium",
       "prompt_adjustment": "Legacy Gemini 4 Argon profile (falls back to gemini-4-neon when Argon is retired from agy). Put repository context before the bounded question and preserve opaque native tool state in agy."
@@ -57,6 +57,7 @@
       "id": "hydrogen",
       "selectors": [
         "gemini:hydrogen",
+        "gemini:hydrogen-medium",
         "gemini:hydrogen-high",
         "gemini:hydrogen-xhigh",
         "gemini:fast"
@@ -67,7 +68,12 @@
     },
     {
       "id": "orchestrator",
-      "selectors": ["gemini:orchestrator", "gemini:orchestrator-neon", "gemini:orchestrator-argon"],
+      "selectors": [
+        "gemini:orchestrator",
+        "gemini:orchestrator-carbon",
+        "gemini:orchestrator-neon",
+        "gemini:orchestrator-argon"
+      ],
       "model_ids": [
         "gemini-pro-orchestrator",
         "gemini-pro-orchestrator-neon",
@@ -75,7 +81,7 @@
       ],
       "roles": ["conductor"],
       "effort_candidate": "not_applicable",
-      "prompt_adjustment": "Use for Antigravity-managed multi-model orchestration that switches internally across Carbon, Neon, and Hydrogen; do not pass an effort slug, and treat it separately from single-model leaf workers with standalone API tariffs."
+      "prompt_adjustment": "Use for Antigravity-managed two-phase plan-and-execute orchestration across Carbon/Neon and Hydrogen (customizable per run via --agy-planner and --agy-executor); do not pass a top-level --effort slug, and treat it separately from single-model leaf workers with standalone API tariffs."
     },
     {
       "id": "flash",

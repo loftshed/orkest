@@ -244,7 +244,8 @@ pub fn agy_is_worker_model(model: Option<&str>) -> bool {
         return false;
     };
     let lower = m.trim().to_ascii_lowercase();
-    (lower.contains("hydrogen") || lower.contains("-worker-")) && !lower.contains("orchestrator")
+    (lower.contains("hydrogen") || lower.contains("flash") || lower.contains("-worker-"))
+        && !lower.contains("orchestrator")
 }
 
 #[must_use]

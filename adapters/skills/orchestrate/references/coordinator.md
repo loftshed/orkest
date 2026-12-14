@@ -38,7 +38,7 @@ python3 scripts/coordinator.py init --task-dir /private/task \
   --task-spec /private/spec.json --host codex --time-budget 45m --invocation-allowance 5
 python3 scripts/coordinator.py dispatch --task-dir /private/task \
   --kind implementation --request-id implement-1 --engine agy \
-  --model gemini-3.8-flash-medium --effort medium \
+  --model gemini:hydrogen --effort high \
   --verify-command 'python3 -B -m unittest tests.test_jobs'
 ```
 

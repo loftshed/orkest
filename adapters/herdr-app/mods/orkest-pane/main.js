@@ -16,6 +16,7 @@ const EFFORT_LEVELS = Object.freeze({
   med: { label: "med", level: 2 },
   medium: { label: "med", level: 2 },
   minimal: { label: "min", level: 1 },
+  none: { label: "none", level: 0 },
   persistent: { label: "persist", level: 4 },
   ultra: { label: "max", level: 4 },
   xhigh: { label: "xhigh", level: 4 },
@@ -65,7 +66,7 @@ function parseIdentity(fullName, rawModel, rawEffort) {
 
   if (!effortKey && model) {
     const suffix =
-      /(?:[\s([](minimal|low|medium|high|xhigh|max|ultra|persistent)[)\]]?|-(minimal|low|medium|high|xhigh|max|ultra|persistent))\s*$/iu.exec(
+      /(?:[\s([](none|minimal|low|medium|high|xhigh|max|ultra|persistent)[)\]]?|-(none|minimal|low|medium|high|xhigh|max|ultra|persistent))\s*$/iu.exec(
         model,
       );
     if (suffix) {

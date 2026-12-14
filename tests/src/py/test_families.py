@@ -99,6 +99,7 @@ class FamilyResolutionTests(unittest.TestCase):
         ]
         self.assertEqual(self.resolve("gemini:hydrogen", hydrogen_catalog), "gemini-4-hydrogen-medium")
         self.assertEqual(self.resolve("gemini:hydrogen-low", hydrogen_catalog), "gemini-4-hydrogen-low")
+        self.assertEqual(self.resolve("gemini:hydrogen-medium", hydrogen_catalog), "gemini-4-hydrogen-medium")
         self.assertEqual(self.resolve("gemini:hydrogen-high", hydrogen_catalog), "gemini-4-hydrogen-high")
         self.assertEqual(self.resolve("gemini:hydrogen-xhigh", hydrogen_catalog), "gemini-4-hydrogen-xhigh")
 
@@ -108,6 +109,7 @@ class FamilyResolutionTests(unittest.TestCase):
             "gemini-pro-orchestrator-argon",
         ]
         self.assertEqual(self.resolve("gemini:orchestrator", orchestrator_catalog), "gemini-pro-orchestrator")
+        self.assertEqual(self.resolve("gemini:orchestrator-carbon", orchestrator_catalog), "gemini-pro-orchestrator")
         self.assertEqual(self.resolve("gemini:orchestrator-neon", orchestrator_catalog), "gemini-pro-orchestrator-neon")
         self.assertEqual(
             self.resolve("gemini:orchestrator-argon", orchestrator_catalog),
@@ -124,10 +126,12 @@ class FamilyResolutionTests(unittest.TestCase):
         ]
         self.assertEqual(self.resolve("gemini:neon", neon_catalog), "gemini-4-neon-medium")
         self.assertEqual(self.resolve("gemini:neon-low", neon_catalog), "gemini-4-neon-low")
+        self.assertEqual(self.resolve("gemini:neon-medium", neon_catalog), "gemini-4-neon-medium")
         self.assertEqual(self.resolve("gemini:neon-high", neon_catalog), "gemini-4-neon-high")
         self.assertEqual(self.resolve("gemini:neon-xhigh", neon_catalog), "gemini-4-neon-xhigh")
         # Retired Argon selectors fall back cleanly to Neon when Argon is absent from live agy catalog.
         self.assertEqual(self.resolve("gemini:argon", neon_catalog), "gemini-4-neon-medium")
+        self.assertEqual(self.resolve("gemini:argon-medium", neon_catalog), "gemini-4-neon-medium")
         self.assertEqual(self.resolve("gemini:argon-high", neon_catalog), "gemini-4-neon-high")
 
     def test_bare_family_uses_default_tier_and_latest_is_optional(self) -> None:

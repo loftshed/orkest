@@ -1340,7 +1340,7 @@ def preflight(request: dict[str, Any]) -> tuple[str, str, str, str, dict[str, An
         **(
             {"minimum_tier": request.get("kiro_minimum_tier"), "requested_effort": request.get("effort")}
             if engine == "kiro"
-            else {}
+            else ({"requested_effort": request.get("effort")} if engine == "agy" and request.get("effort") else {})
         ),
     )
     try:

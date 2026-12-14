@@ -335,6 +335,12 @@ def detached_runner_command(
         command.extend(["--variant", args.variant])
     if args.effort:
         command.extend(["--effort", args.effort])
+    if getattr(args, "agy_mode", None):
+        command.extend(["--agy-mode", args.agy_mode])
+    if getattr(args, "agy_planner", None):
+        command.extend(["--agy-planner", args.agy_planner])
+    if getattr(args, "agy_executor", None):
+        command.extend(["--agy-executor", args.agy_executor])
     if conductor_model or getattr(args, "conductor_model", None):
         command.extend(["--conductor-model", str(conductor_model or args.conductor_model)])
     command.extend(["--billing-mode", args.billing_mode])
@@ -399,8 +405,28 @@ def launch_detached(args: argparse.Namespace) -> int:
     # Fail before reporting "started": model and effort against the live catalog, the native-route rule,
     # quota, and whether another executor already holds this worktree.
     _executable, _version, _models, model, _reason, catalog = _attr("executor_preflight")(
-        args.engine, args.model, refresh=args.refresh_models
+        args.engine,
+        args.model,
+        refresh=args.refresh_models,
+        **({"requested_effort": args.effort} if args.engine == "agy" and args.effort else {}),
     )
+    if args.engine == "agy" and (getattr(args, "agy_planner", None) or getattr(args, "agy_executor", None)):
+        selected_record = next(
+            (item for item in catalog.get("models", []) if isinstance(item, dict) and item.get("id") == model),
+            None,
+        )
+        if not ((selected_record and selected_record.get("composite")) or "orchestrator" in model.lower()):
+            raise _runner_error(
+                f"--agy-planner/--agy-executor require an Antigravity Orchestrator model (got {model!r}); "
+                "use --model gemini:orchestrator or gemini:orchestrator-neon",
+                4,
+            )
+        role_resolver = _attr("resolve_agy_orchestrator_role")
+        if callable(role_resolver):
+            if getattr(args, "agy_planner", None):
+                role_resolver(args.agy_planner, catalog, role_name="planner")
+            if getattr(args, "agy_executor", None):
+                role_resolver(args.agy_executor, catalog, role_name="executor")
     brief, task_spec, allowed_paths, enforced_paths, scope_info = _attr("apply_upward_delegation_policy")(
         args,
         repo=repo,

@@ -268,7 +268,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--variant",
         help="OpenCode model variant (default: high); invalid for other engines",
     )
-    parser.add_argument("--effort", help="Catalog-validated Codex effort or AGY model-slug effort")
+    parser.add_argument(
+        "--effort",
+        help="Catalog-validated reasoning effort (Codex, Claude, Kiro, or AGY selector/slug/CLI effort)",
+    )
+    parser.add_argument(
+        "--agy-mode",
+        choices=AGY_EXECUTION_MODES,
+        help="Antigravity execution mode (--mode auto, accept-edits, or plan; valid with --engine agy)",
+    )
+    parser.add_argument(
+        "--agy-planner",
+        help="Antigravity Orchestrator planner model selector, ID, or label (passed via --settings)",
+    )
+    parser.add_argument(
+        "--agy-executor",
+        help="Antigravity Orchestrator executor model selector, ID, or label (passed via --settings)",
+    )
     parser.add_argument(
         "--billing-mode",
         choices=("unknown", "subscription", "personal_subscription", "api"),
@@ -1029,9 +1045,11 @@ MODEL_PREFLIGHT = _MODEL_ROUTING_MOD.MODEL_PREFLIGHT
 split_opencode_model = _MODEL_ROUTING_MOD.split_opencode_model
 select_live_model = _MODEL_ROUTING_MOD.select_live_model
 executor_preflight = _MODEL_ROUTING_MOD.executor_preflight
+resolve_agy_orchestrator_role = _MODEL_ROUTING_MOD.resolve_agy_orchestrator_role
 
 
 AGY_STDIN_MIN_VERSION = (1, 1, 15)
+AGY_EXECUTION_MODES = ("auto", "accept-edits", "plan")
 
 
 def version_at_least(version: str | None, minimum: tuple[int, ...]) -> bool:
@@ -1150,7 +1168,10 @@ def build_executor_command(
     final_output_path: Path,
     log_path: Path,
     effort: str | None = None,
+    effort_binding: str | None = None,
     agy_stdin: bool = False,
+    agy_mode: str | None = None,
+    agy_orchestrator: dict[str, str] | None = None,
     new_session_id: str | None = None,
     executor_version: str | None = None,
     read_only: bool = False,
@@ -1174,12 +1195,17 @@ def build_executor_command(
             command += ["--new-project", "--add-dir", str(repo)]
             for directory in add_dirs:
                 command += ["--add-dir", str(directory)]
+        command += ["--model", model]
+        if effort is not None and effort_binding == "agy --effort":
+            command += ["--effort", effort]
+        if agy_mode is not None:
+            command += ["--mode", agy_mode]
+        if agy_orchestrator:
+            command += ["--settings", json.dumps({"orchestrator": agy_orchestrator}, separators=(",", ":"))]
+        command += ["--output-format", "stream-json"]
+        if agy_mode not in ("auto", "accept-edits"):
+            command.append("--dangerously-skip-permissions")
         command += [
-            "--model",
-            model,
-            "--output-format",
-            "stream-json",
-            "--dangerously-skip-permissions",
             "--print-timeout",
             format_duration(parse_duration(timeout) + 90),
             "--log-file",
@@ -1313,6 +1339,10 @@ def validated_run_options(
         variant = variant or inline_variant or getattr(args, "effort", None) or DEFAULT_OPENCODE_VARIANT
     elif variant:
         raise RunnerError("--variant is only valid with --engine opencode", 4)
+    if (
+        getattr(args, "agy_mode", None) or getattr(args, "agy_planner", None) or getattr(args, "agy_executor", None)
+    ) and args.engine != "agy":
+        raise RunnerError("--agy-mode, --agy-planner, and --agy-executor are only valid with --engine agy", 4)
     if args.heartbeat_seconds < 0:
         raise RunnerError("--heartbeat-seconds must be 0 or greater", 4)
     if args.add_dir and (args.session or args.continue_last):
@@ -1340,6 +1370,11 @@ def validated_run_options(
     if args.expect_changes and not enforced_paths:
         raise RunnerError(
             "--expect-changes requires at least one --allow-path or --track-path for scope enforcement",
+            4,
+        )
+    if getattr(args, "agy_mode", None) == "plan" and (args.expect_changes or enforced_paths):
+        raise RunnerError(
+            "--agy-mode plan is read-only and cannot be combined with mutating scope or --expect-changes",
             4,
         )
     if args.retry_read_only < 0 or args.retry_read_only > 3:
@@ -2990,6 +3025,8 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
     write_private_text(log_path, "")
     write_private_text(final_output_path, "")
 
+    agy_mode: str | None = getattr(args, "agy_mode", None) if args.engine == "agy" else None
+    agy_orchestrator: dict[str, str] | None = None
     try:
         (
             executable,
@@ -3005,9 +3042,37 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             **(
                 {"minimum_tier": args.kiro_minimum_tier, "requested_effort": selected_effort}
                 if args.engine == "kiro"
-                else {}
+                else ({"requested_effort": selected_effort} if args.engine == "agy" and selected_effort else {})
             ),
         )
+        if args.engine == "agy" and (getattr(args, "agy_planner", None) or getattr(args, "agy_executor", None)):
+            selected_record = next(
+                (
+                    item
+                    for item in model_catalog.get("models", [])
+                    if isinstance(item, dict) and item.get("id") == model
+                ),
+                None,
+            )
+            if not ((selected_record and selected_record.get("composite")) or "orchestrator" in model.lower()):
+                raise RunnerError(
+                    f"--agy-planner/--agy-executor require an Antigravity Orchestrator model (got {model!r}); "
+                    "use --model gemini:orchestrator or gemini:orchestrator-neon",
+                    4,
+                )
+            agy_orchestrator = {}
+            if getattr(args, "agy_planner", None):
+                agy_orchestrator["planner"] = resolve_agy_orchestrator_role(
+                    args.agy_planner,
+                    model_catalog,
+                    role_name="planner",
+                )
+            if getattr(args, "agy_executor", None):
+                agy_orchestrator["executor"] = resolve_agy_orchestrator_role(
+                    args.agy_executor,
+                    model_catalog,
+                    role_name="executor",
+                )
         quota_gate(
             args.engine,
             model,
@@ -3036,6 +3101,16 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                         "variant": variant,
                         "executor_version": version,
                         "effort": effort["bound"],
+                        **(
+                            {"agy_mode": agy_mode}
+                            if (agy_mode is not None or previous_result.get("agy_mode") is not None)
+                            else {}
+                        ),
+                        **(
+                            {"agy_orchestrator": agy_orchestrator}
+                            if (agy_orchestrator is not None or previous_result.get("agy_orchestrator") is not None)
+                            else {}
+                        ),
                         **(
                             {}
                             if args.resume_new_task
@@ -3076,7 +3151,9 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             **({"route": args.route, "task_archetype": args.route} if args.route else {}),
             "requested_effort": selected_effort,
             "variant": variant,
-            "full_permissions": True,
+            **({"agy_mode": agy_mode} if agy_mode else {}),
+            **({"agy_orchestrator": agy_orchestrator} if agy_orchestrator else {}),
+            "full_permissions": agy_mode not in ("auto", "accept-edits", "plan"),
             "repository": str(repo),
             # A refused resume changed nothing: the next correction continues from the same result.
             "resumed_from": str(args.resume_result.expanduser().resolve()) if args.resume_result else None,
@@ -3140,7 +3217,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         final_output_path=final_output_path,
         log_path=log_path,
         effort=effort["bound"],
+        effort_binding=effort.get("binding"),
         agy_stdin=agy_stdin,
+        agy_mode=agy_mode,
+        agy_orchestrator=agy_orchestrator,
         new_session_id=segment_session if args.engine == "claude" and not segment_resumed else None,
         executor_version=version,
         read_only=not enforced_paths,
@@ -3221,6 +3301,8 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         ),
         "resumed_from": str(args.resume_result.expanduser().resolve()) if args.resume_result else None,
         "variant": variant,
+        **({"agy_mode": agy_mode} if agy_mode else {}),
+        **({"agy_orchestrator": agy_orchestrator} if agy_orchestrator else {}),
         "model_preflight": MODEL_PREFLIGHT[model_selection],
         "model_selection": model_selection,
         "model_catalog": {
@@ -3229,7 +3311,8 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             "cache": model_catalog.get("cache"),
             "available_model_count": len(available_models),
         },
-        "full_permissions": args.engine != "kiro" or bool(enforced_paths),
+        "full_permissions": (args.engine != "kiro" or bool(enforced_paths))
+        and agy_mode not in ("auto", "accept-edits", "plan"),
         "sandbox": False,
         "repository": str(repo),
         "task_input": "task_spec" if task_spec is not None else "brief",
@@ -3516,7 +3599,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                         final_output_path=final_output_path,
                         log_path=log_path,
                         effort=effort["bound"],
+                        effort_binding=effort.get("binding"),
                         agy_stdin=agy_stdin,
+                        agy_mode=agy_mode,
+                        agy_orchestrator=agy_orchestrator,
                         new_session_id=segment_session if args.engine == "claude" and not segment_resumed else None,
                         executor_version=version,
                         read_only=not enforced_paths,
@@ -3596,7 +3682,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                         final_output_path=final_output_path,
                         log_path=log_path,
                         effort=effort["bound"],
+                        effort_binding=effort.get("binding"),
                         agy_stdin=agy_stdin,
+                        agy_mode=agy_mode,
+                        agy_orchestrator=agy_orchestrator,
                         new_session_id=segment_session,
                         executor_version=version,
                         read_only=not enforced_paths,
@@ -3769,7 +3858,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                     final_output_path=final_output_path,
                     log_path=log_path,
                     effort=effort["bound"],
+                    effort_binding=effort.get("binding"),
                     agy_stdin=agy_stdin,
+                    agy_mode=agy_mode,
+                    agy_orchestrator=agy_orchestrator,
                     executor_version=version,
                     read_only=not enforced_paths,
                 )
@@ -4129,7 +4221,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             final_output_path=final_output_path,
             log_path=log_path,
             effort=effort["bound"],
+            effort_binding=effort.get("binding"),
             agy_stdin=agy_stdin,
+            agy_mode=agy_mode,
+            agy_orchestrator=agy_orchestrator,
             executor_version=version,
             read_only=not enforced_paths,
         )

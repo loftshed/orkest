@@ -148,7 +148,7 @@ def report(families: dict[str, dict[str, Any]], catalogs: dict[str, list[str]]) 
     return rows
 
 
-DEFAULT_EFFORT_SUFFIXES = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+DEFAULT_EFFORT_SUFFIXES = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
 
 def load_schema(config: dict[str, Any] | None = None) -> dict[str, Any]:

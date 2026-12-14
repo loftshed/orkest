@@ -141,19 +141,44 @@ def bind_effort(engine: str, model: str, requested: str | None, catalog: dict[st
         result.update(bound=requested, binding="model_reasoning_effort")
     elif engine == "agy":
         # Exact catalog-validated slugs work on old and new AGY versions. Never
-        # silently change the user's selected model to satisfy an effort request.
+        # silently change an explicit effort-suffixed model ID to satisfy a conflicting effort request.
         suffixes = _FAMILIES.effort_suffixes()
+        agy_cli_efforts = ("none", "low", "medium", "high", "xhigh", "max")
         if record:
-            if record.get("composite") or (record.get("effort_slug") is None and not _record_supported_efforts(record)):
+            supported = _record_supported_efforts(record)
+            if record.get("composite"):
+                if requested is not None:
+                    raise ContractError(f"AGY effort {requested!r} is not supported for composite model {model}")
                 bound = None
+            elif record.get("effort_slug") is None and not supported:
+                if requested is not None:
+                    lowered_req = requested.strip().lower()
+                    if lowered_req not in agy_cli_efforts:
+                        raise ContractError(f"AGY effort must be one of: {', '.join(agy_cli_efforts)}")
+                    result.update(bound=lowered_req, binding="agy --effort")
+                return result
             else:
                 bound = record.get("effort_slug")
+                if requested is not None and requested != bound:
+                    detail = f" (supported for stem: {', '.join(supported)})" if supported else ""
+                    suffix_text = ", ".join(f"-{s}" for s in suffixes)
+                    raise ContractError(
+                        f"AGY effort {requested!r} conflicts with {model}{detail}; "
+                        f"exact catalog models end in one of: {suffix_text}"
+                    )
         else:
             head, sep, tail = model.rpartition("-")
             bound = tail.lower() if (sep and head and tail.lower() in suffixes) else None
-        if requested is not None and requested != bound:
-            suffix_text = ", ".join(f"-{s}" for s in suffixes)
-            raise ContractError(f"AGY effort must match an exact catalog model ending in one of: {suffix_text}")
+            if requested is not None and requested != bound:
+                if (
+                    bound is None
+                    and "orchestrator" not in model.lower()
+                    and requested.strip().lower() in agy_cli_efforts
+                ):
+                    result.update(bound=requested.strip().lower(), binding="agy --effort")
+                    return result
+                suffix_text = ", ".join(f"-{s}" for s in suffixes)
+                raise ContractError(f"AGY effort must match an exact catalog model ending in one of: {suffix_text}")
         if bound:
             result.update(bound=bound, binding="catalog_model_slug")
     elif engine == "claude" and requested is not None:

@@ -108,7 +108,7 @@ def native(host: str, engine: str, model_id: str) -> bool:
     return host == RUNNER.native_engine_for(model_id)
 
 
-def exact_model(engine: str, model_id: str) -> str:
+def exact_model(engine: str, model_id: str, *, effort: str | None = None) -> str:
     """A family selector (`gpt:sol`) becomes the live ID it resolves to now, so the run records what ran."""
     if engine == "claude":
         model_id = RUNNER.normalize_claude_model_id(model_id)
@@ -117,9 +117,26 @@ def exact_model(engine: str, model_id: str) -> str:
         bare = RUNNER.parse_bare_tier_selector("claude", model_id, families)
         if bare:
             return str(families[bare[0]]["tiers"][bare[1]])
-    if not RUNNER.families_module().parse_selector(model_id, families):
+    is_selector = bool(RUNNER.families_module().parse_selector(model_id, families))
+    is_agy_alias_or_stem = engine == "agy" and (
+        bool(RUNNER.parse_bare_tier_selector("agy", model_id, families))
+        or (effort is not None and RUNNER._MODEL_ROUTING_MOD._agy_explicit_effort_in_request(model_id) is None)
+    )
+    if not is_selector and not is_agy_alias_or_stem:
+        if engine == "agy":
+            catalog = RUNNER.discover_engine_catalog(engine)
+            available = [item["id"] for item in catalog.get("models", []) if not item.get("hidden", False)]
+            if model_id not in available:
+                stem_resolved = RUNNER._MODEL_ROUTING_MOD._resolve_agy_base_stem(model_id, effort, available)
+                if stem_resolved:
+                    return stem_resolved
         return model_id
-    return RUNNER.select_live_model(engine, model_id, RUNNER.discover_engine_catalog(engine))[0]
+    return RUNNER.select_live_model(
+        engine,
+        model_id,
+        RUNNER.discover_engine_catalog(engine),
+        **({"requested_effort": effort} if engine == "agy" and effort else {}),
+    )[0]
 
 
 def resolve_profiles(registry: dict[str, Any]) -> dict[str, Any]:
@@ -790,6 +807,19 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
         context["evidence"] = list(context.get("evidence", [])) + prior_reports
         spec["context_packet"] = context
     engine, model_id, effort, variant = args.engine, args.model, args.effort, args.variant
+    agy_mode = getattr(args, "agy_mode", None)
+    agy_planner = getattr(args, "agy_planner", None)
+    agy_executor = getattr(args, "agy_executor", None)
+    if (agy_mode or agy_planner or agy_executor) and engine and engine != "agy":
+        raise CoordinationError("--agy-mode, --agy-planner, and --agy-executor are only valid with --engine agy")
+    if (
+        (agy_planner or agy_executor)
+        and (engine == "agy" or not engine)
+        and not model_id
+        and kind not in ("continue", "correction")
+    ):
+        engine = engine or "agy"
+        model_id = "gemini:orchestrator-neon" if "neon" in str(agy_planner or "").lower() else "gemini:orchestrator"
     verification = args.verify_command
     billing = args.billing_mode
     timeout = args.timeout
@@ -808,7 +838,18 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
             raise CoordinationError("previous result changed or has no exact session id")
         SUPPORT.validate_resume(previous_result, {"repository": state["repository"]})
         if (
-            any(value is not None for value in (args.engine, args.model, args.effort, args.variant))
+            any(
+                value is not None
+                for value in (
+                    args.engine,
+                    args.model,
+                    args.effort,
+                    args.variant,
+                    getattr(args, "agy_mode", None),
+                    getattr(args, "agy_planner", None),
+                    getattr(args, "agy_executor", None),
+                )
+            )
             or account is not None
             or claude_config_dir is not None
         ):
@@ -818,6 +859,10 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
             raise CoordinationError("continue inherits the previous run's transport")
         engine, model_id = previous_result["engine"], previous_result["model"]
         effort, variant = previous_result.get("effort", {}).get("bound"), previous_result.get("variant")
+        agy_mode = previous_result.get("agy_mode")
+        prior_orch = previous_result.get("agy_orchestrator") or {}
+        agy_planner = prior_orch.get("planner")
+        agy_executor = prior_orch.get("executor")
         billing = previous_result.get("billing_mode", "unknown")
         account = prior_session.get("account")
         claude_config_dir = prior_session.get("claude_config_dir")
@@ -850,7 +895,18 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
             if inherited and inherited.get("auto_correct_source") != "task_spec":
                 rounds = inherited.get("auto_correct")
         if (
-            any(value is not None for value in (args.engine, args.model, args.effort, args.variant))
+            any(
+                value is not None
+                for value in (
+                    args.engine,
+                    args.model,
+                    args.effort,
+                    args.variant,
+                    getattr(args, "agy_mode", None),
+                    getattr(args, "agy_planner", None),
+                    getattr(args, "agy_executor", None),
+                )
+            )
             or args.verify_command
             or account is not None
             or claude_config_dir is not None
@@ -858,6 +914,10 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
             raise CoordinationError(
                 "correction inherits engine, model, effort, variant, verification, and account; omit overrides"
             )
+        agy_mode = previous_result.get("agy_mode")
+        prior_orch = previous_result.get("agy_orchestrator") or {}
+        agy_planner = prior_orch.get("planner")
+        agy_executor = prior_orch.get("executor")
         account = prior_impl.get("account")
         claude_config_dir = prior_impl.get("claude_config_dir")
         if state.get("evidence_policy") == "host_receipts_required":
@@ -911,7 +971,7 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
     # What the caller asked for, kept apart from what Orkest resolved and what a host later observes.
     requested_model, requested_effort = model_id, effort or variant
     requested_source = "inherited" if previous_result else "dispatch"
-    model_id = exact_model(engine, model_id)
+    model_id = exact_model(engine, model_id, effort=effort)
     if engine == "codex" and effort is None and args.transport != "native":
         raise CoordinationError("recorded Codex dispatch requires explicit --effort for reproducible correction")
     authority = getattr(args, "authority_record", None)
@@ -995,6 +1055,12 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
         command += ["--effort", effort]
     if variant:
         command += ["--variant", variant]
+    if agy_mode:
+        command += ["--agy-mode", agy_mode]
+    if agy_planner:
+        command += ["--agy-planner", agy_planner]
+    if agy_executor:
+        command += ["--agy-executor", agy_executor]
     if account:
         command += ["--account", account]
     if claude_config_dir:
@@ -1468,6 +1534,9 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--model")
             sub.add_argument("--effort")
             sub.add_argument("--variant")
+            sub.add_argument("--agy-mode", choices=RUNNER.AGY_EXECUTION_MODES)
+            sub.add_argument("--agy-planner")
+            sub.add_argument("--agy-executor")
             sub.add_argument(
                 "--account",
                 help="Configured Monitor account ID or alias to execute under",

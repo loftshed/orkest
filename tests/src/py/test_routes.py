@@ -1411,6 +1411,159 @@ class ModelRoutingTests(unittest.TestCase):
         self.assertEqual(auto_claude_dir, default_claude)
         self.assertNotEqual(auto_claude_dir, denied_claude)
 
+    def test_agy_effort_modes_execution_modes_and_custom_orchestrator(self) -> None:
+        support = load("execution_support")
+        agy_lines = (
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+            "gemini-4-carbon-low\tGemini 4 Carbon (Low)\n"
+            "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n"
+            "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+            "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+            "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n"
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+            "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n"
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+            "gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n"
+        )
+        records = RUNNER._MODEL_ROUTING_MOD.agy_model_records(agy_lines)
+        records.append(
+            {
+                "id": "gemini-api://gemini-4-neon",
+                "display_name": "Custom Gemini 4 Neon",
+                "description": "",
+                "default": False,
+                "hidden": False,
+                "reasoning_efforts": [],
+                "default_reasoning_effort": None,
+                "service_tiers": [],
+                "vendor": "google",
+                "family_stem": "gemini-api://gemini-4-neon",
+                "supported_efforts": [],
+                "effort_slug": None,
+                "composite": False,
+                "observed_resolved_ids": [],
+            }
+        )
+        catalog = {"status": "live", "models": records}
+
+        with mock.patch.object(RUNNER, "note_selector_advance"):
+            self.assertEqual(
+                RUNNER.select_live_model("agy", "gemini:neon", catalog, requested_effort="xhigh"),
+                ("gemini-4-neon-xhigh", "family_latest"),
+            )
+            self.assertEqual(
+                RUNNER.select_live_model("agy", "neon", catalog, requested_effort="high"),
+                ("gemini-4-neon-high", "family_latest"),
+            )
+            self.assertEqual(
+                RUNNER.select_live_model("agy", "gemini:fast", catalog, requested_effort="high"),
+                ("gemini-4-hydrogen-high", "family_latest"),
+            )
+            self.assertEqual(
+                RUNNER.select_live_model("agy", "gemini-4-neon", catalog, requested_effort="low"),
+                ("gemini-4-neon-low", "exact_user_request"),
+            )
+            self.assertEqual(
+                RUNNER.select_live_model("agy", "gemini-4-neon", catalog),
+                ("gemini-4-neon-medium", "exact_user_request"),
+            )
+            # Explicit conflicting effort-suffixed slugs are never silently rewritten.
+            explicit_id, _ = RUNNER.select_live_model("agy", "gemini-4-neon-high", catalog, requested_effort="low")
+            self.assertEqual(explicit_id, "gemini-4-neon-high")
+            with self.assertRaises(support.ContractError):
+                support.bind_effort("agy", explicit_id, "low", catalog)
+
+            # Custom/direct-API models without effort slugs bind CLI `--effort` (including `none` and `max`).
+            none_bound = support.bind_effort("agy", "gemini-api://gemini-4-neon", "none", catalog)
+            self.assertEqual(
+                none_bound,
+                {"requested": "none", "bound": "none", "binding": "agy --effort", "observed": None},
+            )
+
+            # Custom Orchestrator planner/executor resolution and route auto-inference.
+            orch_args = argparse.Namespace(
+                route=None,
+                engine=None,
+                model=None,
+                effort=None,
+                variant=None,
+                agy_mode="auto",
+                agy_planner="gemini:neon-high",
+                agy_executor="gemini:hydrogen-high",
+            )
+            resolved_args = RUNNER._MODEL_ROUTING_MOD.resolve_route(orch_args)
+            self.assertEqual(resolved_args.engine, "agy")
+            self.assertEqual(resolved_args.model, "gemini:orchestrator-neon")
+            planner_label = RUNNER.resolve_agy_orchestrator_role("gemini:neon-high", catalog, role_name="planner")
+            executor_label = RUNNER.resolve_agy_orchestrator_role("gemini:hydrogen-high", catalog, role_name="executor")
+            self.assertEqual(planner_label, "Gemini 4 Neon (High)")
+            self.assertEqual(executor_label, "Gemini 4 Hydrogen (High)")
+            with self.assertRaises(RUNNER.RunnerError):
+                RUNNER.resolve_agy_orchestrator_role("gemini:orchestrator", catalog, role_name="planner")
+
+        brief_path = self.root / "agy-brief.md"
+        brief_path.write_text("Check modes\n", encoding="utf-8")
+        common = {
+            "executable": "/usr/bin/agy",
+            "engine": "agy",
+            "repo": self.root,
+            "add_dirs": [],
+            "session_id": None,
+            "continue_last": False,
+            "timeout": "5m",
+            "submitted_brief_path": brief_path,
+            "final_output_path": self.root / "final.txt",
+            "log_path": self.root / "agy.log",
+            "variant": None,
+            "agy_stdin": True,
+        }
+        auto_cmd = RUNNER.build_executor_command(
+            model="gemini-pro-orchestrator-neon",
+            agy_mode="auto",
+            agy_orchestrator={"planner": planner_label, "executor": executor_label},
+            **common,
+        )
+        self.assertIn("--mode", auto_cmd)
+        self.assertEqual(auto_cmd[auto_cmd.index("--mode") + 1], "auto")
+        self.assertNotIn("--dangerously-skip-permissions", auto_cmd)
+        self.assertIn("--settings", auto_cmd)
+        self.assertEqual(
+            json.loads(auto_cmd[auto_cmd.index("--settings") + 1]),
+            {"orchestrator": {"planner": "Gemini 4 Neon (High)", "executor": "Gemini 4 Hydrogen (High)"}},
+        )
+
+        plan_cmd = RUNNER.build_executor_command(
+            model="gemini-4-neon-high",
+            agy_mode="plan",
+            **common,
+        )
+        self.assertEqual(plan_cmd[plan_cmd.index("--mode") + 1], "plan")
+        self.assertIn("--dangerously-skip-permissions", plan_cmd)
+
+        custom_effort_cmd = RUNNER.build_executor_command(
+            model="gemini-api://gemini-4-neon",
+            effort="none",
+            effort_binding="agy --effort",
+            **common,
+        )
+        self.assertIn("--effort", custom_effort_cmd)
+        self.assertEqual(custom_effort_cmd[custom_effort_cmd.index("--effort") + 1], "none")
+
+        bad_non_agy = argparse.Namespace(
+            route=None,
+            engine="codex",
+            model="gpt:sol",
+            effort="medium",
+            variant=None,
+            agy_mode="plan",
+        )
+        with self.assertRaises(RUNNER.RunnerError):
+            RUNNER._MODEL_ROUTING_MOD.resolve_route(bad_non_agy)
+
 
 if __name__ == "__main__":
     unittest.main()

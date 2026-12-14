@@ -1670,6 +1670,100 @@ def split_opencode_model(engine: str | None, model: str | None) -> tuple[str | N
     return model, None
 
 
+def _agy_explicit_effort_in_request(requested_model: str | None) -> str | None:
+    if not isinstance(requested_model, str) or not requested_model.strip():
+        return None
+    target = requested_model.strip().lower()
+    if ":" in target:
+        target = target.split(":", 1)[1].strip()
+    suffixes = _attr("families_module")().effort_suffixes()
+    _stem, explicit = _split_effort_suffix(target, suffixes)
+    return explicit
+
+
+def _resolve_agy_effort_target(
+    resolved_model: str,
+    requested_model: str | None,
+    requested_effort: str | None,
+    catalog: dict[str, Any],
+    available_models: list[str],
+) -> str:
+    if not requested_effort or _agy_explicit_effort_in_request(requested_model) is not None:
+        return resolved_model
+    target_effort = requested_effort.strip().lower()
+    if not target_effort:
+        return resolved_model
+    by_lower = {mid.lower(): mid for mid in available_models}
+    records = [rec for rec in catalog.get("models", []) if isinstance(rec, dict) and isinstance(rec.get("id"), str)]
+    rec = next((item for item in records if item["id"].lower() == resolved_model.lower()), None)
+    suffixes = _attr("families_module")().effort_suffixes()
+    if rec is not None:
+        if rec.get("composite"):
+            return resolved_model
+        stem = str(rec.get("family_stem") or "").strip()
+        if not stem:
+            stem, _ = _split_effort_suffix(rec["id"], suffixes)
+        sibling = by_lower.get(f"{stem.lower()}-{target_effort}")
+        return sibling or resolved_model
+    stem, slug = _split_effort_suffix(resolved_model, suffixes)
+    if slug is not None:
+        sibling = by_lower.get(f"{stem.lower()}-{target_effort}")
+        if sibling:
+            return sibling
+    return resolved_model
+
+
+def _resolve_agy_base_stem(
+    model: str,
+    requested_effort: str | None,
+    available_models: list[str],
+) -> str | None:
+    lowered = model.strip().lower()
+    if not lowered or ":" in lowered:
+        return None
+    by_lower = {mid.lower(): mid for mid in available_models}
+    if requested_effort:
+        direct = by_lower.get(f"{lowered}-{requested_effort.strip().lower()}")
+        if direct:
+            return direct
+    suffixes = _attr("families_module")().effort_suffixes()
+    stem_matches = [mid for mid in available_models if _split_effort_suffix(mid, suffixes)[0].lower() == lowered]
+    if stem_matches:
+        return by_lower.get(f"{lowered}-medium") or stem_matches[0]
+    return None
+
+
+def resolve_agy_orchestrator_role(role_spec: str, catalog: dict[str, Any], *, role_name: str) -> str:
+    cleaned = role_spec.strip() if isinstance(role_spec, str) else ""
+    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+        raise _runner_error(f"--agy-{role_name} must be a non-empty model selector, ID, or label", 4)
+    records = [
+        rec
+        for rec in catalog.get("models", [])
+        if isinstance(rec, dict) and isinstance(rec.get("id"), str) and not rec.get("hidden", False)
+    ]
+    for rec in records:
+        display = str(rec.get("display_name") or "").strip()
+        if display and display.lower() == cleaned.lower():
+            if rec.get("composite") or "orchestrator" in rec["id"].lower():
+                raise _runner_error(
+                    f"--agy-{role_name} cannot be a composite orchestrator model ({cleaned!r}); "
+                    "choose a concrete model such as gemini:neon-high or gemini:hydrogen-high",
+                    4,
+                )
+            return display
+    resolved_id, _ = _attr("select_live_model")("agy", cleaned, catalog)
+    rec = next((item for item in records if item["id"] == resolved_id), None)
+    if (rec and rec.get("composite")) or "orchestrator" in resolved_id.lower():
+        raise _runner_error(
+            f"--agy-{role_name} cannot be a composite orchestrator model ({resolved_id!r}); "
+            "choose a concrete model such as gemini:neon-high or gemini:hydrogen-high",
+            4,
+        )
+    display = str((rec or {}).get("display_name") or "").strip()
+    return display or resolved_id
+
+
 def select_live_model(
     engine: str,
     requested_model: str | None,
@@ -1724,10 +1818,25 @@ def select_live_model(
                 if live_matches:
                     model = max(live_matches, key=_claude_version_tuple)
     if model in available_models:
+        if engine == "agy":
+            model = _resolve_agy_effort_target(model, requested_model, requested_effort, catalog, available_models)
         reason = "exact_user_request" if requested_model else "validated_preference"
         return model, reason
+    if engine == "agy":
+        stem_resolved = _resolve_agy_base_stem(model, requested_effort, available_models)
+        if stem_resolved:
+            reason = "exact_user_request" if requested_model else "validated_preference"
+            return stem_resolved, reason
     resolved = _attr("resolve_family_selector")(engine, model, available_models)
     if resolved:
+        if engine == "agy":
+            resolved = _resolve_agy_effort_target(
+                resolved,
+                requested_model,
+                requested_effort,
+                catalog,
+                available_models,
+            )
         return resolved, "family_latest"
     if engine == "claude" and CLAUDE_MODEL_ID.match(model):
         return model, "unverified_claude_id"
@@ -1833,6 +1942,8 @@ def executor_preflight(
         if requested_effort is not None and catalog.get("status") == "live":
             catalog = kiro_effort_metadata(catalog["executable"], catalog)
         selection_options = {"minimum_tier": minimum_tier, "requested_effort": requested_effort}
+    elif engine == "agy" and requested_effort is not None:
+        selection_options = {"requested_effort": requested_effort}
     try:
         model, selection_reason = _attr("select_live_model")(engine, requested_model, catalog, **selection_options)
     except runner_error_cls:
@@ -2709,6 +2820,11 @@ def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
                 ):
                     route = alt
                     break
+    agy_flags_requested = bool(
+        getattr(args, "agy_mode", None) or getattr(args, "agy_planner", None) or getattr(args, "agy_executor", None)
+    )
+    if agy_flags_requested and not args.engine and not args.route and explicit_account is None:
+        args.engine = "agy"
     if args.model and not args.engine and not args.route and explicit_account is None:
         base_model, _ = split_opencode_model(None, args.model)
         families = _attr("load_model_families")()
@@ -2731,6 +2847,16 @@ def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
         )
     except ValueError as error:
         raise _runner_error(str(error), 2) from error
+    if agy_flags_requested and args.engine != "agy":
+        raise _runner_error("--agy-mode, --agy-planner, and --agy-executor are only valid with --engine agy", 4)
+    if (
+        args.engine == "agy"
+        and (getattr(args, "agy_planner", None) or getattr(args, "agy_executor", None))
+        and not args.model
+        and not args.route
+    ):
+        planner_hint = str(getattr(args, "agy_planner", None) or "").lower()
+        args.model = "gemini:orchestrator-neon" if "neon" in planner_hint else "gemini:orchestrator"
     if args.engine == "kiro" and not allow_kiro:
         raise _runner_error("Kiro uses a personal subscription; explicitly select --engine kiro to use it", 4)
     route = route or module.engine_default(args.engine, routes)

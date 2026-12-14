@@ -37,6 +37,7 @@ const EFFORT_LEVELS = Object.freeze({
   med: { label: "med", level: 2 },
   medium: { label: "med", level: 2 },
   minimal: { label: "min", level: 1 },
+  none: { label: "none", level: 0 },
   persistent: { label: "persist", level: 4 },
   ultra: { label: "max", level: 4 },
   xhigh: { label: "xhigh", level: 4 },
@@ -78,8 +79,8 @@ export function compactModelLabel(rawModel) {
   return text
     .replace(/^claude-/iu, "")
     .replace(/-\d{8}$/u, "")
-    .replace(/\s*[\s([](low|medium|high|xhigh|max|minimal|ultra|persistent)[)\]]?\s*$/iu, "")
-    .replace(/-(low|medium|high|xhigh|max|minimal|ultra|persistent)$/iu, "");
+    .replace(/\s*[\s([](none|low|medium|high|xhigh|max|minimal|ultra|persistent)[)\]]?\s*$/iu, "")
+    .replace(/-(none|low|medium|high|xhigh|max|minimal|ultra|persistent)$/iu, "");
 }
 
 export function parseAgentIdentity(fullName, rawModel = "", rawEffort = "") {
@@ -90,7 +91,7 @@ export function parseAgentIdentity(fullName, rawModel = "", rawEffort = "") {
 
   if (!effortKey && model) {
     const suffixMatch =
-      /(?:[\s([](minimal|low|medium|high|xhigh|max|ultra|persistent)[)\]]?|-(minimal|low|medium|high|xhigh|max|ultra|persistent))\s*$/iu.exec(
+      /(?:[\s([](none|minimal|low|medium|high|xhigh|max|ultra|persistent)[)\]]?|-(none|minimal|low|medium|high|xhigh|max|ultra|persistent))\s*$/iu.exec(
         model,
       );
     if (suffixMatch) {

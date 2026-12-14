@@ -186,6 +186,14 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     expect(isRedundantHarnessBadge("Antigravity", "Agy")).toBe(true);
     expect(isRedundantHarnessBadge("flopoz", "Agy")).toBe(false);
     expect(
+      parseAgentIdentity("blip-gemini-4-hydrogen-none-orkest-12", "gemini-4-hydrogen-none", ""),
+    ).toMatchObject({
+      shortName: "blip",
+      modelShort: "gemini-4-hydrogen",
+      effortLabel: "none",
+      effortLevel: 0,
+    });
+    expect(
       cleanTerminalTaskTitle("Geneyus — Search | 01a266bb-30ac-7cc3...", "/tmp/geneyus", "main"),
     ).toBe("Geneyus — Search");
     expect(cleanTerminalTaskTitle("user@host:/tmp/geneyus", "/tmp/geneyus", "main")).toBe(

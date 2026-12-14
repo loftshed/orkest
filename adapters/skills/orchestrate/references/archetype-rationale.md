@@ -122,13 +122,17 @@ gate above; it does not apply that generic quota sort. See
 
 ### Two-phase `gemini-pro-orchestrator*` vs leaf workers
 
-Antigravity exposes `gemini-pro-orchestrator` and `gemini-pro-orchestrator-argon`, which switch
-internally across models (such as Carbon and Hydrogen) during a session. Google's release post
-reports near-Carbon Terminal-Bench 4.0 results with qualitative efficiency gains (`24%` less quota,
-`19%` faster), but neither variant has a published TB4.1 score, standalone API tariff, or effort slug.
-Keep orchestrator slugs in [profiles.json](../../../../references/profiles.json) (`conductor`, `effort_candidate: "not_applicable"`)
-separate from single-model leaf workers (`gemini:carbon*`, `gemini:argon*`, `gemini:hydrogen*`, `gpt:sol`)
-when bounded execution, effort control, and API tariff accounting are required.
+Antigravity exposes `gemini-pro-orchestrator` (`Orchestrator (Carbon)`),
+`gemini-pro-orchestrator-neon` (`Orchestrator (Neon)`), and `gemini-pro-orchestrator-argon`
+(`Orchestrator (Argon)`), plus customizable planner/executor pairs via `--agy-planner` and
+`--agy-executor`, which switch internally across models (such as Carbon/Neon and Hydrogen) during a
+session. Google's release post reports near-Carbon Terminal-Bench 4.0 results with qualitative
+efficiency gains (`24%` less quota, `19%` faster), without a standalone single-model API tariff or
+top-level effort slug. Keep orchestrator slugs in
+[profiles.json](../../../../references/profiles.json) (`conductor`, `effort_candidate: "not_applicable"`)
+separate from single-model leaf workers (`gemini:carbon*`, `gemini:neon*`, `gemini:argon*`,
+`gemini:hydrogen*`, `gpt:sol`) when bounded execution, effort control, and API tariff accounting are
+required.
 
 ### Routing hypotheses (pending paired calibration)
 
@@ -136,10 +140,11 @@ Because local `n = 4` telemetry cannot justify empirical reorders, all updates t
 routes in [routes.default.json](../../../../references/routes.default.json) are **grounded benchmark and pricing hypotheses**:
 
 - `debug-invariants`: keeps `gpt:sol` (`high`) primary and promotes `claude:best` (`claude-opus-5-5`,
-  tied `#1` TB4.1 at roughly half `claude-fable-5-2` cost) alongside `claude:frontier`.
-- `structural-refactor`: evaluates `claude:best` (`claude-opus-5-5`) primary with `gpt:sol` and
-  `claude:balanced` (`claude-sonnet-5-5`) alternates; `claude:frontier` (`claude-fable-5-2`) remains
-  the highest-FrontierSWE-v2 (`0.699`) escalation option.
+  tied `#1` TB4.1 at roughly half `claude-fable-5-2` cost) alongside `claude:frontier` and
+  `gemini:neon-xhigh` (`0.612` TB4.1, `0.952` GraphWalks 1M).
+- `structural-refactor`: evaluates `claude:best` (`claude-opus-5-5`) primary with `gpt:sol`,
+  `claude:balanced` (`claude-sonnet-5-5`), and `gemini:neon-high` alternates; `claude:frontier`
+  (`claude-fable-5-2`) remains the highest-FrontierSWE-v2 (`0.699`) escalation option.
 - `ui-design-system`: keeps `gpt:astra` (`high`) primary and adds `agy / gemini:carbon-high` (`0.815`
   OSWorld-2.1, WebDev Arena `#4`) and `claude:best` (`claude-opus-5-5`) as alternates.
 - `architecture-conductor` & `web-research`: keep `gemini:pro` (now `gemini-4-carbon-high`, `0.962`
@@ -147,8 +152,8 @@ routes in [routes.default.json](../../../../references/routes.default.json) are 
 - `mechanical-sweep`: keeps `claude:fast` (`claude-haiku-5-5`, `0.400` TB4.1 at `$0.10/$0.50 <= 100K`)
   primary, replacing legacy `gemini:flash-high` (`0.1818` TB4.1) and `gpt:luna` (`0.1515` TB4.1) with
   `gemini:hydrogen-high` (`0.5636` TB4.1) and `gpt:terra` (`0.5333` TB4.1).
-- `independent-review`: keeps `gpt:sol` (`high`) primary and updates alternates to `claude:best` and
-  `gemini:carbon-high`.
+- `independent-review`: keeps `gpt:sol` (`high`) primary and updates alternates to `claude:best`,
+  `gemini:carbon-high`, and `gemini:neon-xhigh`.
 - Open base-route hypotheses (deferred from `routes.default.json` defaults to preserve compatibility):
   evaluating `gpt:terra` vs `gpt:luna` for `implementation`, and `deepseek:flash` (`v4.1-flash-1017`,
   `0.770` DeepSWE v1.1) vs `glm:flash` for `opencode`.

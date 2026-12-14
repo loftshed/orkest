@@ -6,6 +6,7 @@ import { cacheHome, runtimeReference } from "./runtime-paths.mjs";
 const DEFAULT_FAMILIES_URL = runtimeReference("families.json");
 
 const FALLBACK_EFFORTS = Object.freeze([
+  "none",
   "minimal",
   "low",
   "medium",
