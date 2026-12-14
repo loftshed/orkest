@@ -1878,11 +1878,11 @@ else:
         self.assertEqual(claude["status"], "live")
         self.assertEqual(
             [model["id"] for model in claude["models"]],
-            ["opus", "sonnet", "haiku", "fable", "claude-mythos-5-1"],
+            ["opus", "sonnet", "haiku", "fable", "claude-mythos-5-2"],
         )
         self.assertEqual(
             RUNNER.select_live_model("claude", "mythos", claude),
-            ("claude-mythos-5-1", "exact_user_request"),
+            ("claude-mythos-5-2", "exact_user_request"),
         )
         self.assertFalse(unsafe_call.exists())
 

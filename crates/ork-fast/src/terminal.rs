@@ -39,6 +39,17 @@ const HERDR_CLEAR_FIELDS: &[&str] = &[
     "herdrDiscoveryMissAt",
 ];
 
+pub const HC_CLEAR_FIELDS: &[&str] = &[
+    "hcTerminalId",
+    "hcSocket",
+    "hcSession",
+    "hcBinary",
+    "hcSyncedLabel",
+    "hcSyncedAt",
+];
+
+pub const HC_RESYNC_TTL_SEC: f64 = 90.0;
+
 /// Strip ANSI escape sequences (CSI/OSC) and control/format characters, collapsing whitespace.
 #[must_use]
 pub fn plain(value: &str) -> String {
@@ -575,16 +586,142 @@ pub fn herdr_endpoint() -> String {
         .into_owned()
 }
 
-/// True when the Herdr socket exists on disk.
+/// True when the legacy Herdr TUI socket exists on disk and we are not in a `herdr-core` PTY.
 #[must_use]
 pub fn discovery_available() -> bool {
+    if hc_terminal_id_env().is_some() {
+        return false;
+    }
     Path::new(&herdr_endpoint()).exists()
 }
 
-/// True when private tmux or Orca terminal context matches `harness`.
+/// Validate a `herdr-core` terminal address (e.g. `t7`, `review`, `vps/t3`).
+#[must_use]
+pub fn valid_hc_terminal_id(val: &str) -> bool {
+    let trimmed = val.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || trimmed.contains("..") || trimmed.starts_with('-') {
+        return false;
+    }
+    (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'/' | b'-'))
+}
+
+/// The current `HC_TERMINAL_ID` when running inside `herdr-core` (and not legacy `HERDR_ENV=1`).
+#[must_use]
+pub fn hc_terminal_id_env() -> Option<String> {
+    if env::var("HERDR_ENV").as_deref() == Ok("1") {
+        return None;
+    }
+    let raw = env::var("HC_TERMINAL_ID").ok()?;
+    let trimmed = raw.trim();
+    valid_hc_terminal_id(trimmed).then(|| trimmed.to_string())
+}
+
+/// Resolve the canonical `herdr-core` socket path for the current environment.
+#[must_use]
+pub fn hc_socket_path() -> String {
+    for key in ["HC_TERMINAL_SOCKET", "HC_SOCKET"] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return paths::resolve_path(&paths::expand_home(trimmed, None))
+                    .unwrap_or_else(|_| PathBuf::from(trimmed))
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+    }
+    let session = env::var("HC_SESSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let sock = if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR")
+        && !runtime_dir.trim().is_empty()
+    {
+        PathBuf::from(runtime_dir.trim())
+            .join("herdr-core")
+            .join(format!("{session}.sock"))
+    } else {
+        let state_root = env::var("XDG_STATE_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(
+                || paths::expand_home("~/.local/state", None),
+                |s| paths::expand_home(s.trim(), None),
+            );
+        state_root
+            .join("herdr-core")
+            .join(format!("{session}.sock"))
+    };
+    paths::resolve_path(&sock)
+        .unwrap_or(sock)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Resolve the `herdr-core` (or `hc`) CLI binary path.
+#[must_use]
+pub fn resolve_hc_binary() -> Option<String> {
+    for key in ["HERDR_CORE_BIN", "HC_BIN_PATH"] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return paths::find_in_path(trimmed)
+                    .or_else(|| {
+                        let p = PathBuf::from(trimmed);
+                        p.is_file().then_some(p)
+                    })
+                    .map(|p| p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    paths::find_in_path("herdr-core")
+        .or_else(|| paths::find_in_path("hc"))
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[derive(Clone)]
+struct HcContext {
+    terminal_id: String,
+    socket: String,
+    session: String,
+    binary: Option<String>,
+}
+
+fn hc_context(harness: Option<&str>) -> Option<HcContext> {
+    let terminal_id = hc_terminal_id_env()?;
+    let expected_harness = env::var("ORKEST_TERMINAL_HARNESS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let (Some(exp), Some(h)) = (expected_harness.as_deref(), harness)
+        && exp != h
+    {
+        return None;
+    }
+    let session = env::var("HC_SESSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    Some(HcContext {
+        terminal_id,
+        socket: hc_socket_path(),
+        session,
+        binary: resolve_hc_binary(),
+    })
+}
+
+/// True when private tmux, Orca, or `herdr-core` terminal context matches `harness`.
 #[must_use]
 pub fn has_terminal_or_orca_context(harness: Option<&str>) -> bool {
-    terminal_context(harness).is_some() || orca_terminal_context(harness).is_some()
+    terminal_context(harness).is_some()
+        || orca_terminal_context(harness).is_some()
+        || hc_context(harness).is_some()
 }
 
 fn orca_terminal_handle(val: Option<&str>) -> String {
@@ -613,7 +750,7 @@ struct OrcaContext {
 }
 
 fn orca_terminal_context(harness: Option<&str>) -> Option<OrcaContext> {
-    if env::var("HERDR_ENV").as_deref() == Ok("1") {
+    if env::var("HERDR_ENV").as_deref() == Ok("1") || hc_terminal_id_env().is_some() {
         return None;
     }
     let pane_key = env::var("ORCA_PANE_KEY")
@@ -1032,6 +1169,11 @@ fn sync_herdr_pane(
         ),
         ("herdrDiscoveryMissAt", Value::Null),
     ];
+    for &key in HC_CLEAR_FIELDS {
+        if peer_data.get(key).is_some_and(|v| !v.is_null()) {
+            annotations.push((key, Value::Null));
+        }
+    }
     if let Some(tid) = terminal_id {
         annotations.push(("herdrTerminalId", Value::String(tid)));
     }
@@ -1302,7 +1444,7 @@ fn bind_orca(
     ];
     if let Some(obj) = peer.as_object() {
         for (k, v) in obj {
-            if k.starts_with("herdr") && !v.is_null() {
+            if (k.starts_with("herdr") || HC_CLEAR_FIELDS.contains(&k.as_str())) && !v.is_null() {
                 pairs.push((k.clone(), Value::Null));
             }
         }
@@ -1347,7 +1489,147 @@ fn bind_orca(
     true
 }
 
-/// Bind visible native session to Herdr pane, Orca terminal, or private Orkest tmux pane (`agent_terminal.py::bind`).
+fn bind_hc(
+    base: &Path,
+    session: &str,
+    harness: Option<&str>,
+    peer_data: Option<&Value>,
+    payload: &Value,
+    ctx: &HcContext,
+    force: bool,
+) -> bool {
+    let Some(peer) = peer_data else {
+        return false;
+    };
+    if peer.get("sharedProcess").is_some_and(paths::is_truthy_json) {
+        return false;
+    }
+    let only_room = env::var("ORKEST_SWARM_ROOM").ok().filter(|s| !s.is_empty());
+    let (matched_room_id, structural_role, is_exact_conductor) =
+        resolve_structural_role(base, session, harness, Some(peer), only_room.as_deref());
+    let progress = rooms_work::read_progress(base, peer);
+    let agent_name = peer
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| peer.get("person").and_then(Value::as_str))
+        .map(|s| bounded(s, 64))
+        .unwrap_or_default();
+    let harness_str = harness
+        .or_else(|| peer.get("harness").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let (model_str, _, _) = extract_model_and_effort(Some(peer), Some(payload));
+    let stage_str = progress
+        .as_ref()
+        .map(|p| bounded(&p.stage, 40))
+        .unwrap_or_default();
+    let task_str = progress
+        .as_ref()
+        .map(|p| bounded(&p.task, 80))
+        .unwrap_or_default();
+    let role_str = bounded(&structural_role, 32);
+
+    let sync_key = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        ctx.terminal_id,
+        ctx.socket,
+        agent_name,
+        harness_str,
+        model_str,
+        role_str,
+        stage_str,
+        task_str,
+        matched_room_id
+    );
+    let now_f64 = now_epoch_f64();
+    let expired = match peer.get("hcSyncedAt") {
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .is_none_or(|ts| !(0.0..HC_RESYNC_TTL_SEC).contains(&(now_f64 - ts))),
+        _ => true,
+    };
+    let changed = force
+        || expired
+        || peer.get("hcSyncedLabel").and_then(Value::as_str) != Some(sync_key.as_str())
+        || peer.get("hcTerminalId").and_then(Value::as_str) != Some(ctx.terminal_id.as_str())
+        || peer.get("hcSocket").and_then(Value::as_str) != Some(ctx.socket.as_str());
+
+    let mut pairs: Vec<(String, Value)> = vec![
+        ("terminalServer".to_string(), Value::Null),
+        (
+            "hcTerminalId".to_string(),
+            Value::String(ctx.terminal_id.clone()),
+        ),
+        ("hcSocket".to_string(), Value::String(ctx.socket.clone())),
+        ("hcSession".to_string(), Value::String(ctx.session.clone())),
+        (
+            "hcBinary".to_string(),
+            ctx.binary
+                .as_ref()
+                .map_or(Value::Null, |b| Value::String(b.clone())),
+        ),
+    ];
+    if let Some(obj) = peer.as_object() {
+        for (k, v) in obj {
+            if (k.starts_with("herdr") || ORCA_FIELDS.contains(&k.as_str())) && !v.is_null() {
+                pairs.push((k.clone(), Value::Null));
+            }
+        }
+    }
+
+    if changed && let Some(ref bin) = ctx.binary {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "label",
+            &ctx.terminal_id,
+            &format!("orkest.agent={agent_name}"),
+            &format!("orkest.harness={harness_str}"),
+            &format!("orkest.model={model_str}"),
+            &format!("orkest.role={role_str}"),
+            &format!("orkest.stage={stage_str}"),
+            &format!("orkest.task={task_str}"),
+            &format!("orkest.room={matched_room_id}"),
+            &format!("orkest.session={session}"),
+            "--json",
+        ])
+        .env("HC_TERMINAL_SOCKET", &ctx.socket)
+        .env("HC_SOCKET", &ctx.socket)
+        .env("HC_SESSION", &ctx.session)
+        .stdin(std::process::Stdio::null());
+        if let Some(out) = paths::run_output_with_timeout(&mut cmd, Duration::from_millis(500))
+            && out.status.success()
+        {
+            pairs.push(("hcSyncedLabel".to_string(), Value::String(sync_key)));
+            pairs.push(("hcSyncedAt".to_string(), json!(now_epoch_f64())));
+        }
+    }
+
+    let peer_obj = peer.as_object();
+    let updates: Vec<(&str, Value)> = pairs
+        .iter()
+        .filter(|(k, v)| peer_obj.and_then(|o| o.get(k)) != Some(v))
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    if !updates.is_empty() {
+        let _ = identity::annotate_peer(base, session, &updates);
+    }
+
+    if !matched_room_id.is_empty() && is_exact_conductor {
+        let mut fields = Map::new();
+        fields.insert(
+            "hcCoordinatorTerminalId".to_string(),
+            Value::String(ctx.terminal_id.clone()),
+        );
+        fields.insert("hcSocket".to_string(), Value::String(ctx.socket.clone()));
+        fields.insert("hcSession".to_string(), Value::String(ctx.session.clone()));
+        let _ = rooms_work::update_room_metadata(base, &matched_room_id, &fields);
+    }
+    true
+}
+
+/// Bind visible native session to Herdr pane, Herdr Core terminal, Orca terminal, or private Orkest tmux pane (`agent_terminal.py::bind`).
 pub fn bind_terminal(
     base: &Path,
     mut session: String,
@@ -1375,6 +1657,20 @@ pub fn bind_terminal(
             || peer.get("delegatedRun").is_some_and(paths::is_truthy_json))
     {
         return false;
+    }
+    if target.is_none()
+        && herdr.is_none()
+        && let Some(hc) = hc_context(harness)
+    {
+        return bind_hc(
+            base,
+            &session,
+            harness,
+            peer_data.as_ref(),
+            payload,
+            &hc,
+            force,
+        );
     }
     if target.is_none()
         && let Some(orca) = orca_terminal_context(harness)
@@ -1488,7 +1784,11 @@ pub fn bind_terminal(
             annotations.push(("terminalServer", Value::String(server.clone())));
         }
         if let Some(ref peer) = peer_data {
-            for &key in HERDR_CLEAR_FIELDS.iter().chain(ORCA_FIELDS.iter()) {
+            for &key in HERDR_CLEAR_FIELDS
+                .iter()
+                .chain(ORCA_FIELDS.iter())
+                .chain(HC_CLEAR_FIELDS.iter())
+            {
                 if peer.get(key).is_some_and(|v| !v.is_null()) {
                     annotations.push((key, Value::Null));
                 }
@@ -1811,5 +2111,110 @@ mod tests {
         // Force ascii tier check independent of env? Test plain formatting.
         let label = display_label(&peer);
         assert!(label.contains("ziggy-repo-a1"));
+    }
+
+    #[test]
+    fn test_hc_terminal_id_validation_and_env_precedence() {
+        use crate::mailbox_lifecycle::tests::{EnvGuard, lock_test_env};
+
+        let _lock = lock_test_env();
+        let mut guard = EnvGuard::new();
+        assert!(valid_hc_terminal_id("t7"));
+        assert!(valid_hc_terminal_id("vps/t2"));
+        assert!(!valid_hc_terminal_id(""));
+        assert!(!valid_hc_terminal_id("-t1"));
+        assert!(!valid_hc_terminal_id("../t1"));
+        assert!(!valid_hc_terminal_id("t1;rm"));
+
+        guard.remove("HERDR_ENV");
+        guard.set("HC_TERMINAL_ID", "t12");
+        assert_eq!(hc_terminal_id_env().as_deref(), Some("t12"));
+        assert!(!discovery_available());
+
+        guard.set("HERDR_ENV", "1");
+        assert_eq!(hc_terminal_id_env(), None);
+    }
+
+    #[test]
+    fn test_bind_hc_clears_legacy_fields_and_syncs_labels() {
+        use crate::mailbox_lifecycle::tests::{
+            EnvGuard, TestDir, lock_test_env, make_peer, save_peer,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = lock_test_env();
+        let mut guard = EnvGuard::new();
+        let dir = TestDir::new("ork-bind-hc");
+        let base = dir.path.join("mailbox-v1");
+        let log_path = dir.path.join("hc.log");
+        let fake_hc = dir.path.join("fake-hc");
+        std::fs::write(
+            &fake_hc,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nprintf '{{}}\\n'\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_hc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_hc, perms).unwrap();
+
+        let mut peer = make_peer("hc-session-1", "claude", dir.path.to_str().unwrap());
+        peer["name"] = json!("ziggy-claude");
+        peer["herdrPaneId"] = json!("w1:p9");
+        peer["orcaPaneKey"] = json!("orca-1");
+        peer["terminalServer"] = json!("orkest-label-0123456789ab");
+        save_peer(&base, &peer);
+
+        guard.remove("HERDR_ENV");
+        guard.remove("ORKEST_TERMINAL_SERVER");
+        guard.remove("ORKEST_TERMINAL_HARNESS");
+        guard.set("HC_TERMINAL_ID", "t4");
+        guard.set(
+            "HC_TERMINAL_SOCKET",
+            dir.path.join("hc.sock").to_str().unwrap(),
+        );
+        guard.set("HC_SESSION", "unit");
+        guard.set("HERDR_CORE_BIN", fake_hc.to_str().unwrap());
+
+        assert!(bind_terminal(
+            &base,
+            "hc-session-1".to_string(),
+            Some("claude"),
+            &json!({"model": "sonnet-4"}),
+            false,
+        ));
+        let stored = mailbox_records::read_peer(&base, "hc-session-1").unwrap();
+        assert_eq!(stored["hcTerminalId"], "t4");
+        assert_eq!(stored["hcSession"], "unit");
+        assert!(stored.get("herdrPaneId").is_none_or(Value::is_null));
+        assert!(stored.get("orcaPaneKey").is_none_or(Value::is_null));
+        assert!(stored.get("terminalServer").is_none_or(Value::is_null));
+        assert!(
+            stored
+                .get("hcSyncedLabel")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("label t4"), "{logged}");
+        assert!(logged.contains("orkest.agent=ziggy-claude"), "{logged}");
+        assert!(logged.contains("orkest.harness=claude"), "{logged}");
+        assert!(logged.contains("orkest.model=sonnet-4"), "{logged}");
+
+        // Second bind with identical state should not re-spawn `hc label`.
+        assert!(bind_terminal(
+            &base,
+            "hc-session-1".to_string(),
+            Some("claude"),
+            &json!({"model": "sonnet-4"}),
+            false,
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap().lines().count(),
+            1
+        );
     }
 }

@@ -12,6 +12,7 @@ import path from "node:path";
 
 import { redactCommand } from "./agent-processes.mjs";
 import { mapDiffLines, markText } from "./diff-marks.mjs";
+import { supportedEfforts } from "./families-schema.mjs";
 import { coalesceMessages, resolveMemberWorktree } from "./horde-room.mjs";
 import { memberDisplayState, MEMBER_OUTCOMES as OUTCOMES } from "./member-state.mjs";
 import { terseLine, timeLeft } from "./monitor/render.mjs";
@@ -87,7 +88,7 @@ const RESOLVED_STATES = new Set(["accepted", "finished", "answered", "cancelled"
 const SLOT_ID_PATTERN = /^[a-z0-9.]+-\d+$/iu;
 const MULTI_HYPHEN_SLOT_PATTERN = /^([a-z0-9]+(?:-[a-z0-9.]+){2,})-(\d+)$/iu;
 const SESSION_TAG_PATTERN = /^[0-9a-f]{2}$/iu;
-const EFFORT_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+const EFFORT_LEVELS = supportedEfforts();
 const TRAILING_EFFORT_PATTERN = /^(.*\S)(?:\s*\(([a-z]+)\)|\s*\[([a-z]+)\]|-([a-z]+))$/iu;
 const DIFF_GUTTER = {
   nerd: { cursor: "", mark: "" },
@@ -496,6 +497,9 @@ export function normalizeAgent(agent, room) {
   const paneId = agent.paneId || agent.progress?.paneId;
   const orcaTerminalHandle = agent.orcaTerminalHandle || agent.progress?.orcaTerminalHandle;
   const orcaEnvironment = agent.orcaEnvironment || agent.progress?.orcaEnvironment;
+  const hcTerminalId = agent.hcTerminalId || agent.progress?.hcTerminalId;
+  const hcSocket = agent.hcSocket || agent.progress?.hcSocket;
+  const hcSession = agent.hcSession || agent.progress?.hcSession;
   return {
     ...agent,
     _cachedWorktree: worktree,
@@ -505,12 +509,17 @@ export function normalizeAgent(agent, room) {
     ...(paneId && { paneId }),
     ...(orcaTerminalHandle && { orcaTerminalHandle }),
     ...(orcaEnvironment && { orcaEnvironment }),
+    ...(hcTerminalId && { hcTerminalId }),
+    ...(hcSocket && { hcSocket }),
+    ...(hcSession && { hcSession }),
   };
 }
 
-/** The agent runs in a terminal pane that `o` can focus: Herdr, Orca or Orkest tmux. */
+/** The agent runs in a terminal pane that `o` can focus: Herdr, Herdr Core, Orca or Orkest tmux. */
 function hasTerminalPane(agent) {
-  return Boolean(agent && (agent.herdrPaneId || agent.paneId || agent.orcaTerminalHandle));
+  return Boolean(
+    agent && (agent.herdrPaneId || agent.hcTerminalId || agent.paneId || agent.orcaTerminalHandle),
+  );
 }
 
 export function agentFolder(member, room) {
@@ -1525,6 +1534,11 @@ export class HordeView {
           orcaTerminalHandle: this.room.orcaCoordinatorTerminalId,
         }),
         ...(this.room.orcaEnvironment && { orcaEnvironment: this.room.orcaEnvironment }),
+        ...(this.room.hcCoordinatorTerminalId && {
+          hcTerminalId: this.room.hcCoordinatorTerminalId,
+        }),
+        ...(this.room.hcSocket && { hcSocket: this.room.hcSocket }),
+        ...(this.room.hcSession && { hcSession: this.room.hcSession }),
       };
     return this.room.agents.find((agent) => agent.id === this.focusId);
   }
@@ -1532,6 +1546,8 @@ export class HordeView {
   isCurrentAgent(agent) {
     const pane = this.room.herdrCoordinatorPaneId || this.room.conductor?.herdrPaneId;
     if (pane) return agent.herdrPaneId === pane;
+    const hcTerminal = this.room.hcCoordinatorTerminalId || this.room.conductor?.hcTerminalId;
+    if (hcTerminal) return agent.hcTerminalId === hcTerminal;
     const orcaTerminal =
       this.room.orcaCoordinatorTerminalId || this.room.conductor?.orcaTerminalHandle;
     if (orcaTerminal) return agent.orcaTerminalHandle === orcaTerminal;
@@ -2812,7 +2828,12 @@ export class HordeView {
         hasAgentTree ? "start" : "",
       ),
     ];
-    if (room.herdrCoordinatorPaneId || room.orcaCoordinatorTerminalId || hasTerminalPane(lead))
+    if (
+      room.herdrCoordinatorPaneId ||
+      room.hcCoordinatorTerminalId ||
+      room.orcaCoordinatorTerminalId ||
+      hasTerminalPane(lead)
+    )
       this.addTargets([
         {
           id: "current-session",

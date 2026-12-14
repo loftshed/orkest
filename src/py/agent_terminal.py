@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import herdr_core_context
 import orca_context
 import peer_mailbox as mailbox
 from herdr_context import canonical_endpoint, verified_agent
@@ -22,9 +23,11 @@ from herdr_labels import bounded, codex_title_session, display_label, work_title
 
 _SUBAGENT_MAX_STALE_SEC = 1800.0
 ORCA_FIELDS = ("orcaPaneKey", "orcaTerminalHandle", "orcaWorkspaceId", "orcaTabId", "orcaEnvironment")
+HC_FIELDS = ("hcTerminalId", "hcSocket", "hcSession", "hcBinary", "hcSyncedLabel", "hcSyncedAt")
 # Re-verify and re-report pane metadata at least this often: a restarted Herdr server or an expired
 # overlay keeps no label, and persisted herdrSyncedTitle cannot prove that it still has one.
 HERDR_RESYNC_TTL_SEC = 90.0
+HC_RESYNC_TTL_SEC = 90.0
 
 
 def _clean_text(value: Any) -> str:
@@ -270,7 +273,9 @@ def _resolve_structural_role(
 
 
 def discovery_available() -> bool:
-    """Do not spawn a CLI merely to discover whether Herdr is installed/running."""
+    """Do not spawn a CLI merely to discover whether legacy Herdr TUI is installed/running."""
+    if herdr_core_context.is_active():
+        return False
     return Path(herdr_endpoint(dict(os.environ))).exists()
 
 
@@ -377,6 +382,9 @@ def _sync_herdr_pane(
         "herdrBinary": binary,
         "herdrDiscoveryMissAt": None,
     }
+    for key in HC_FIELDS:
+        if peer_data.get(key) is not None:
+            annotations[key] = None
     if terminal_id:
         annotations["herdrTerminalId"] = terminal_id
     target = {"endpoint": endpoint, "pane": pane_id}
@@ -448,9 +456,20 @@ def herdr_context(harness: str | None) -> tuple[str, str | None] | None:
     return pane, workspace
 
 
+def hc_terminal_context(harness: str | None) -> dict[str, str] | None:
+    """The `herdr-core` terminal this hook runs in; legacy Herdr TUI wins when `HERDR_ENV=1`."""
+    ctx = herdr_core_context.context()
+    if not ctx:
+        return None
+    expected_harness = os.environ.get("ORKEST_TERMINAL_HARNESS", "").strip()
+    if expected_harness and harness and harness != expected_harness:
+        return None
+    return ctx
+
+
 def orca_terminal_context(harness: str | None) -> dict[str, str] | None:
-    """The Orca IDE terminal this hook runs in; Herdr wins when both are present."""
-    if os.environ.get("HERDR_ENV") == "1":
+    """The Orca IDE terminal this hook runs in; Herdr and `herdr-core` win when present."""
+    if os.environ.get("HERDR_ENV") == "1" or herdr_core_context.is_active():
         return None
     context = orca_context.pane_context()
     if not context:
@@ -459,6 +478,97 @@ def orca_terminal_context(harness: str | None) -> dict[str, str] | None:
     if expected_harness and harness and harness != expected_harness:
         return None
     return context
+
+
+def _bind_hc(
+    base: Path,
+    session: str,
+    harness: str | None,
+    peer_data: dict[str, Any] | None,
+    payload: dict[str, Any],
+    ctx: dict[str, str],
+    *,
+    force: bool = False,
+) -> bool:
+    if not isinstance(peer_data, dict) or peer_data.get("sharedProcess"):
+        return False
+    import agent_progress
+
+    matched_room_id, structural_role, is_exact_conductor = _resolve_structural_role(
+        base, session, harness, peer_data, only_room=os.environ.get("ORKEST_SWARM_ROOM") or None
+    )
+    progress = agent_progress.read(base, peer_data) or {}
+    agent_name = bounded(str(peer_data.get("name") or peer_data.get("person") or ""), 64)
+    harness_str = (harness or str(peer_data.get("harness") or "")).strip()
+    model_str, _, _ = _extract_model_and_effort(peer_data, payload)
+    stage_str = bounded(str(progress.get("stage") or ""), 40)
+    task_str = bounded(str(progress.get("task") or ""), 80)
+    role_str = bounded(structural_role, 32)
+    tid = ctx["terminalId"]
+    sock = ctx["socket"]
+    hc_session = ctx["session"]
+    binary = herdr_core_context.resolve_hc_cli()
+
+    sync_key = "|".join([tid, sock, agent_name, harness_str, model_str, role_str, stage_str, task_str, matched_room_id])
+    synced_at = peer_data.get("hcSyncedAt")
+    expired = (
+        not isinstance(synced_at, int | float)
+        or isinstance(synced_at, bool)
+        or not 0 <= time.time() - synced_at < HC_RESYNC_TTL_SEC
+    )
+    changed = (
+        force
+        or expired
+        or peer_data.get("hcSyncedLabel") != sync_key
+        or peer_data.get("hcTerminalId") != tid
+        or peer_data.get("hcSocket") != sock
+    )
+    annotations: dict[str, Any] = {
+        "terminalServer": None,
+        "hcTerminalId": tid,
+        "hcSocket": sock,
+        "hcSession": hc_session,
+        "hcBinary": binary,
+    }
+    for key in peer_data:
+        if (key.startswith("herdr") or key in ORCA_FIELDS) and peer_data.get(key) is not None:
+            annotations[key] = None
+    if changed and binary:
+        ok = herdr_core_context.hc_label(
+            tid,
+            {
+                "orkest.agent": agent_name,
+                "orkest.harness": harness_str,
+                "orkest.model": model_str,
+                "orkest.role": role_str,
+                "orkest.stage": stage_str,
+                "orkest.task": task_str,
+                "orkest.room": matched_room_id,
+                "orkest.session": session,
+            },
+            binary=binary,
+            socket=sock,
+            session=hc_session,
+            timeout=0.5,
+        )
+        if ok:
+            annotations["hcSyncedLabel"] = sync_key
+            annotations["hcSyncedAt"] = time.time()
+    updates = {key: value for key, value in annotations.items() if peer_data.get(key) != value}
+    if updates:
+        mailbox.annotate(base, session, **updates)
+    if matched_room_id and is_exact_conductor:
+        with contextlib.suppress(Exception):
+            import agent_statusline_tmux
+
+            agent_statusline_tmux._update_room_metadata(
+                base,
+                matched_room_id,
+                hcCoordinatorTerminalId=tid,
+                hcSocket=sock,
+                hcSession=hc_session,
+            )
+    return True
 
 
 def _bind_orca(
@@ -480,7 +590,7 @@ def _bind_orca(
         "orcaEnvironment": context["environment"] or None,
     }
     for key in peer_data:
-        if key.startswith("herdr") and peer_data.get(key) is not None:
+        if (key.startswith("herdr") or key in HC_FIELDS) and peer_data.get(key) is not None:
             annotations[key] = None
     updates = {key: value for key, value in annotations.items() if peer_data.get(key) != value}
     if updates:
@@ -525,6 +635,9 @@ def bind(
                 session = loaded["session"]
         if isinstance(peer_data, dict) and (peer_data.get("isSubagent") or peer_data.get("delegatedRun")):
             return False
+        hc = None if (target or herdr) else hc_terminal_context(harness)
+        if hc:
+            return _bind_hc(base, session, harness, peer_data, payload, hc, force=force)
         orca = None if target else orca_terminal_context(harness)
         if orca:
             return _bind_orca(base, session, harness, peer_data, orca)
@@ -569,6 +682,7 @@ def bind(
                 "herdrTerminalId",
                 "herdrDiscoveryMissAt",
                 *ORCA_FIELDS,
+                *HC_FIELDS,
             ):
                 if peer_data.get(key) is not None:
                     annotations[key] = None

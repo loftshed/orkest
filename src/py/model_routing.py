@@ -732,6 +732,126 @@ def _claude_help_cache_path() -> Path:
     return _agent_cache_dir() / "claude-help-v1.json"
 
 
+def _claude_version_tuple(model_id: str) -> tuple[int, ...]:
+    tokens = [tok for tok in re.split(r"[-.]", model_id.lower().removeprefix("claude-")) if tok]
+    nums: list[int] = []
+    for tok in tokens:
+        if tok.isdigit():
+            if len(tok) >= 8 and nums:
+                break  # Stop at 8-digit release date suffix like -20251001.
+            nums.append(int(tok))
+        elif nums:
+            break
+    return tuple(nums)
+
+
+_MAX_CLAUDE_BINARY_SCAN_BYTES = 1024 * 1024 * 1024
+
+
+def _extract_claude_binary_models(resolved_path: str | None, stems: tuple[str, ...]) -> list[str]:
+    if not resolved_path or not stems:
+        return []
+    target = Path(resolved_path)
+    try:
+        st = target.stat()
+    except OSError:
+        return []
+    if not target.is_file() or st.st_size <= 0 or st.st_size > _MAX_CLAUDE_BINARY_SCAN_BYTES:
+        return []
+    escaped = b"|".join(re.escape(stem).encode("ascii", errors="ignore") for stem in stems if stem)
+    if not escaped:
+        return []
+    pattern = re.compile(rb"claude-(?:" + escaped + rb")-\d+(?:-\d+)*(?![0-9A-Za-z._-])")
+    found: set[str] = set()
+    tail = b""
+    try:
+        with target.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                window = tail + chunk
+                for match in pattern.finditer(window):
+                    candidate = match.group(0).decode("ascii", errors="ignore")
+                    if CLAUDE_MODEL_ID.match(candidate):
+                        found.add(candidate)
+                tail = window[-96:]
+    except OSError:
+        return []
+    return sorted(found)
+
+
+def _write_claude_help_cache(cache_path: Path, cache_payload: dict[str, Any]) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cache_path.parent.chmod(0o700)
+        temporary_path = cache_path.parent / f".{cache_path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            _attr("write_private_text")(temporary_path, json.dumps(cache_payload, indent=2, ensure_ascii=True) + "\n")
+            os.replace(temporary_path, cache_path)
+            cache_path.chmod(0o600)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                temporary_path.unlink()
+    except OSError:
+        pass
+
+
+def _claude_cache_entry_matches(
+    entry: Any,
+    resolved_path: str | None,
+    mtime_ns: int | None,
+    size: int | None,
+    version: str | None,
+) -> bool:
+    return (
+        isinstance(entry, dict)
+        and (not entry.get("path") or not resolved_path or entry["path"] == resolved_path)
+        and (entry.get("mtime_ns") is None or mtime_ns is None or entry["mtime_ns"] == mtime_ns)
+        and (entry.get("size") is None or size is None or entry["size"] == size)
+        and (not version or not entry.get("version") or entry["version"] == version)
+    )
+
+
+def _cached_claude_binary_models(
+    executable: str,
+    version: str | None,
+    *,
+    refresh: bool = False,
+    families: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    mod = _attr("families_module")()
+    stems = mod.claude_versioned_stems(families)
+    resolved_path, mtime_ns, size = _attr("_stat_executable")(executable)
+    cache_path = _claude_help_cache_path()
+    cache_payload: dict[str, Any] = {}
+    try:
+        loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            cache_payload = loaded
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        cache_payload = {}
+
+    entry = cache_payload.get(executable)
+    if (
+        not refresh
+        and _claude_cache_entry_matches(entry, resolved_path, mtime_ns, size, version)
+        and isinstance(entry.get("binary_models"), list)
+    ):
+        return [str(v).strip() for v in entry["binary_models"] if isinstance(v, str) and v.strip()]
+
+    models = _extract_claude_binary_models(resolved_path, stems)
+    existing = entry if _claude_cache_entry_matches(entry, resolved_path, mtime_ns, size, version) else {}
+    cache_payload[executable] = {
+        **(existing if isinstance(existing, dict) else {}),
+        "version": version,
+        "path": resolved_path,
+        "mtime_ns": mtime_ns,
+        "size": size,
+        "binary_models": models,
+        "fetched_at": _attr("utc_now")(),
+    }
+    _write_claude_help_cache(cache_path, cache_payload)
+    return models
+
+
 def _cached_claude_help_efforts(
     executable: str,
     version: str | None,
@@ -752,18 +872,14 @@ def _cached_claude_help_efforts(
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         cache_payload = {}
 
-    if not refresh:
-        entry = cache_payload.get(executable)
-        if (
-            isinstance(entry, dict)
-            and isinstance(entry.get("efforts"), list)
-            and entry["efforts"]
-            and (not entry.get("path") or not resolved_path or entry["path"] == resolved_path)
-            and (entry.get("mtime_ns") is None or mtime_ns is None or entry["mtime_ns"] == mtime_ns)
-            and (entry.get("size") is None or size is None or entry["size"] == size)
-            and (not version or not entry.get("version") or entry["version"] == version)
-        ):
-            return [str(v).strip().lower() for v in entry["efforts"] if isinstance(v, str) and v.strip()]
+    entry = cache_payload.get(executable)
+    if (
+        not refresh
+        and _claude_cache_entry_matches(entry, resolved_path, mtime_ns, size, version)
+        and isinstance(entry.get("efforts"), list)
+        and entry["efforts"]
+    ):
+        return [str(v).strip().lower() for v in entry["efforts"] if isinstance(v, str) and v.strip()]
 
     runner_error_cls = _attr("RunnerError", ValueError)
     parsed: list[str] = []
@@ -776,7 +892,9 @@ def _cached_claude_help_efforts(
         parsed = []
 
     if parsed:
+        existing = entry if _claude_cache_entry_matches(entry, resolved_path, mtime_ns, size, version) else {}
         cache_payload[executable] = {
+            **(existing if isinstance(existing, dict) else {}),
             "version": version,
             "path": resolved_path,
             "mtime_ns": mtime_ns,
@@ -784,27 +902,19 @@ def _cached_claude_help_efforts(
             "efforts": parsed,
             "fetched_at": _attr("utc_now")(),
         }
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            cache_path.parent.chmod(0o700)
-            temporary_path = cache_path.parent / f".{cache_path.name}.{uuid.uuid4().hex}.tmp"
-            try:
-                _attr("write_private_text")(
-                    temporary_path, json.dumps(cache_payload, indent=2, ensure_ascii=True) + "\n"
-                )
-                os.replace(temporary_path, cache_path)
-                cache_path.chmod(0o600)
-            finally:
-                with contextlib.suppress(FileNotFoundError):
-                    temporary_path.unlink()
-        except OSError:
-            pass
+        _write_claude_help_cache(cache_path, cache_payload)
         return parsed
     return fallback
 
 
-def _observed_claude_resolved_ids(aliases: tuple[str, ...]) -> dict[str, list[str]]:
-    observed_all: set[str] = set()
+def _observed_claude_resolved_ids(
+    aliases: tuple[str, ...],
+    *,
+    extra_observed: list[str] | tuple[str, ...] = (),
+) -> dict[str, list[str]]:
+    observed_all: set[str] = {
+        item.strip() for item in extra_observed if isinstance(item, str) and CLAUDE_MODEL_ID.match(item.strip())
+    }
     claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
     stats_path = claude_dir / "stats-cache.json"
     try:
@@ -881,11 +991,39 @@ def claude_model_records(
             refresh=refresh,
             families=families,
         )
+        binary_models = _cached_claude_binary_models(
+            executable,
+            version,
+            refresh=refresh,
+            families=families,
+        )
     else:
         supported_efforts = list(mod.claude_default_efforts(families))
-    observed_map = _observed_claude_resolved_ids(aliases)
-    records: list[dict[str, Any]] = []
+        binary_models = []
+
+    effective_aliases: list[str] = []
     for alias in aliases:
+        promoted = alias
+        if alias.startswith("claude-") and binary_models:
+            stem_tokens = [tok for tok in alias.lower().removeprefix("claude-").split("-") if tok and not tok.isdigit()]
+            stem_key = stem_tokens[0] if stem_tokens else ""
+            if stem_key:
+                candidates = [
+                    bm
+                    for bm in binary_models
+                    if re.fullmatch(rf"claude-{re.escape(stem_key)}-\d+(?:-\d+)*", bm, re.IGNORECASE)
+                ]
+                if candidates:
+                    newest = max(candidates, key=_claude_version_tuple)
+                    if _claude_version_tuple(newest) > _claude_version_tuple(alias):
+                        promoted = newest
+        if promoted not in effective_aliases:
+            effective_aliases.append(promoted)
+
+    resolved_aliases = tuple(effective_aliases)
+    observed_map = _observed_claude_resolved_ids(resolved_aliases, extra_observed=binary_models)
+    records: list[dict[str, Any]] = []
+    for alias in resolved_aliases:
         stem = alias if alias.startswith("claude-") else f"claude-{alias}"
         label = f"Claude {alias.title()} (current)"
         records.append(
@@ -1246,8 +1384,15 @@ def store_catalog_in_cache(
         try:
             cache = _attr("read_model_cache")(path)
             platforms = cache.setdefault("platforms", {})
+            exec_raw = catalog.get("executable")
+            exec_path, exec_mtime_ns, exec_size = (
+                _attr("_stat_executable")(exec_raw) if isinstance(exec_raw, str) and exec_raw else ("", None, None)
+            )
             platforms[engine] = {
                 "cached_at_epoch": time.time(),
+                "executable_path": exec_path or exec_raw,
+                "executable_mtime_ns": exec_mtime_ns,
+                "executable_size": exec_size,
                 "catalog": catalog,
             }
             cache["updated_at"] = _attr("utc_now")()
@@ -1298,7 +1443,8 @@ def discover_engine_catalog(
                 aliases = tuple(
                     m["id"] for m in cached.get("models", []) if isinstance(m, dict) and isinstance(m.get("id"), str)
                 )
-                observed = _observed_claude_resolved_ids(aliases)
+                binary_models = _cached_claude_binary_models(executable, version)
+                observed = _observed_claude_resolved_ids(aliases, extra_observed=binary_models)
                 cached["models"] = [
                     {**m, "observed_resolved_ids": list(observed.get(m["id"], []))} for m in cached.get("models", [])
                 ]
@@ -1524,6 +1670,100 @@ def split_opencode_model(engine: str | None, model: str | None) -> tuple[str | N
     return model, None
 
 
+def _agy_explicit_effort_in_request(requested_model: str | None) -> str | None:
+    if not isinstance(requested_model, str) or not requested_model.strip():
+        return None
+    target = requested_model.strip().lower()
+    if ":" in target:
+        target = target.split(":", 1)[1].strip()
+    suffixes = _attr("families_module")().effort_suffixes()
+    _stem, explicit = _split_effort_suffix(target, suffixes)
+    return explicit
+
+
+def _resolve_agy_effort_target(
+    resolved_model: str,
+    requested_model: str | None,
+    requested_effort: str | None,
+    catalog: dict[str, Any],
+    available_models: list[str],
+) -> str:
+    if not requested_effort or _agy_explicit_effort_in_request(requested_model) is not None:
+        return resolved_model
+    target_effort = requested_effort.strip().lower()
+    if not target_effort:
+        return resolved_model
+    by_lower = {mid.lower(): mid for mid in available_models}
+    records = [rec for rec in catalog.get("models", []) if isinstance(rec, dict) and isinstance(rec.get("id"), str)]
+    rec = next((item for item in records if item["id"].lower() == resolved_model.lower()), None)
+    suffixes = _attr("families_module")().effort_suffixes()
+    if rec is not None:
+        if rec.get("composite"):
+            return resolved_model
+        stem = str(rec.get("family_stem") or "").strip()
+        if not stem:
+            stem, _ = _split_effort_suffix(rec["id"], suffixes)
+        sibling = by_lower.get(f"{stem.lower()}-{target_effort}")
+        return sibling or resolved_model
+    stem, slug = _split_effort_suffix(resolved_model, suffixes)
+    if slug is not None:
+        sibling = by_lower.get(f"{stem.lower()}-{target_effort}")
+        if sibling:
+            return sibling
+    return resolved_model
+
+
+def _resolve_agy_base_stem(
+    model: str,
+    requested_effort: str | None,
+    available_models: list[str],
+) -> str | None:
+    lowered = model.strip().lower()
+    if not lowered or ":" in lowered:
+        return None
+    by_lower = {mid.lower(): mid for mid in available_models}
+    if requested_effort:
+        direct = by_lower.get(f"{lowered}-{requested_effort.strip().lower()}")
+        if direct:
+            return direct
+    suffixes = _attr("families_module")().effort_suffixes()
+    stem_matches = [mid for mid in available_models if _split_effort_suffix(mid, suffixes)[0].lower() == lowered]
+    if stem_matches:
+        return by_lower.get(f"{lowered}-medium") or stem_matches[0]
+    return None
+
+
+def resolve_agy_orchestrator_role(role_spec: str, catalog: dict[str, Any], *, role_name: str) -> str:
+    cleaned = role_spec.strip() if isinstance(role_spec, str) else ""
+    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+        raise _runner_error(f"--agy-{role_name} must be a non-empty model selector, ID, or label", 4)
+    records = [
+        rec
+        for rec in catalog.get("models", [])
+        if isinstance(rec, dict) and isinstance(rec.get("id"), str) and not rec.get("hidden", False)
+    ]
+    for rec in records:
+        display = str(rec.get("display_name") or "").strip()
+        if display and display.lower() == cleaned.lower():
+            if rec.get("composite") or "orchestrator" in rec["id"].lower():
+                raise _runner_error(
+                    f"--agy-{role_name} cannot be a composite orchestrator model ({cleaned!r}); "
+                    "choose a concrete model such as gemini:neon-high or gemini:hydrogen-high",
+                    4,
+                )
+            return display
+    resolved_id, _ = _attr("select_live_model")("agy", cleaned, catalog)
+    rec = next((item for item in records if item["id"] == resolved_id), None)
+    if (rec and rec.get("composite")) or "orchestrator" in resolved_id.lower():
+        raise _runner_error(
+            f"--agy-{role_name} cannot be a composite orchestrator model ({resolved_id!r}); "
+            "choose a concrete model such as gemini:neon-high or gemini:hydrogen-high",
+            4,
+        )
+    display = str((rec or {}).get("display_name") or "").strip()
+    return display or resolved_id
+
+
 def select_live_model(
     engine: str,
     requested_model: str | None,
@@ -1559,12 +1799,44 @@ def select_live_model(
         return choice["id"], "lowest_kiro_rate"
     assert model is not None
     if engine == "claude":
+        raw_requested = (requested_model or "").strip().lower()
         model = normalize_claude_model_id(model)
+        if (
+            raw_requested in _claude_model_shorthands()
+            and "-" not in raw_requested
+            and model not in available_models
+            and model.startswith("claude-")
+        ):
+            stem_tokens = [tok for tok in model.lower().removeprefix("claude-").split("-") if tok and not tok.isdigit()]
+            stem_key = stem_tokens[0] if stem_tokens else ""
+            if stem_key:
+                live_matches = [
+                    mid
+                    for mid in available_models
+                    if re.fullmatch(rf"claude-{re.escape(stem_key)}-\d+(?:-\d+)*", mid, re.IGNORECASE)
+                ]
+                if live_matches:
+                    model = max(live_matches, key=_claude_version_tuple)
     if model in available_models:
+        if engine == "agy":
+            model = _resolve_agy_effort_target(model, requested_model, requested_effort, catalog, available_models)
         reason = "exact_user_request" if requested_model else "validated_preference"
         return model, reason
+    if engine == "agy":
+        stem_resolved = _resolve_agy_base_stem(model, requested_effort, available_models)
+        if stem_resolved:
+            reason = "exact_user_request" if requested_model else "validated_preference"
+            return stem_resolved, reason
     resolved = _attr("resolve_family_selector")(engine, model, available_models)
     if resolved:
+        if engine == "agy":
+            resolved = _resolve_agy_effort_target(
+                resolved,
+                requested_model,
+                requested_effort,
+                catalog,
+                available_models,
+            )
         return resolved, "family_latest"
     if engine == "claude" and CLAUDE_MODEL_ID.match(model):
         return model, "unverified_claude_id"
@@ -1670,6 +1942,8 @@ def executor_preflight(
         if requested_effort is not None and catalog.get("status") == "live":
             catalog = kiro_effort_metadata(catalog["executable"], catalog)
         selection_options = {"minimum_tier": minimum_tier, "requested_effort": requested_effort}
+    elif engine == "agy" and requested_effort is not None:
+        selection_options = {"requested_effort": requested_effort}
     try:
         model, selection_reason = _attr("select_live_model")(engine, requested_model, catalog, **selection_options)
     except runner_error_cls:
@@ -2546,6 +2820,11 @@ def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
                 ):
                     route = alt
                     break
+    agy_flags_requested = bool(
+        getattr(args, "agy_mode", None) or getattr(args, "agy_planner", None) or getattr(args, "agy_executor", None)
+    )
+    if agy_flags_requested and not args.engine and not args.route and explicit_account is None:
+        args.engine = "agy"
     if args.model and not args.engine and not args.route and explicit_account is None:
         base_model, _ = split_opencode_model(None, args.model)
         families = _attr("load_model_families")()
@@ -2568,6 +2847,16 @@ def resolve_route(args: argparse.Namespace) -> argparse.Namespace:
         )
     except ValueError as error:
         raise _runner_error(str(error), 2) from error
+    if agy_flags_requested and args.engine != "agy":
+        raise _runner_error("--agy-mode, --agy-planner, and --agy-executor are only valid with --engine agy", 4)
+    if (
+        args.engine == "agy"
+        and (getattr(args, "agy_planner", None) or getattr(args, "agy_executor", None))
+        and not args.model
+        and not args.route
+    ):
+        planner_hint = str(getattr(args, "agy_planner", None) or "").lower()
+        args.model = "gemini:orchestrator-neon" if "neon" in planner_hint else "gemini:orchestrator"
     if args.engine == "kiro" and not allow_kiro:
         raise _runner_error("Kiro uses a personal subscription; explicitly select --engine kiro to use it", 4)
     route = route or module.engine_default(args.engine, routes)

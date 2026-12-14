@@ -99,17 +99,40 @@ class FamilyResolutionTests(unittest.TestCase):
         ]
         self.assertEqual(self.resolve("gemini:hydrogen", hydrogen_catalog), "gemini-4-hydrogen-medium")
         self.assertEqual(self.resolve("gemini:hydrogen-low", hydrogen_catalog), "gemini-4-hydrogen-low")
+        self.assertEqual(self.resolve("gemini:hydrogen-medium", hydrogen_catalog), "gemini-4-hydrogen-medium")
         self.assertEqual(self.resolve("gemini:hydrogen-high", hydrogen_catalog), "gemini-4-hydrogen-high")
         self.assertEqual(self.resolve("gemini:hydrogen-xhigh", hydrogen_catalog), "gemini-4-hydrogen-xhigh")
 
-        orchestrator_catalog = ["gemini-pro-orchestrator", "gemini-pro-orchestrator-argon"]
+        orchestrator_catalog = [
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator-argon",
+        ]
         self.assertEqual(self.resolve("gemini:orchestrator", orchestrator_catalog), "gemini-pro-orchestrator")
+        self.assertEqual(self.resolve("gemini:orchestrator-carbon", orchestrator_catalog), "gemini-pro-orchestrator")
+        self.assertEqual(self.resolve("gemini:orchestrator-neon", orchestrator_catalog), "gemini-pro-orchestrator-neon")
         self.assertEqual(
             self.resolve("gemini:orchestrator-argon", orchestrator_catalog),
             "gemini-pro-orchestrator-argon",
         )
         with self.assertRaises(FAMILIES.SelectorError):
             self.resolve("gemini:orchestrator", ["gemini-pro-orchestrator-argon"])
+
+        neon_catalog = [
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+        ]
+        self.assertEqual(self.resolve("gemini:neon", neon_catalog), "gemini-4-neon-medium")
+        self.assertEqual(self.resolve("gemini:neon-low", neon_catalog), "gemini-4-neon-low")
+        self.assertEqual(self.resolve("gemini:neon-medium", neon_catalog), "gemini-4-neon-medium")
+        self.assertEqual(self.resolve("gemini:neon-high", neon_catalog), "gemini-4-neon-high")
+        self.assertEqual(self.resolve("gemini:neon-xhigh", neon_catalog), "gemini-4-neon-xhigh")
+        # Retired Argon selectors fall back cleanly to Neon when Argon is absent from live agy catalog.
+        self.assertEqual(self.resolve("gemini:argon", neon_catalog), "gemini-4-neon-medium")
+        self.assertEqual(self.resolve("gemini:argon-medium", neon_catalog), "gemini-4-neon-medium")
+        self.assertEqual(self.resolve("gemini:argon-high", neon_catalog), "gemini-4-neon-high")
 
     def test_bare_family_uses_default_tier_and_latest_is_optional(self) -> None:
         self.assertEqual(self.resolve("gpt", CODEX), "gpt-6.1-sol")
@@ -119,11 +142,28 @@ class FamilyResolutionTests(unittest.TestCase):
         self.assertEqual(self.resolve("deepseek", ALIASES), "openrouter/~deepseek/deepseek-flash-latest")
         self.assertEqual(self.resolve("claude", ["opus", "sonnet"]), "opus")
 
-    def test_unknown_tier_and_missing_model_raise(self) -> None:
+    def test_unknown_tier_and_missing_model_raise_while_live_stems_resolve_dynamically(self) -> None:
         with self.assertRaises(FAMILIES.SelectorError):
             self.resolve("gpt:nope", CODEX)
         with self.assertRaises(FAMILIES.SelectorError):
             self.resolve("deepseek:pro", ALIASES)
+        # Brand-new stems present in a prefixed engine's live catalog resolve automatically before families.json edits.
+        self.assertEqual(
+            FAMILIES.resolve("gpt", "nova", RULES, [*CODEX, "gpt-6.4-nova", "gpt-6.5-nova"]),
+            "gpt-6.5-nova",
+        )
+        self.assertEqual(
+            FAMILIES.resolve(
+                "gemini",
+                "xenon",
+                RULES,
+                ["gemini-4-xenon-low", "gemini-4-xenon-medium", "gemini-4-xenon-high"],
+            ),
+            "gemini-4-xenon-medium",
+        )
+        # Excluded open-weight stems (`gpt-oss`) never match dynamic `gpt:*` resolution.
+        with self.assertRaises(FAMILIES.SelectorError):
+            FAMILIES.resolve("gpt", "oss", RULES, CODEX)
 
     def test_exact_ids_unknown_names_and_empty_parts_are_not_selectors(self) -> None:
         for text in ("gpt-6-sol", "mystery", "gpt:", ":sol", "latest:", "latest:gpt:"):
@@ -271,7 +311,7 @@ class CoordinatorSelectorTests(unittest.TestCase):
         self.assertTrue(COORDINATOR.native("codex", "opencode", "gpt:sol"))
         self.assertFalse(COORDINATOR.native("claude", "opencode", "deepseek"))
         self.assertTrue(COORDINATOR.native("claude", "opencode", "claude:best"))
-        for alias in ("opus", "sonnet", "haiku", "fable", "mythos", "claude-mythos-5-1"):
+        for alias in ("opus", "sonnet", "haiku", "fable", "mythos", "claude-mythos-5-2", "claude-mythos-5-1"):
             self.assertTrue(COORDINATOR.native("claude", "claude", alias))
             self.assertFalse(COORDINATOR.native("codex", "claude", alias))
         # Explicit cross-harness first-party dispatches (e.g. Antigravity's Claude/GPT pool) are not native to the host.
@@ -308,7 +348,8 @@ class CoordinatorSelectorTests(unittest.TestCase):
         self.assertEqual(COORDINATOR.exact_model("claude", "best"), "opus")
         self.assertEqual(COORDINATOR.exact_model("claude", "balanced"), "sonnet")
         self.assertEqual(COORDINATOR.exact_model("claude", "fast"), "haiku")
-        self.assertEqual(COORDINATOR.exact_model("claude", "mythos"), "claude-mythos-5-1")
+        self.assertEqual(COORDINATOR.exact_model("claude", "mythos"), "claude-mythos-5-2")
+        self.assertEqual(COORDINATOR.exact_model("claude", "mythos-5.2"), "claude-mythos-5-2")
         self.assertEqual(COORDINATOR.exact_model("claude", "mythos-5.1"), "claude-mythos-5-1")
         self.assertEqual(COORDINATOR.exact_model("claude", "fable-5.1"), "claude-fable-5-1")
         self.assertEqual(COORDINATOR.exact_model("claude", "opus-5.5"), "claude-opus-5-5")
@@ -328,9 +369,10 @@ class CoordinatorSelectorTests(unittest.TestCase):
 class SchemaAndAuditTests(unittest.TestCase):
     def test_gemini_flash_alias_matches_fast_and_tier_strengths_stay_aligned(self) -> None:
         self.assertEqual(RULES["gemini"]["tiers"]["fast"], "hydrogen-medium|flash-medium")
-        self.assertEqual(RULES["gemini"]["tiers"]["flash"], "flash-medium")
+        self.assertEqual(RULES["gemini"]["tiers"]["flash"], "flash-medium|hydrogen-medium")
         self.assertEqual(set(RULES["gemini"]["tier_strengths"]), set(RULES["gemini"]["tiers"]))
         self.assertEqual(set(RULES["kimi"]["tier_strengths"]), set(RULES["kimi"]["tiers"]))
+        self.assertEqual(set(RULES["qwen"]["tier_strengths"]), set(RULES["qwen"]["tiers"]))
         name_fast, tier_fast = FAMILIES.parse_selector("gemini:fast", RULES)
         name_flash, tier_flash = FAMILIES.parse_selector("gemini:flash", RULES)
         self.assertEqual(
@@ -346,6 +388,11 @@ class SchemaAndAuditTests(unittest.TestCase):
             FAMILIES.resolve(*FAMILIES.parse_selector("gemini:flash", RULES), RULES, mixed_gemini),
             "gemini-3.8-flash-medium",
         )
+        # When legacy flash is absent from agy, gemini:flash falls back cleanly to hydrogen.
+        self.assertEqual(
+            FAMILIES.resolve(*FAMILIES.parse_selector("gemini:flash", RULES), RULES, ["gemini-4-hydrogen-medium"]),
+            "gemini-4-hydrogen-medium",
+        )
         self.assertEqual(
             FAMILIES.resolve(
                 *FAMILIES.parse_selector("kimi:pro", RULES),
@@ -353,6 +400,22 @@ class SchemaAndAuditTests(unittest.TestCase):
                 ["openrouter/~moonshotai/kimi-latest", "openrouter/moonshotai/kimi-k3.1-pro"],
             ),
             "openrouter/moonshotai/kimi-k3.1-pro",
+        )
+        self.assertEqual(
+            FAMILIES.resolve(
+                *FAMILIES.parse_selector("kimi:pro", RULES),
+                RULES,
+                ["openrouter/~moonshotai/kimi-pro-latest", "openrouter/moonshotai/kimi-k3.1-pro"],
+            ),
+            "openrouter/~moonshotai/kimi-pro-latest",
+        )
+        self.assertEqual(
+            FAMILIES.resolve(
+                *FAMILIES.parse_selector("qwen", RULES),
+                RULES,
+                ["openrouter/qwen/qwen3.8-max-0902", "openrouter/qwen/qwen4-max"],
+            ),
+            "openrouter/qwen/qwen4-max",
         )
 
     def test_user_override_under_families_config_remains_supported(self) -> None:
@@ -422,6 +485,66 @@ class SchemaAndAuditTests(unittest.TestCase):
         self.assertIn(("agy", "claude-opus-4-6-thinking", "claude"), cross_ids)
         self.assertIn(("opencode", "openrouter/anthropic/claude-opus-4-6", "claude"), cross_ids)
         self.assertEqual(report["untracked_aggregator_count"], 1)
+
+    def test_claude_binary_model_extraction_and_live_tariff_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            fake_claude = Path(folder) / "claude"
+            fake_claude.write_bytes(
+                b"#!/bin/sh\n# embedded ids: claude-opus-5-5\0claude-mythos-5-3\0claude-sonnet-5-5-\0\n"
+            )
+            fake_claude.chmod(0o755)
+            routing_mod = RUNNER.bundled_module("model_routing")
+            extracted = routing_mod._extract_claude_binary_models(str(fake_claude), ("opus", "sonnet", "mythos"))
+            self.assertEqual(extracted, ["claude-mythos-5-3", "claude-opus-5-5"])
+
+            with mock.patch.dict(os.environ, {"AGENT_EXECUTOR_HOME": folder, "CLAUDE_CONFIG_DIR": folder}):
+                records = routing_mod.claude_model_records(str(fake_claude), "2.2.0", {})
+            ids = [rec["id"] for rec in records]
+            # Mythos automatically promotes from 5-2 to 5-3 when the installed binary embeds 5-3!
+            self.assertIn("claude-mythos-5-3", ids)
+            opus_rec = next(rec for rec in records if rec["id"] == "opus")
+            self.assertIn("claude-opus-5-5", opus_rec["observed_resolved_ids"])
+            self.assertEqual(
+                RUNNER.select_live_model("claude", "mythos", {"status": "live", "models": records}),
+                ("claude-mythos-5-3", "exact_user_request"),
+            )
+
+            # Live public-tariffs-v1.json estimates newly released models not yet in static model-registry.json.
+            live_tariffs = {
+                "schema": "agent-executor.tariffs.v1",
+                "verified_at": RUNNER.utc_now(),
+                "max_age_seconds": 2592000,
+                "currency": "USD",
+                "models": {
+                    "gpt-6.5-nova": {
+                        "provider": "openai",
+                        "rates_per_million": {
+                            "fresh_input": 2.0,
+                            "cache_read": 0.1,
+                            "cache_write": 2.5,
+                            "output": 10.0,
+                        },
+                        "sources": ["https://openrouter.ai/api/v1/models"],
+                    }
+                },
+            }
+            (Path(folder) / "public-tariffs-v1.json").write_text(json.dumps(live_tariffs), encoding="utf-8")
+            run_result = {
+                "model": "gpt-6.5-nova-persistent",
+                "billing_mode": "api_key",
+                "usage": {
+                    "totals": {
+                        "fresh_input": 100_000,
+                        "cache_read": 0,
+                        "cache_write": 0,
+                        "output": 10_000,
+                    }
+                },
+            }
+            with mock.patch.dict(os.environ, {"AGENT_EXECUTOR_HOME": folder}):
+                RUNNER.attach_tariff_estimate(run_result)
+            self.assertEqual(run_result["tariff_estimate"]["estimated_usd"], 0.3)
+            self.assertEqual(run_result["tariff_estimate"]["model_basis"], "live_public_catalog_tariff")
 
 
 if __name__ == "__main__":

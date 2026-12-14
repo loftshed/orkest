@@ -100,6 +100,8 @@ const ORCA_TERMINAL_FIELDS = Object.freeze([
   "orcaWorkspaceId",
   "orcaEnvironment",
 ]);
+/** Where an agent runs in Herdr Core (`hc`), recorded by agent_terminal.py / ork-fast. */
+const HC_TERMINAL_FIELDS = Object.freeze(["hcTerminalId", "hcSocket", "hcSession"]);
 
 function orcaTerminalFields(...sources) {
   const fields = {};
@@ -107,6 +109,18 @@ function orcaTerminalFields(...sources) {
     return fields;
   }
   for (const field of ORCA_TERMINAL_FIELDS) {
+    const value = cleanLine(sources.map((source) => source?.[field]).find(Boolean));
+    if (value) fields[field] = value;
+  }
+  return fields;
+}
+
+function hcTerminalFields(...sources) {
+  const fields = {};
+  if (!sources[0]?.hcTerminalId && sources[0] && "hcTerminalId" in sources[0]) {
+    return fields;
+  }
+  for (const field of HC_TERMINAL_FIELDS) {
     const value = cleanLine(sources.map((source) => source?.[field]).find(Boolean));
     if (value) fields[field] = value;
   }
@@ -1665,6 +1679,14 @@ export async function observeRoom(idOrRoom, options = {}) {
         if (value) member[field] = value;
       }
     }
+    const peerClearedHc = peer && "hcTerminalId" in peer && peer.hcTerminalId === null;
+    for (const field of HC_TERMINAL_FIELDS) {
+      if (peerClearedHc && !snapshot?.hcTerminalId) delete member[field];
+      else {
+        const value = cleanLine(snapshot?.[field] || peer?.[field] || member[field]);
+        if (value) member[field] = value;
+      }
+    }
     const paneId = snapshot?.paneId || peer?.paneId || member.paneId;
     if (paneId) member.paneId = paneId;
     const pid = snapshot?.pid || peer?.pid || member.pid;
@@ -2331,6 +2353,7 @@ async function appendNativePeers(room, snapshots, root) {
     const herdrPaneId = cleanLine(peer.herdrPaneId);
     const herdrEndpoint = cleanLine(peer.herdrEndpoint);
     const orca = orcaTerminalFields(peer);
+    const hc = hcTerminalFields(peer);
     const paneId = cleanLine(peer.paneId);
     const branch = cleanLine(peer.branch);
     const latestActivityIso = subagentMeta?.lastActivityIso || peer.lastSeenAt || null;
@@ -2367,6 +2390,7 @@ async function appendNativePeers(room, snapshots, root) {
       ...(herdrPaneId && { herdrPaneId }),
       ...(herdrEndpoint && { herdrEndpoint }),
       ...orca,
+      ...hc,
       ...(paneId && { paneId }),
       observedAt,
       status,
@@ -2390,6 +2414,7 @@ async function appendNativePeers(room, snapshots, root) {
         ...(herdrPaneId && { herdrPaneId }),
         ...(herdrEndpoint && { herdrEndpoint }),
         ...orca,
+        ...hc,
         ...(paneId && { paneId }),
         goal: goalText,
         task: taskText,
@@ -3385,6 +3410,7 @@ export async function interactiveProgress(room, root = mailboxRoot()) {
     const herdrWorkspaceId = cleanLine(peer.herdrWorkspaceId || member.herdrWorkspaceId);
     const herdrEndpoint = cleanLine(peer.herdrEndpoint || member.herdrEndpoint);
     const orca = orcaTerminalFields(peer, member);
+    const hc = hcTerminalFields(peer, member);
     const person = cleanLine(peer.person);
     const color =
       STATUS_COLORS[createHash("sha256").update(binding.id).digest()[0] % STATUS_COLORS.length];
@@ -3404,6 +3430,7 @@ export async function interactiveProgress(room, root = mailboxRoot()) {
       ...(herdrEndpoint && { herdrEndpoint }),
       ...(herdrPaneId && { herdrPaneId }),
       ...orca,
+      ...hc,
       ...(paneId && { paneId }),
       goal: goal || "not set",
       task: task || "not set",

@@ -28,7 +28,7 @@ triggers a refresh. `--refresh` / `--refresh-models` force it. Codex is listed t
 `model/list`, agy through `agy models`, OpenCode through `opencode models --pure`. Claude Code has no
 listing command, so its catalog is the aliases `opus`, `sonnet`, `haiku`, `fable`; a full `claude-*`
 ID is accepted unverified. None of these prompt a model. Always filter:
-`models --engine agy --match gemini-3.8`; an unfiltered listing costs thousands of tokens.
+`models --engine agy --match gemini-4`; an unfiltered listing costs thousands of tokens.
 Use `models --engine kiro --match sonnet` for the signed-in catalog and its credit rates.
 Choose `--engine kiro` or `--route kiro` to use the personal Kiro pool. With no model,
 Orkest uses the lowest live credit rate among models that meet the selected role's
@@ -52,16 +52,22 @@ live_family_resolved`, `families` prints every resolution, and `AGENT_NOTE=model
 marks a selector that now resolves to a newer model. A coordinator dispatch records the resolved ID,
 and `--resume-result` keeps a selector on the model the session ran.
 
-## Effort and variants
+## Effort, variants, and Antigravity modes
 
 Pass `--effort` for reproducible runs. Codex effort is validated against the model's catalog and bound
-as `model_reasoning_effort`; claude takes `low|medium|high|xhigh|max`; agy effort must match the
-catalog slug (`-low|-medium|-high|-xhigh`, e.g., `gemini-3.8-flash-high`, `gemini-4-hydrogen-xhigh`),
-while effort-less composite slugs (`gemini-pro-orchestrator`, `gemini-pro-orchestrator-argon`) carry
-no suffix; agy rejects `--effort` alongside a slug, and no current agy model offers `max`. OpenCode
-keeps its provider `--variant`; never translate effort names across providers. Results keep
-requested, command-bound, and provider-observed settings separately; unknown observed settings stay
-null.
+as `model_reasoning_effort`; claude takes `low|medium|high|xhigh|max`; agy resolves effort-less family
+selectors (`gemini:neon`, `gemini:carbon`, `gemini:hydrogen`, `gemini:fast`) and base stems
+(`gemini-4-neon`) to the matching live catalog slug (`-low|-medium|-high|-xhigh`, e.g.,
+`gemini-4-neon-xhigh`, `gemini-4-hydrogen-high`), rejects `--effort` that conflicts with an explicit
+effort-suffixed slug, and passes `--effort (none|low|medium|high|xhigh|max)` directly for custom/API
+models without effort-suffixed catalog slugs. Effort-less composite slugs (`gemini-pro-orchestrator`,
+`gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator-argon`) do not take `--effort`; instead, pass
+`--agy-planner <selector|id|label>` and/or `--agy-executor <selector|id|label>` to configure Antigravity
+Orchestrator's planner and executor roles per run via `--settings`, and `--agy-mode
+auto|accept-edits|plan` to select Antigravity's execution mode (`--agy-mode plan` is enforced as
+read-only). OpenCode keeps its provider `--variant`; never translate effort names across providers.
+Results keep requested, command-bound, and provider-observed settings separately; unknown observed
+settings stay null.
 
 ## Usage and reference cost
 

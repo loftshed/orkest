@@ -35,8 +35,8 @@
       "short": "AG",
       "route": "agy",
       "routes": {
-        "gemini": "agy --model gemini-3.8-flash-medium",
-        "claude-gpt": "agy --model claude-opus-4-6-thinking"
+        "gemini": "agy --model gemini:fast",
+        "claude-gpt": "agy --model claude-opus-5-5-medium"
       }
     },
     {

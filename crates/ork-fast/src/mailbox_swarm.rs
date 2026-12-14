@@ -37,6 +37,17 @@ pub fn herdr_active() -> bool {
     !(in_isolated_test_mode() && env::var("ORKEST_TEST_ALLOW_HERDR").as_deref() != Ok("1"))
 }
 
+/// Active Herdr Core (`hc`) integration check (`HC_TERMINAL_ID` set outside legacy `HERDR_ENV=1`).
+#[must_use]
+pub fn hc_active() -> bool {
+    if crate::terminal::hc_terminal_id_env().is_none() {
+        return false;
+    }
+    !(in_isolated_test_mode()
+        && env::var("ORKEST_TEST_ALLOW_HERDR").as_deref() != Ok("1")
+        && env::var("ORKEST_TEST_ALLOW_HC").as_deref() != Ok("1"))
+}
+
 fn is_suppressed_peer(me: &Value) -> bool {
     me.get("isSubagent").is_some_and(paths::is_truthy_json)
         || me.get("delegatedRun").is_some_and(paths::is_truthy_json)
@@ -408,7 +419,7 @@ pub fn swarm_command_context(
     } else {
         ("open", raw_arg)
     };
-    let socket = if env::var("HERDR_ENV").as_deref() == Ok("1") {
+    let socket = if env::var("HERDR_ENV").as_deref() == Ok("1") || hc_active() {
         None
     } else {
         me.get("terminalServer").and_then(Value::as_str)
@@ -454,7 +465,7 @@ pub fn swarm_command_context(
     } else {
         format!(
             "Orkest Swarm View pane could not be toggled automatically ({reason}). \
-             Use Ctrl+Option+S in Herdr or an Orkest-wrapped terminal session."
+             Open the Orkest mod in Herdr Desktop, use Ctrl+Option+S in Herdr, or an Orkest-wrapped terminal session."
         )
     }
 }
@@ -1062,6 +1073,11 @@ fn instance_key_for(me: &Value, room_id: &str) -> String {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         })
+        .or_else(|| {
+            me.get("hcTerminalId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .map(str::to_string)
         .or_else(|| {
             me.get("pid")
@@ -1079,7 +1095,7 @@ fn restore_known_swarm_view(base: &Path, me: &Value, room: &str, instance_key: &
     if me.get("swarmAutoReconnected").and_then(Value::as_str) == Some(instance_key) {
         return false;
     }
-    let socket = if herdr_active() {
+    let socket = if herdr_active() || hc_active() {
         None
     } else {
         let socket = me

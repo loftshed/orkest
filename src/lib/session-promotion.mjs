@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import { herdrEndpoint } from "./herdr-context.mjs";
+import { canonicalHcSocket, hcSocketPath, isHerdrCoreActive } from "./herdr-core-context.mjs";
 import {
   cleanNonChiefFocus,
   createRoom,
@@ -101,6 +102,15 @@ async function currentPeer(root, session, cwd, env, now, expectedEngine) {
     throw new Error("The live session belongs to a different terminal pane");
   if (env.HERDR_ENV === "1" && peer.herdrPaneId && peer.herdrEndpoint !== herdrEndpoint(env))
     throw new Error("The live session belongs to a different Herdr server");
+  if (isHerdrCoreActive(env) && peer.hcTerminalId && env.HC_TERMINAL_ID !== peer.hcTerminalId)
+    throw new Error("The live session belongs to a different herdr-core terminal");
+  if (
+    isHerdrCoreActive(env) &&
+    peer.hcTerminalId &&
+    peer.hcSocket &&
+    canonicalHcSocket(peer.hcSocket) !== canonicalHcSocket(hcSocketPath(env))
+  )
+    throw new Error("The live session belongs to a different herdr-core server");
   return { peer, engine, checkout };
 }
 
@@ -290,6 +300,9 @@ export async function promoteSession(
       ...(peer.herdrPaneId && { herdrPaneId: peer.herdrPaneId }),
       ...(peer.herdrEndpoint && { herdrEndpoint: peer.herdrEndpoint }),
       ...(peer.herdrWorkspaceId && { herdrWorkspaceId: peer.herdrWorkspaceId }),
+      ...(peer.hcTerminalId && { hcTerminalId: peer.hcTerminalId }),
+      ...(peer.hcSocket && { hcSocket: peer.hcSocket }),
+      ...(peer.hcSession && { hcSession: peer.hcSession }),
       ...(peer.paneId && { paneId: peer.paneId }),
       ...(peer.terminalServer && { terminalServer: peer.terminalServer }),
     };
@@ -307,6 +320,9 @@ export async function promoteSession(
     if (peer.herdrPaneId) room.herdrCoordinatorPaneId = peer.herdrPaneId;
     if (peer.herdrEndpoint) room.herdrEndpoint = peer.herdrEndpoint;
     if (peer.herdrWorkspaceId) room.herdrWorkspaceId = peer.herdrWorkspaceId;
+    if (peer.hcTerminalId) room.hcCoordinatorTerminalId = peer.hcTerminalId;
+    if (peer.hcSocket) room.hcSocket = peer.hcSocket;
+    if (peer.hcSession) room.hcSession = peer.hcSession;
     return room;
   };
   let promoted;

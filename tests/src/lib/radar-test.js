@@ -4,7 +4,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { updateModelRadar } from "../../../scripts/update-model-radar.mjs";
+import { resolveTeamModel } from "../../../src/lib/families-schema.mjs";
 import { WORKFORCE_ROLES, workforceRoleInfo } from "../../../src/lib/horde-room.mjs";
+import {
+  extractPublicTariffRegistry,
+  isModelCatalogStaleOrUpgraded,
+  triggerBackgroundModelCatalogSync,
+} from "../../../src/lib/model-catalog-sync.mjs";
 import { diffCatalogAgainstSeen, loadBenchmarkPriors, radarCli } from "../../../src/lib/radar.mjs";
 import { retainFixtures } from "../../helpers/retain-fixtures.js";
 
@@ -185,7 +191,7 @@ describe("ork radar and benchmark priors", () => {
           status: "live",
           models: [
             {
-              id: "gpt-6.2-sol",
+              id: "gpt-6.4-sol",
               vendor: "openai",
               supported_efforts: ["low", "medium", "high"],
             },
@@ -225,11 +231,11 @@ describe("ork radar and benchmark priors", () => {
     expect(refreshCalls).toBe(1);
     const statusData = JSON.parse(statusRes.stdout);
     expect(statusData.diff.newModels).toEqual([
-      "gpt-6.2-sol",
+      "gpt-6.4-sol",
       "gpt-7-unmapped",
       "gemini-3.8-flash-medium",
     ]);
-    const solEntry = statusData.diff.models.find((item) => item.id === "gpt-6.2-sol");
+    const solEntry = statusData.diff.models.find((item) => item.id === "gpt-6.4-sol");
     expect(solEntry.prior).toMatchObject({ family: "gpt:sol" });
     expect(statusData.audit.has_drift).toBe(true);
     expect(statusData.audit.unmapped_models.map((item) => item.id)).toContain("gpt-7-unmapped");
@@ -275,7 +281,7 @@ describe("ork radar and benchmark priors", () => {
       fs.readFileSync(path.join(cacheDir, "models-seen.json"), "utf8"),
     );
     expect(seenPayload.schema).toBe("orkest.models-seen.v1");
-    expect(seenPayload.models.map((item) => item.id)).toContain("gpt-6.2-sol");
+    expect(seenPayload.models.map((item) => item.id)).toContain("gpt-6.4-sol");
 
     const afterAck = await radarCli(["diff", "--json"], {
       cacheDir,
@@ -291,7 +297,7 @@ describe("ork radar and benchmark priors", () => {
     fs.writeFileSync(
       path.join(cacheDir, "models-v1.json"),
       JSON.stringify({
-        platforms: [{ engine: "codex", status: "live", models: [{ id: "gpt-6.2-sol" }] }],
+        platforms: [{ engine: "codex", status: "live", models: [{ id: "gpt-6.4-sol" }] }],
       }),
       "utf8",
     );
@@ -354,5 +360,141 @@ describe("ork radar and benchmark priors", () => {
     expect(dashLineIdx).toBeGreaterThan(
       res.stdout.indexOf("model-benchmarked", res.stdout.indexOf("Model Scoreboard Priors:")),
     );
+  });
+
+  it("detects CLI binary upgrades, throttles background sync, caches public tariffs, and resolves dynamic live stems", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "radar-autosync-"));
+    temporary.push(tmpDir);
+    const binDir = path.join(tmpDir, "bin");
+    const cacheDir = path.join(tmpDir, "cache");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+
+    const codexBin = path.join(binDir, "codex");
+    fs.writeFileSync(codexBin, "#!/bin/sh\necho codex 0.177.4\n", { mode: 0o755 });
+    const st1 = fs.statSync(codexBin, { bigint: true });
+    const nowMs = Date.now();
+    fs.writeFileSync(
+      path.join(cacheDir, "models-v1.json"),
+      JSON.stringify({
+        platforms: {
+          codex: {
+            cached_at_epoch: nowMs / 1000,
+            catalog: {
+              engine: "codex",
+              models: [{ id: "gpt-6.3-astra", supported_efforts: ["high", "persistent"] }],
+              status: "live",
+            },
+            executable_mtime_ns: Number(st1.mtimeNs),
+            executable_path: fs.realpathSync(codexBin),
+            executable_size: Number(st1.size),
+          },
+        },
+        schema: "agent-executor.model-cache.v1",
+      }),
+      "utf8",
+    );
+
+    const env = { PATH: binDir };
+    expect(isModelCatalogStaleOrUpgraded({ cacheDir, engines: ["codex"], env, nowMs })).toEqual({
+      reason: "fresh",
+      stale: false,
+    });
+
+    // Upgrading the CLI binary on disk invalidates the catalog immediately without spawning --version.
+    fs.writeFileSync(codexBin, "#!/bin/sh\necho codex 0.178.0-upgraded\n", { mode: 0o755 });
+    expect(isModelCatalogStaleOrUpgraded({ cacheDir, engines: ["codex"], env, nowMs })).toEqual({
+      engine: "codex",
+      reason: "upgraded_codex",
+      stale: true,
+    });
+
+    let spawnedCount = 0;
+    const spawnImpl = () => {
+      spawnedCount += 1;
+      return { pid: 42_424, unref() {} };
+    };
+    const firstTrigger = triggerBackgroundModelCatalogSync({
+      allowInTests: true,
+      cacheDir,
+      env,
+      nowMs,
+      spawnImpl,
+    });
+    expect(firstTrigger).toEqual({ pid: 42_424, reason: "upgraded_codex", triggered: true });
+    expect(spawnedCount).toBe(1);
+
+    // Cooldown prevents concurrent stampedes.
+    const secondTrigger = triggerBackgroundModelCatalogSync({
+      allowInTests: true,
+      cacheDir,
+      env,
+      nowMs: nowMs + 1000,
+      spawnImpl,
+    });
+    expect(secondTrigger).toMatchObject({ reason: "cooldown", triggered: false });
+    expect(spawnedCount).toBe(1);
+
+    // Public tariff registry mirrors both openrouter/* and first-party slugs.
+    const tariffRegistry = extractPublicTariffRegistry(
+      {
+        data: [
+          {
+            id: "openai/gpt-6.5-nova",
+            pricing: {
+              completion: "0.00001",
+              input_cache_read: "0.0000001",
+              input_cache_write: "0.0000025",
+              prompt: "0.000002",
+            },
+          },
+          {
+            id: "anthropic/claude-opus-6.0",
+            pricing: {
+              completion: "0.00002",
+              input_cache_read: "0.0000002",
+              input_cache_write: "0.000005",
+              prompt: "0.000004",
+            },
+          },
+        ],
+      },
+      { verifiedAt: "2026-12-14T00:00:00Z" },
+    );
+    expect(tariffRegistry.models["gpt-6.5-nova"].rates_per_million).toEqual({
+      cache_read: 0.1,
+      cache_write: 2.5,
+      fresh_input: 2,
+      output: 10,
+    });
+    expect(tariffRegistry.models["claude-opus-6-0"].provider).toBe("anthropic");
+
+    // Dynamic team resolution accepts brand-new stems present in live catalog before families.json edits.
+    const dynamicCatalog = {
+      platforms: {
+        agy: {
+          models: [
+            {
+              composite: false,
+              effort_slug: "medium",
+              family_stem: "gemini-5-xenon",
+              id: "gemini-5-xenon-medium",
+              supported_efforts: ["low", "medium", "high"],
+            },
+            {
+              composite: false,
+              effort_slug: "high",
+              family_stem: "gemini-5-xenon",
+              id: "gemini-5-xenon-high",
+              supported_efforts: ["low", "medium", "high"],
+            },
+          ],
+          status: "live",
+        },
+      },
+    };
+    expect(
+      resolveTeamModel("agy", "xenon", "high", { catalog: dynamicCatalog, validateCatalog: true }),
+    ).toBe("gemini:xenon-high");
   });
 });

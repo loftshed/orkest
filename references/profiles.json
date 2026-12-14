@@ -1,6 +1,6 @@
 {
   "schema": "agent-executor.profiles.v1",
-  "verified_at": "2026-11-14",
+  "verified_at": "2026-12-14",
   "status": "workload_hypotheses_not_quality_rankings",
   "instructions": "Use native host first. Access must be observed in that host, not inferred from public API availability. Effort candidates must be validated by the selected harness. Never switch Claude billing profiles implicitly. OpenCode preferences remain in the existing runner. `selectors` (see families.json) resolve to the newest live ID when the registry is read; `model_ids` are exact.",
   "profiles": [
@@ -23,33 +23,41 @@
       "selectors": ["gpt:sol"],
       "roles": ["implementation", "consultation", "pointdexter", "review"],
       "effort_candidate": "medium",
-      "prompt_adjustment": "State the outcome, review scope, and evidence needed to finish. Keep focused review within that scope. Note gpt-6.1-sol defaults to a 500K Codex context window and ultra effort spawns Codex subagents; avoid ultra on single-worker leaves."
+      "prompt_adjustment": "State the outcome, review scope, and evidence needed to finish. Keep focused review within that scope. Note gpt-6.2-sol supports up to 1.05M context (272K long-context tariff step) and ultra effort spawns Codex subagents; avoid ultra on single-worker leaves."
     },
     {
       "id": "astra",
       "selectors": ["gpt:astra"],
       "roles": ["hard_task", "conductor", "consultation"],
       "effort_candidate": "medium",
-      "prompt_adjustment": "Make completion and authorized autonomy explicit. Let the agent resolve routine choices with proportional verification. Watch the 272K long-context tariff step (2x input, 1.5x output)."
+      "prompt_adjustment": "Make completion and authorized autonomy explicit. Let the agent resolve routine choices with proportional verification. gpt-6.3-astra supports low..ultra and persistent effort; watch the 272K long-context tariff step (2x input, 1.5x output)."
     },
     {
       "id": "carbon",
-      "selectors": ["gemini:carbon", "gemini:carbon-high", "gemini:pro"],
+      "selectors": ["gemini:carbon", "gemini:carbon-medium", "gemini:carbon-high", "gemini:pro"],
       "roles": ["hard_task", "conductor", "review", "consultation"],
       "effort_candidate": "medium",
-      "prompt_adjustment": "Put key context before the specific question and preserve opaque native tool state in agy. Use medium by default or high for deep reasoning, UI engineering, and 1M-context synthesis (intro rates double on 2026-12-01)."
+      "prompt_adjustment": "Put key context before the specific question and preserve opaque native tool state in agy. Use medium by default or high for deep reasoning, UI engineering, and 1M-context synthesis ($4/$20 standard rates as of 2026-12-01)."
+    },
+    {
+      "id": "neon",
+      "selectors": ["gemini:neon", "gemini:neon-medium", "gemini:neon-high", "gemini:neon-xhigh"],
+      "roles": ["conductor", "implementation", "consultation", "review"],
+      "effort_candidate": "high",
+      "prompt_adjustment": "Put repository context before the bounded question and preserve opaque native tool state in agy. Balanced fast-reasoning Gemini 4 model between Hydrogen and Carbon supporting low..xhigh effort across a 1M context window."
     },
     {
       "id": "argon",
-      "selectors": ["gemini:argon", "gemini:argon-high"],
+      "selectors": ["gemini:argon", "gemini:argon-medium", "gemini:argon-high"],
       "roles": ["conductor", "implementation", "consultation"],
       "effort_candidate": "medium",
-      "prompt_adjustment": "Put repository context before the bounded question and preserve opaque native tool state in agy. Suited to balanced long-repository engineering with lower per-turn token spend than Carbon (intro rates double on 2026-12-01)."
+      "prompt_adjustment": "Legacy Gemini 4 Argon profile (falls back to gemini-4-neon when Argon is retired from agy). Put repository context before the bounded question and preserve opaque native tool state in agy."
     },
     {
       "id": "hydrogen",
       "selectors": [
         "gemini:hydrogen",
+        "gemini:hydrogen-medium",
         "gemini:hydrogen-high",
         "gemini:hydrogen-xhigh",
         "gemini:fast"
@@ -60,11 +68,20 @@
     },
     {
       "id": "orchestrator",
-      "selectors": ["gemini:orchestrator", "gemini:orchestrator-argon"],
-      "model_ids": ["gemini-pro-orchestrator", "gemini-pro-orchestrator-argon"],
+      "selectors": [
+        "gemini:orchestrator",
+        "gemini:orchestrator-carbon",
+        "gemini:orchestrator-neon",
+        "gemini:orchestrator-argon"
+      ],
+      "model_ids": [
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator-argon"
+      ],
       "roles": ["conductor"],
       "effort_candidate": "not_applicable",
-      "prompt_adjustment": "Use for Antigravity-managed multi-model orchestration that switches internally across Carbon and Hydrogen; do not pass an effort slug, and treat it separately from single-model leaf workers with standalone API tariffs."
+      "prompt_adjustment": "Use for Antigravity-managed two-phase plan-and-execute orchestration across Carbon/Neon and Hydrogen (customizable per run via --agy-planner and --agy-executor); do not pass a top-level --effort slug, and treat it separately from single-model leaf workers with standalone API tariffs."
     },
     {
       "id": "flash",

@@ -79,7 +79,8 @@ HOST_SESSION_ENV = re.compile(
     r"|OPENCODE|OPENCODE_SESSION|OPENCODE_SESSION_ID"
     r"|ANTIGRAVITY|ANTIGRAVITY_.*|GEMINI_CLI"
     r"|ORKEST_SWARM_ROOM|ORKEST_TERMINAL_SERVER|ORKEST_TERMINAL_HARNESS"
-    r"|TMUX|TMUX_PANE|HERDR_ENV|HERDR_PANE_ID|HERDR_WORKSPACE_ID)$"
+    r"|TMUX|TMUX_PANE|HERDR_ENV|HERDR_PANE_ID|HERDR_WORKSPACE_ID"
+    r"|HC_TERMINAL_ID|HC_TERMINAL_SOCKET|HC_SOCKET|HC_SESSION|HC_SCOPE)$"
 )
 # Provider error messages that mean the account is out of quota or credits, not that the task failed.
 # They are matched only against provider error channels (stderr, structured CLI error fields), never
@@ -267,7 +268,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--variant",
         help="OpenCode model variant (default: high); invalid for other engines",
     )
-    parser.add_argument("--effort", help="Catalog-validated Codex effort or AGY model-slug effort")
+    parser.add_argument(
+        "--effort",
+        help="Catalog-validated reasoning effort (Codex, Claude, Kiro, or AGY selector/slug/CLI effort)",
+    )
+    parser.add_argument(
+        "--agy-mode",
+        choices=AGY_EXECUTION_MODES,
+        help="Antigravity execution mode (--mode auto, accept-edits, or plan; valid with --engine agy)",
+    )
+    parser.add_argument(
+        "--agy-planner",
+        help="Antigravity Orchestrator planner model selector, ID, or label (passed via --settings)",
+    )
+    parser.add_argument(
+        "--agy-executor",
+        help="Antigravity Orchestrator executor model selector, ID, or label (passed via --settings)",
+    )
     parser.add_argument(
         "--billing-mode",
         choices=("unknown", "subscription", "personal_subscription", "api"),
@@ -1028,9 +1045,11 @@ MODEL_PREFLIGHT = _MODEL_ROUTING_MOD.MODEL_PREFLIGHT
 split_opencode_model = _MODEL_ROUTING_MOD.split_opencode_model
 select_live_model = _MODEL_ROUTING_MOD.select_live_model
 executor_preflight = _MODEL_ROUTING_MOD.executor_preflight
+resolve_agy_orchestrator_role = _MODEL_ROUTING_MOD.resolve_agy_orchestrator_role
 
 
 AGY_STDIN_MIN_VERSION = (1, 1, 15)
+AGY_EXECUTION_MODES = ("auto", "accept-edits", "plan")
 
 
 def version_at_least(version: str | None, minimum: tuple[int, ...]) -> bool:
@@ -1149,7 +1168,10 @@ def build_executor_command(
     final_output_path: Path,
     log_path: Path,
     effort: str | None = None,
+    effort_binding: str | None = None,
     agy_stdin: bool = False,
+    agy_mode: str | None = None,
+    agy_orchestrator: dict[str, str] | None = None,
     new_session_id: str | None = None,
     executor_version: str | None = None,
     read_only: bool = False,
@@ -1173,12 +1195,17 @@ def build_executor_command(
             command += ["--new-project", "--add-dir", str(repo)]
             for directory in add_dirs:
                 command += ["--add-dir", str(directory)]
+        command += ["--model", model]
+        if effort is not None and effort_binding == "agy --effort":
+            command += ["--effort", effort]
+        if agy_mode is not None:
+            command += ["--mode", agy_mode]
+        if agy_orchestrator:
+            command += ["--settings", json.dumps({"orchestrator": agy_orchestrator}, separators=(",", ":"))]
+        command += ["--output-format", "stream-json"]
+        if agy_mode not in ("auto", "accept-edits"):
+            command.append("--dangerously-skip-permissions")
         command += [
-            "--model",
-            model,
-            "--output-format",
-            "stream-json",
-            "--dangerously-skip-permissions",
             "--print-timeout",
             format_duration(parse_duration(timeout) + 90),
             "--log-file",
@@ -1312,6 +1339,10 @@ def validated_run_options(
         variant = variant or inline_variant or getattr(args, "effort", None) or DEFAULT_OPENCODE_VARIANT
     elif variant:
         raise RunnerError("--variant is only valid with --engine opencode", 4)
+    if (
+        getattr(args, "agy_mode", None) or getattr(args, "agy_planner", None) or getattr(args, "agy_executor", None)
+    ) and args.engine != "agy":
+        raise RunnerError("--agy-mode, --agy-planner, and --agy-executor are only valid with --engine agy", 4)
     if args.heartbeat_seconds < 0:
         raise RunnerError("--heartbeat-seconds must be 0 or greater", 4)
     if args.add_dir and (args.session or args.continue_last):
@@ -1339,6 +1370,11 @@ def validated_run_options(
     if args.expect_changes and not enforced_paths:
         raise RunnerError(
             "--expect-changes requires at least one --allow-path or --track-path for scope enforcement",
+            4,
+        )
+    if getattr(args, "agy_mode", None) == "plan" and (args.expect_changes or enforced_paths):
+        raise RunnerError(
+            "--agy-mode plan is read-only and cannot be combined with mutating scope or --expect-changes",
             4,
         )
     if args.retry_read_only < 0 or args.retry_read_only > 3:
@@ -1661,14 +1697,34 @@ def attach_tariff_estimate(result: dict[str, Any]) -> None:
     """Add the reference tariff estimate for the result's reported usage; a missing registry is a gap, not a failure."""
     usage_module = bundled_module("usage")
     registry_path = runtime_paths.runtime_root(__file__) / "references" / "model-registry.json"
+    model_name = result.get("model", "")
+    billing_mode = result.get("billing_mode", "unknown")
     try:
         registry = json.loads(registry_path.read_text(encoding="utf-8"))
-        result["tariff_estimate"] = usage_module.estimate_tariff(
+        estimate = usage_module.estimate_tariff(
             result["usage"],
-            result.get("model", ""),
+            model_name,
             registry,
-            billing_mode=result.get("billing_mode", "unknown"),
+            billing_mode=billing_mode,
         )
+        gaps = estimate.get("gaps") or []
+        if estimate.get("estimated_usd") is None and any(
+            gap in {"model_has_no_verified_tariff", "tariff_requires_live_refresh"} for gap in gaps
+        ):
+            live_tariffs_path = default_agent_cache_dir() / "public-tariffs-v1.json"
+            if live_tariffs_path.is_file():
+                with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                    live_registry = json.loads(live_tariffs_path.read_text(encoding="utf-8"))
+                    fallback = usage_module.estimate_tariff(
+                        result["usage"],
+                        model_name,
+                        live_registry,
+                        billing_mode=billing_mode,
+                    )
+                    if fallback.get("estimated_usd") is not None:
+                        fallback["model_basis"] = "live_public_catalog_tariff"
+                        estimate = fallback
+        result["tariff_estimate"] = estimate
     except (OSError, ValueError, KeyError, TypeError):
         result["tariff_estimate"] = {"estimated_usd": None, "gaps": ["tariff_registry_unavailable_or_invalid"]}
 
@@ -1703,6 +1759,8 @@ def finish_run(
             completion_hook=completion_hook,
             extra=extra_event_fields,
         )
+    with contextlib.suppress(Exception):
+        (result_path.parent / ".hc-mirror-stop").write_text("done\n", encoding="utf-8")
     print_summary(result, result_path)
     return int(result["exit_code"])
 
@@ -2450,6 +2508,20 @@ def doctor_main(argv: list[str] | None = None) -> int:
                 "kind": "link" if entry.is_symlink() else "copy",
             }
     quota = bundled_module("quota")
+    hc_ctx = bundled_module("herdr_core_context")
+    hc_bin = hc_ctx.resolve_hc_cli()
+    app_bin = hc_ctx.resolve_app_cli()
+    mod_main = hc_ctx.app_home() / "mods" / "orkest" / "main.js"
+    layout_json = hc_ctx.app_home() / "layouts" / "orkest.json"
+    herdr_desktop = {
+        "herdr_core_bin": hc_bin,
+        "herdr_app_bin": app_bin,
+        "herdr_app_running": hc_ctx.is_app_running(),
+        "orkest_mod_installed": mod_main.is_file(),
+        "orkest_layout_installed": layout_json.is_file(),
+        "orkest_mod_path": str(mod_main.parent),
+        "active_terminal": hc_ctx.terminal_id(os.environ.get("HC_TERMINAL_ID")) or None,
+    }
     report = {
         "runner_version": RUNNER_VERSION,
         "skill_dir": str(skill_dir),
@@ -2462,6 +2534,7 @@ def doctor_main(argv: list[str] | None = None) -> int:
         "skill_installs": installs,
         "stale_copies": [loc for loc, info in installs.items() if not info["same_as_this"]],
         "peer_messaging": bundled_module("install_mailbox").configuration_status(),
+        "herdr_desktop": herdr_desktop,
         "path_migration": bundled_module("path_migration").summary(),
         "legacy_plugin": bundled_module("legacy_plugin").discover(),
     }
@@ -2487,6 +2560,15 @@ def doctor_main(argv: list[str] | None = None) -> int:
     for harness, state in report["peer_messaging"].items():
         summary = "configured" if state["configured"] else "; ".join(state["issues"])
         print(f"  mailbox {harness}: {summary}")
+    if herdr_desktop["herdr_core_bin"] or herdr_desktop["herdr_app_bin"]:
+        mod_state = "installed" if herdr_desktop["orkest_mod_installed"] else "not installed"
+        layout_state = "installed" if herdr_desktop["orkest_layout_installed"] else "not installed"
+        app_state = "running" if herdr_desktop["herdr_app_running"] else "not running"
+        print(
+            f"  herdr-desktop: core={herdr_desktop['herdr_core_bin'] or 'missing'}, "
+            f"app={herdr_desktop['herdr_app_bin'] or 'missing'} ({app_state}), "
+            f"orkest mod={mod_state}, layout={layout_state}"
+        )
     migration = report["path_migration"]
     if migration["total"]:
         print(bundled_module("path_migration").render(migration, destinations=5))
@@ -2943,6 +3025,8 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
     write_private_text(log_path, "")
     write_private_text(final_output_path, "")
 
+    agy_mode: str | None = getattr(args, "agy_mode", None) if args.engine == "agy" else None
+    agy_orchestrator: dict[str, str] | None = None
     try:
         (
             executable,
@@ -2958,9 +3042,37 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             **(
                 {"minimum_tier": args.kiro_minimum_tier, "requested_effort": selected_effort}
                 if args.engine == "kiro"
-                else {}
+                else ({"requested_effort": selected_effort} if args.engine == "agy" and selected_effort else {})
             ),
         )
+        if args.engine == "agy" and (getattr(args, "agy_planner", None) or getattr(args, "agy_executor", None)):
+            selected_record = next(
+                (
+                    item
+                    for item in model_catalog.get("models", [])
+                    if isinstance(item, dict) and item.get("id") == model
+                ),
+                None,
+            )
+            if not ((selected_record and selected_record.get("composite")) or "orchestrator" in model.lower()):
+                raise RunnerError(
+                    f"--agy-planner/--agy-executor require an Antigravity Orchestrator model (got {model!r}); "
+                    "use --model gemini:orchestrator or gemini:orchestrator-neon",
+                    4,
+                )
+            agy_orchestrator = {}
+            if getattr(args, "agy_planner", None):
+                agy_orchestrator["planner"] = resolve_agy_orchestrator_role(
+                    args.agy_planner,
+                    model_catalog,
+                    role_name="planner",
+                )
+            if getattr(args, "agy_executor", None):
+                agy_orchestrator["executor"] = resolve_agy_orchestrator_role(
+                    args.agy_executor,
+                    model_catalog,
+                    role_name="executor",
+                )
         quota_gate(
             args.engine,
             model,
@@ -2989,6 +3101,16 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                         "variant": variant,
                         "executor_version": version,
                         "effort": effort["bound"],
+                        **(
+                            {"agy_mode": agy_mode}
+                            if (agy_mode is not None or previous_result.get("agy_mode") is not None)
+                            else {}
+                        ),
+                        **(
+                            {"agy_orchestrator": agy_orchestrator}
+                            if (agy_orchestrator is not None or previous_result.get("agy_orchestrator") is not None)
+                            else {}
+                        ),
                         **(
                             {}
                             if args.resume_new_task
@@ -3029,7 +3151,9 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             **({"route": args.route, "task_archetype": args.route} if args.route else {}),
             "requested_effort": selected_effort,
             "variant": variant,
-            "full_permissions": True,
+            **({"agy_mode": agy_mode} if agy_mode else {}),
+            **({"agy_orchestrator": agy_orchestrator} if agy_orchestrator else {}),
+            "full_permissions": agy_mode not in ("auto", "accept-edits", "plan"),
             "repository": str(repo),
             # A refused resume changed nothing: the next correction continues from the same result.
             "resumed_from": str(args.resume_result.expanduser().resolve()) if args.resume_result else None,
@@ -3093,7 +3217,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         final_output_path=final_output_path,
         log_path=log_path,
         effort=effort["bound"],
+        effort_binding=effort.get("binding"),
         agy_stdin=agy_stdin,
+        agy_mode=agy_mode,
+        agy_orchestrator=agy_orchestrator,
         new_session_id=segment_session if args.engine == "claude" and not segment_resumed else None,
         executor_version=version,
         read_only=not enforced_paths,
@@ -3174,6 +3301,8 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         ),
         "resumed_from": str(args.resume_result.expanduser().resolve()) if args.resume_result else None,
         "variant": variant,
+        **({"agy_mode": agy_mode} if agy_mode else {}),
+        **({"agy_orchestrator": agy_orchestrator} if agy_orchestrator else {}),
         "model_preflight": MODEL_PREFLIGHT[model_selection],
         "model_selection": model_selection,
         "model_catalog": {
@@ -3182,7 +3311,8 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             "cache": model_catalog.get("cache"),
             "available_model_count": len(available_models),
         },
-        "full_permissions": args.engine != "kiro" or bool(enforced_paths),
+        "full_permissions": (args.engine != "kiro" or bool(enforced_paths))
+        and agy_mode not in ("auto", "accept-edits", "plan"),
         "sandbox": False,
         "repository": str(repo),
         "task_input": "task_spec" if task_spec is not None else "brief",
@@ -3275,6 +3405,16 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
     remaining = deadline_remaining(args.deadline)
     if remaining is not None and remaining <= 0:
         raise RunnerError("task deadline expired before executor dispatch", 28)
+    hc_worker_mirror = bundled_module("herdr_core_worker_view").start_worker_mirror(
+        engine=args.engine,
+        model=model,
+        cwd=executor_cwd,
+        out_dir=out_dir,
+        mailbox_info=mailbox_info,
+        task_summary=str((task_spec or {}).get("title") or (task_spec or {}).get("summary") or ""),
+    )
+    if isinstance(hc_worker_mirror, dict) and hc_worker_mirror.get("terminalId"):
+        base_result["hc_worker_terminal"] = hc_worker_mirror["terminalId"]
     usage_module = bundled_module("usage")
     usage_baseline = (previous_result or {}).get("usage", {}).get("cumulative")
     usage_baseline_cost = None
@@ -3459,7 +3599,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                         final_output_path=final_output_path,
                         log_path=log_path,
                         effort=effort["bound"],
+                        effort_binding=effort.get("binding"),
                         agy_stdin=agy_stdin,
+                        agy_mode=agy_mode,
+                        agy_orchestrator=agy_orchestrator,
                         new_session_id=segment_session if args.engine == "claude" and not segment_resumed else None,
                         executor_version=version,
                         read_only=not enforced_paths,
@@ -3539,7 +3682,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                         final_output_path=final_output_path,
                         log_path=log_path,
                         effort=effort["bound"],
+                        effort_binding=effort.get("binding"),
                         agy_stdin=agy_stdin,
+                        agy_mode=agy_mode,
+                        agy_orchestrator=agy_orchestrator,
                         new_session_id=segment_session,
                         executor_version=version,
                         read_only=not enforced_paths,
@@ -3712,7 +3858,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                     final_output_path=final_output_path,
                     log_path=log_path,
                     effort=effort["bound"],
+                    effort_binding=effort.get("binding"),
                     agy_stdin=agy_stdin,
+                    agy_mode=agy_mode,
+                    agy_orchestrator=agy_orchestrator,
                     executor_version=version,
                     read_only=not enforced_paths,
                 )
@@ -4072,7 +4221,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             final_output_path=final_output_path,
             log_path=log_path,
             effort=effort["bound"],
+            effort_binding=effort.get("binding"),
             agy_stdin=agy_stdin,
+            agy_mode=agy_mode,
+            agy_orchestrator=agy_orchestrator,
             executor_version=version,
             read_only=not enforced_paths,
         )

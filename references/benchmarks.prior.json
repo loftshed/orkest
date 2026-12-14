@@ -1,6 +1,6 @@
 {
   "schema": "orkest.benchmarks.prior.v1",
-  "updated_at": "2026-11-14",
+  "updated_at": "2026-12-14",
   "metrics": {
     "terminal_bench_4_1": "Terminal-Bench 4.1 accuracy (0.0-1.0, null if unpublished)",
     "deepswe_v1_1": "DeepSWE v1.1 repository-level resolution rate (0.0-1.0, null if unpublished)",
@@ -71,6 +71,39 @@
       "notes": "TB4.1 max effort; also 0.464 FrontierCode 1.1.",
       "updated_at": "2026-11-14"
     },
+    "gpt-6.3-astra": {
+      "engine": "codex",
+      "family": "gpt:astra",
+      "terminal_bench_4_1": 0.682,
+      "deepswe_v1_1": null,
+      "osworld_2_1": null,
+      "frontier_swe_2": null,
+      "composite_prior": null,
+      "strengths": [
+        "ui-design-system",
+        "debug-invariants",
+        "structural-refactor",
+        "independent-review"
+      ],
+      "evidence_kind": "published_benchmark",
+      "source": "https://www.tbench.ai/",
+      "notes": "TB4.1 max effort (0.682, released 2026-12-11); supports low..ultra and persistent effort in Codex 0.177+.",
+      "updated_at": "2026-12-14"
+    },
+    "gpt-6.2-astra": {
+      "engine": "codex",
+      "family": "gpt:astra",
+      "terminal_bench_4_1": 0.621,
+      "deepswe_v1_1": null,
+      "osworld_2_1": null,
+      "frontier_swe_2": null,
+      "composite_prior": null,
+      "strengths": ["ui-design-system", "debug-invariants", "structural-refactor"],
+      "evidence_kind": "published_benchmark",
+      "source": "https://www.tbench.ai/",
+      "notes": "TB4.1 max effort (0.621, released 2026-11-17); superseded by gpt-6.3-astra.",
+      "updated_at": "2026-12-14"
+    },
     "gpt-6-astra": {
       "engine": "codex",
       "family": "gpt:astra",
@@ -84,6 +117,25 @@
       "source": "https://www.tbench.ai/; https://arcprize.org/blog/astra; https://www.anthropic.com/claude-opus-5-5",
       "notes": "TB4.1 max effort (high: 0.600); DeepMind card reports 0.809 on OSWorld-2.1 offline.",
       "updated_at": "2026-11-14"
+    },
+    "gpt-6.2-sol": {
+      "engine": "codex",
+      "family": "gpt:sol",
+      "terminal_bench_4_1": 0.615,
+      "deepswe_v1_1": null,
+      "osworld_2_1": null,
+      "frontier_swe_2": null,
+      "composite_prior": null,
+      "strengths": [
+        "debug-invariants",
+        "independent-review",
+        "structural-refactor",
+        "web-research"
+      ],
+      "evidence_kind": "published_benchmark",
+      "source": "https://www.tbench.ai/",
+      "notes": "TB4.1 max effort (0.615, released 2026-11-17); current live gpt:sol workhorse in Codex.",
+      "updated_at": "2026-12-14"
     },
     "gpt-6.1-sol": {
       "engine": "codex",
@@ -159,6 +211,20 @@
       "source": "https://www.tbench.ai/; https://deepmind.google/models/model-cards/gemini-4-carbon/",
       "notes": "#3 TB4.1 (high), #4 WebDev Arena (1768 Elo), 96.2% GraphWalks 256k-1M BFS.",
       "updated_at": "2026-11-14"
+    },
+    "gemini-4-neon-xhigh": {
+      "engine": "agy",
+      "family": "gemini:neon-xhigh",
+      "terminal_bench_4_1": 0.612,
+      "deepswe_v1_1": null,
+      "osworld_2_1": null,
+      "frontier_swe_2": null,
+      "composite_prior": null,
+      "strengths": ["architecture-conductor", "structural-refactor", "independent-review"],
+      "evidence_kind": "published_benchmark",
+      "source": "https://www.tbench.ai/",
+      "notes": "TB4.1 xhigh effort (0.612, released 2026-11-18); 95.2% GraphWalks 1M context.",
+      "updated_at": "2026-12-14"
     },
     "gemini-4-argon-high": {
       "engine": "agy",

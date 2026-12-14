@@ -94,18 +94,20 @@ class UsageTests(unittest.TestCase):
         slug = USAGE.estimate_tariff(usage, "gemini-3.8-flash-high", registry, billing_mode="api", now=now)
         self.assertNotIn("model_has_no_verified_tariff", slug["gaps"])
         zero_write = USAGE.normalize_usage("codex", usage_stream(sample_usage(1000, 400, 0, 200)))
-        self.assertEqual(registry["models"]["gemini-4-carbon"]["revalidate_on"], "2026-12-01")
         carbon = USAGE.estimate_tariff(zero_write, "gemini-4-carbon-high", registry, billing_mode="api", now=now)
-        self.assertEqual(carbon["estimated_usd"], 0.00324)
-        carbon_expired = USAGE.estimate_tariff(
+        self.assertEqual(carbon["estimated_usd"], 0.00648)
+        neon = USAGE.estimate_tariff(zero_write, "gemini-4-neon-xhigh", registry, billing_mode="api", now=now)
+        self.assertEqual(neon["estimated_usd"], 0.00486)
+        self.assertEqual(registry["models"]["gemini-3.8-flash"]["revalidate_on"], "2027-01-01")
+        flash_expired = USAGE.estimate_tariff(
             zero_write,
-            "gemini-4-carbon-high",
+            "gemini-3.8-flash-high",
             registry,
             billing_mode="api",
-            now=dt.datetime(2026, 12, 1, 0, 0, tzinfo=dt.UTC),
+            now=dt.datetime(2027, 1, 1, 0, 0, tzinfo=dt.UTC),
         )
         self.assertEqual(
-            (carbon_expired["estimated_usd"], carbon_expired["gaps"]),
+            (flash_expired["estimated_usd"], flash_expired["gaps"]),
             (None, ["tariff_requires_live_refresh"]),
         )
         hydrogen_xhigh = USAGE.estimate_tariff(

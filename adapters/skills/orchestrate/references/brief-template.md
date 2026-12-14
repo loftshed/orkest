@@ -11,7 +11,7 @@ python3 <orkest-checkout>/src/py/run_agent.py \
   --cwd <absolute-repository-root> \
   --task-spec <brief-spec.json> \
   --engine agy \
-  --model gemini-3.8-flash-medium \
+  --model gemini:fast \
   --effort medium \
   --expect-changes
 ```

@@ -4,6 +4,13 @@ import { readAgentActivity } from "./agent-activity.mjs";
 import { resolveAgentPane } from "./herdr-cli.mjs";
 import { isCurrentHerdrAgent } from "./herdr-context.mjs";
 import {
+  agentHcSocket,
+  agentHcTerminal,
+  hcTerminalId,
+  isCurrentHcAgent,
+  resolveHcCli,
+} from "./herdr-core-context.mjs";
+import {
   agentOrcaTerminal,
   isCurrentOrcaAgent,
   orcaTerminalHandle,
@@ -32,6 +39,11 @@ function terminalTarget(agent, env) {
           agent.herdrEndpoint || agent.progress?.herdrEndpoint,
           boundHerdrPane,
         ])
+      : "activity";
+  const hcTerminal = agentHcTerminal(agent);
+  if (hcTerminal)
+    return isCurrentHcAgent(agent, env)
+      ? JSON.stringify(["herdr-core", agentHcSocket(agent) || "", hcTerminal])
       : "activity";
   const orcaTerminal = agentOrcaTerminal(agent);
   if (orcaTerminal)
@@ -85,6 +97,7 @@ export function createAgentPreview({
   onChange = () => {},
   zoom = false,
   orcaCli,
+  hcCli,
 } = {}) {
   let active;
   let snapshot = null;
@@ -97,6 +110,7 @@ export function createAgentPreview({
   const currentPane = env.HERDR_ENV === "1" ? identifier(env.HERDR_PANE_ID) : "";
   const herdr = env.HERDR_BIN_PATH || "herdr";
   const currentOrcaTerminal = orcaTerminalHandle(env.ORCA_TERMINAL_HANDLE);
+  const currentHcTerminal = env.HERDR_ENV === "1" ? "" : hcTerminalId(env.HC_TERMINAL_ID);
 
   function run(command, args) {
     return new Promise((resolve, reject) => {
@@ -153,25 +167,32 @@ export function createAgentPreview({
     if (!agent || token !== generation) return null;
     const boundHerdrPane = herdrPaneBinding(agent);
     const herdrPane = env.HERDR_ENV === "1" ? identifier(boundHerdrPane) : "";
-    const orcaTerminal = boundHerdrPane ? "" : agentOrcaTerminal(agent);
+    const hcTerminal = boundHerdrPane ? "" : agentHcTerminal(agent);
+    const hcPane = hcTerminal && isCurrentHcAgent(agent, env) ? hcTerminal : "";
+    const orcaTerminal = boundHerdrPane || hcTerminal ? "" : agentOrcaTerminal(agent);
     const orcaPane = orcaTerminal && isCurrentOrcaAgent(agent, env) ? orcaTerminal : "";
     const server = identifier(agent.terminalServer || agent.progress?.terminalServer);
     const tmuxPane =
-      !boundHerdrPane && !orcaTerminal && ORKEST_TMUX_SERVER.test(server)
+      !boundHerdrPane && !hcTerminal && !orcaTerminal && ORKEST_TMUX_SERVER.test(server)
         ? identifier(agent.paneId || agent.progress?.paneId)
         : "";
     try {
       let text;
-      let kind = herdrPane || orcaPane || tmuxPane ? "terminal" : "activity";
-      if (herdrPane || orcaPane || tmuxPane) {
+      let kind = herdrPane || hcPane || orcaPane || tmuxPane ? "terminal" : "activity";
+      if (herdrPane || hcPane || orcaPane || tmuxPane) {
         if (
           (herdrPane && herdrPane === currentPane) ||
+          (hcPane && hcPane === currentHcTerminal) ||
           (orcaPane && orcaPane === currentOrcaTerminal)
         ) {
           throw new Error("The agent points to this preview pane");
         }
         try {
-          if (orcaPane) {
+          if (hcPane) {
+            const cli = hcCli === undefined ? resolveHcCli(env) : hcCli;
+            if (!cli) throw new Error("The herdr-core CLI is not available");
+            text = await run(cli, ["read", "--lines", "200", hcPane]);
+          } else if (orcaPane) {
             const cli = orcaCli === undefined ? resolveOrcaCli(env) : orcaCli;
             if (!cli) throw new Error("The Orca CLI is not available");
             text = await readOrcaTerminal(run, cli, orcaPane);

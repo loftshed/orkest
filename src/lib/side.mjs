@@ -1497,12 +1497,12 @@ export async function sideCommand(argv = [], context = {}) {
 
   const defaultEngine = policyCheck.engine || options.engine || "codex";
   const defaultModelByEngine = {
-    codex: "gpt-5.6-sol",
+    codex: "gpt:sol",
     claude: "sonnet",
-    agy: "gemini-3.8-flash-high",
-    opencode: "openrouter/z-ai/glm-5.3-flash",
+    agy: "gemini:hydrogen-high",
+    opencode: "glm:flash",
   };
-  const selectedModel = options.model || defaultModelByEngine[defaultEngine] || "gpt-5.6-sol";
+  const selectedModel = options.model || defaultModelByEngine[defaultEngine] || "gpt:sol";
   const selectedEffort = options.effort || (defaultEngine === "codex" ? "medium" : null);
 
   const dispatchArgs = [

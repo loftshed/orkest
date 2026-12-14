@@ -190,7 +190,8 @@ ork account [add|list|tag|remove|sync] [--json]   (universal accounts and profil
 ork cleanup [status|run] [--dry-run] [--json]
 ork policy [show|allow|deny|reset] [--json]
 ork update [run|check|status|enable|disable] [--check|--apply] [--auto] [--force] [--quiet] [--json] [-h|--help]
-ork radar [status|diff|priors|ack] [--refresh] [--ack] [--line|--json]
+ork radar [status|diff|priors|ack|sync] [--refresh] [--ack] [--line|--json]
+ork models [--engine <engine>] [--families] [--audit] [--refresh] [--json]
 ork gate [--heavy] [--label <text>] -- <command>   (also: ork gate status|install|uninstall)
 ork swarm [toggle|open|close] [--chief]   (alias for ork horde toggle|open|close)
 ork factory [status|run|groom] [--dry-run] [--json]   (alias for ork foundry)

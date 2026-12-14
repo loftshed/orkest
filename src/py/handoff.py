@@ -1773,6 +1773,7 @@ def launch_in_pane(
         or not chief.is_file()
         or not (
             env.get("HERDR_ENV") == "1"
+            or env.get("HC_TERMINAL_ID")
             or env.get("ORCA_PANE_KEY")
             or env.get("ORCA_AGENT_PANE")
             or env.get("TMUX_PANE")

@@ -267,10 +267,16 @@ export function chiefPaneTarget(member) {
   const orcaTabId = typeof member.orcaTabId === "string" ? member.orcaTabId : undefined;
   const orcaEnvironment =
     typeof member.orcaEnvironment === "string" ? member.orcaEnvironment : undefined;
+  const hcTerminalId = typeof member.hcTerminalId === "string" ? member.hcTerminalId : undefined;
+  const hcSocket = typeof member.hcSocket === "string" ? member.hcSocket : undefined;
+  const hcSession = typeof member.hcSession === "string" ? member.hcSession : undefined;
   const target = {
     id: text(session) || text(member.id) || "chief-target",
     name: text(member.name),
     engine: text(member.engine),
+    hcSession,
+    hcSocket,
+    hcTerminalId,
     herdrPaneId: typeof member.herdrPaneId === "string" ? member.herdrPaneId : undefined,
     herdrEndpoint: typeof member.herdrEndpoint === "string" ? member.herdrEndpoint : undefined,
     orcaEnvironment,
@@ -282,7 +288,11 @@ export function chiefPaneTarget(member) {
     terminalServer: typeof member.terminalServer === "string" ? member.terminalServer : undefined,
     ...(session && { session: { id: session } }),
   };
-  return target.herdrPaneId || target.orcaTerminalHandle || target.orcaPaneKey || target.paneId
+  return target.herdrPaneId ||
+    target.hcTerminalId ||
+    target.orcaTerminalHandle ||
+    target.orcaPaneKey ||
+    target.paneId
     ? target
     : null;
 }

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 
+import { closeHcCompanionPane } from "./herdr-core-context.mjs";
 import { closeHerdrCompanionPane, isHerdrCompanionView } from "./herdr-view-state.mjs";
 import { memberDisplayState } from "./member-state.mjs";
 import { closeOrcaCompanionPane } from "./orca-context.mjs";
@@ -67,8 +68,9 @@ export function createCompanionDismissMonitor({
   hasChiefView = false,
 } = {}) {
   const isHerdr = isHerdrCompanionView(env);
+  const isHc = Boolean(env?.ORKEST_HC_VIEW_STATE) && env?.ORKEST_CHIEF_VIEW !== "1";
   const isOrca = Boolean(env?.ORKEST_ORCA_VIEW_STATE) && env?.ORKEST_CHIEF_VIEW !== "1";
-  const isActive = !chiefMode && !hasChiefView && (isHerdr || isOrca);
+  const isActive = !chiefMode && !hasChiefView && (isHerdr || isHc || isOrca);
 
   let hasObservedLiveConductor = false;
   let missingSince = null;
@@ -105,9 +107,14 @@ export function createCompanionDismissMonitor({
     if (timestamp - missingSince < graceMs) {
       return { action: "none" };
     }
-    const result = isHerdr
-      ? await closeHerdrCompanionPane(room.id, { env, exec })
-      : await closeOrcaCompanionPane(env.ORKEST_ORCA_VIEW_STATE, { env, exec, now });
+    let result;
+    if (isHerdr) result = await closeHerdrCompanionPane(room.id, { env, exec });
+    else if (isHc) {
+      const closed = await closeHcCompanionPane(env, { exec });
+      result = { dismissed: Boolean(closed), reason: closed ? "closed" : "close_failed" };
+    } else {
+      result = await closeOrcaCompanionPane(env.ORKEST_ORCA_VIEW_STATE, { env, exec, now });
+    }
     if (result?.multiplexerUnavailable || result?.reason === "close_failed") {
       return { action: "wait", result };
     }

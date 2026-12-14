@@ -61,6 +61,8 @@ const INTERNAL_OR_HARNESS_TOKENS = [
   "agent_statusline",
   "tmux",
   "herdr",
+  "herdr-core",
+  "herdr-app",
   "code helper",
   "cursor",
   "electron",

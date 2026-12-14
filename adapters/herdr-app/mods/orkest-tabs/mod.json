@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Orkest sheet tabs",
+  "palette": [
+    {
+      "title": "Orkest: Toggle Dock Panel",
+      "command": "orkest-tabs.toggle",
+      "words": "swarm chief orkest dock panel right"
+    }
+  ]
+}

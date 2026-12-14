@@ -74,6 +74,7 @@ unleased
 unparseable
 unstarted
 unstub
+unzoom
 urandom
 vtsls
 xcrun
@@ -101,3 +102,5 @@ tzset
 yday
 wday
 mday
+gpui
+ollama

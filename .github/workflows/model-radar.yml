@@ -16,5 +16,18 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "26"
-      - name: Sync public model catalog (zero LLM tokens)
-        run: node scripts/update-model-radar.mjs --dry-run --json
+      - name: Sync public model catalog & tariff overlay (zero LLM tokens)
+        run: |
+          node scripts/update-model-radar.mjs --write-tariffs --json | tee radar-sync.json
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            node -e '
+              const r = require("./radar-sync.json");
+              console.log(`### Model Release Radar (${r.checked_at})`);
+              console.log(`- Tracked priors: **${r.tracked_count}**`);
+              console.log(`- Public tariffs indexed: **${r.tariffs_cached || 0}**`);
+              console.log(`- Newly observed catalog IDs: **${r.new_models.length}**`);
+              if (r.new_models.length) {
+                console.log("\n```\n" + r.new_models.slice(0, 50).join("\n") + "\n```");
+              }
+            ' >> "$GITHUB_STEP_SUMMARY"
+          fi
