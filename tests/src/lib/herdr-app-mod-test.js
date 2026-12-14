@@ -349,6 +349,13 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       effortLabel: "med",
       effortLevel: 2,
     });
+    expect(parseAgentIdentity("zorbix-gpt-6.3-astra-persistent-orkest-c1")).toMatchObject({
+      shortName: "zorbix",
+      isMartian: true,
+      modelShort: "gpt-6.3-astra",
+      effortLabel: "persist",
+      effortLevel: 4,
+    });
     expect(effectiveStage("complete", "working")).toBe("working");
     expect(martianColorKey("fligel-gpt-6.2-sol-medium-geneyus-a4")).toMatch(/^ansi[1-6]$/u);
 

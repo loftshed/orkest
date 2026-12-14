@@ -93,7 +93,16 @@ pub(crate) fn normalize_model_and_effort(model: &str, effort: &str) -> (String, 
     let mut cleaned_model = clean_text(model);
     let mut cleaned_effort = clean_text(effort);
 
-    const EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    const EFFORTS: &[&str] = &[
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+    ];
 
     if !cleaned_model.is_empty() && cleaned_model != "—" {
         let mut inferred = None;
@@ -1448,6 +1457,10 @@ mod tests {
         assert_eq!(
             normalize_model_and_effort("gpt-5.4 [xhigh]", ""),
             ("gpt-5.4".to_string(), "xhigh".to_string())
+        );
+        assert_eq!(
+            normalize_model_and_effort("gpt-6.3-astra (persistent)", ""),
+            ("gpt-6.3-astra".to_string(), "persistent".to_string())
         );
     }
 }

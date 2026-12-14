@@ -1,6 +1,6 @@
 {
   "schema": "agent-executor.tariffs.v1",
-  "verified_at": "2026-11-14T00:00:00Z",
+  "verified_at": "2026-12-14T00:00:00Z",
   "max_age_seconds": 2592000,
   "currency": "USD",
   "service": "standard_public_api",
@@ -38,18 +38,62 @@
     "gpt-5.6-sol": {
       "provider": "openai",
       "rates_per_million": {
-        "fresh_input": 4,
-        "cache_read": 0.4,
-        "cache_write": 5.0,
-        "output": 20
+        "fresh_input": 5,
+        "cache_read": 0.5,
+        "cache_write": 6.25,
+        "output": 30
       },
       "long_context": {
         "above_input_tokens": 272000,
         "input_multiplier": 2,
         "output_multiplier": 1.5
       },
-      "sources": ["https://developers.openai.com/api/docs/pricing"],
-      "revalidate_on": "2026-11-21"
+      "sources": ["https://developers.openai.com/api/docs/pricing"]
+    },
+    "gpt-6.3-astra": {
+      "provider": "openai",
+      "rates_per_million": {
+        "fresh_input": 8,
+        "cache_read": 0.4,
+        "cache_write": 10,
+        "output": 40
+      },
+      "long_context": {
+        "above_input_tokens": 272000,
+        "input_multiplier": 2,
+        "output_multiplier": 1.5
+      },
+      "sources": ["https://developers.openai.com/api/docs/pricing"]
+    },
+    "gpt-6.2-astra": {
+      "provider": "openai",
+      "rates_per_million": {
+        "fresh_input": 8,
+        "cache_read": 0.4,
+        "cache_write": 10,
+        "output": 40
+      },
+      "long_context": {
+        "above_input_tokens": 272000,
+        "input_multiplier": 2,
+        "output_multiplier": 1.5
+      },
+      "sources": ["https://developers.openai.com/api/docs/pricing"]
+    },
+    "gpt-6.2-sol": {
+      "provider": "openai",
+      "rates_per_million": {
+        "fresh_input": 2,
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+        "output": 10
+      },
+      "long_context": {
+        "above_input_tokens": 272000,
+        "input_multiplier": 2,
+        "output_multiplier": 1.5
+      },
+      "sources": ["https://developers.openai.com/api/docs/pricing"]
     },
     "gpt-6-astra": {
       "provider": "openai",
@@ -140,26 +184,34 @@
     "gemini-4-carbon": {
       "provider": "google",
       "rates_per_million": {
-        "fresh_input": 2,
-        "cache_read": 0.1,
+        "fresh_input": 4,
+        "cache_read": 0.2,
         "cache_write": null,
-        "output": 10
+        "output": 20
       },
-      "revalidate_on": "2026-12-01",
       "sources": ["https://ai.google.dev/gemini-api/docs/pricing"],
-      "notes": "Intro pricing expires 2026-11-30 and doubles to $4/$0.20/$20 on 2026-12-01."
+      "notes": "Standard pricing ($4/$0.20/$20) in effect as of 2026-12-01 after introductory period."
+    },
+    "gemini-4-neon": {
+      "provider": "google",
+      "rates_per_million": {
+        "fresh_input": 3,
+        "cache_read": 0.15,
+        "cache_write": null,
+        "output": 15
+      },
+      "sources": ["https://ai.google.dev/gemini-api/docs/pricing"]
     },
     "gemini-4-argon": {
       "provider": "google",
       "rates_per_million": {
-        "fresh_input": 2,
-        "cache_read": 0.1,
+        "fresh_input": 4,
+        "cache_read": 0.2,
         "cache_write": null,
-        "output": 10
+        "output": 20
       },
-      "revalidate_on": "2026-12-01",
       "sources": ["https://ai.google.dev/gemini-api/docs/pricing"],
-      "notes": "Intro pricing expires 2026-11-30 and doubles to $4/$0.20/$20 on 2026-12-01."
+      "notes": "Standard pricing ($4/$0.20/$20) in effect as of 2026-12-01; superseded in agy 1.5.30 by gemini-4-neon."
     },
     "gemini-4-hydrogen": {
       "provider": "google",
@@ -472,25 +524,35 @@
     "mythos": {
       "provider": "anthropic",
       "rates_per_million": {
-        "fresh_input": 10,
-        "cache_read": 0.25,
+        "fresh_input": 8,
+        "cache_read": 0.2,
         "cache_write": null,
-        "output": 50
+        "output": 40
       },
       "cache_write_by_ttl": {
-        "5m": 12.5,
-        "1h": 20
+        "5m": 10,
+        "1h": 16
       },
       "sources": ["https://platform.claude.com/docs/en/about-claude/pricing"],
-      "notes": "Shorthand in model_routing.py currently resolves mythos to claude-mythos-5-1."
+      "notes": "Shorthand resolves mythos to claude-mythos-5-2 (Claude Code 2.1.347+)."
+    },
+    "openrouter/deepseek/deepseek-v4.1-flash-1214": {
+      "provider": "openrouter",
+      "rates_per_million": {
+        "fresh_input": 0.15,
+        "cache_read": 0.003,
+        "cache_write": null,
+        "output": 0.6
+      },
+      "sources": ["https://openrouter.ai/api/v1/models"]
     },
     "openrouter/deepseek/deepseek-v4.1-flash-1017": {
       "provider": "openrouter",
       "rates_per_million": {
-        "fresh_input": 0.038,
-        "cache_read": 0.01,
+        "fresh_input": 0.026,
+        "cache_read": 0.0013,
         "cache_write": null,
-        "output": 0.5
+        "output": 0.26
       },
       "sources": ["https://openrouter.ai/api/v1/models"],
       "notes": "OpenRouter aggregate tariff; direct DeepSeek standard peak is $0.30/$0.006/$1.20 (50% off-peak outside 01-04 & 06-10 UTC Mon-Fri)."
@@ -516,13 +578,23 @@
       },
       "sources": ["https://openrouter.ai/api/v1/models"]
     },
+    "openrouter/z-ai/glm-5.4": {
+      "provider": "openrouter",
+      "rates_per_million": {
+        "fresh_input": 1.4,
+        "cache_read": 0.26,
+        "cache_write": null,
+        "output": 4.4
+      },
+      "sources": ["https://openrouter.ai/api/v1/models"]
+    },
     "openrouter/z-ai/glm-5.3": {
       "provider": "openrouter",
       "rates_per_million": {
-        "fresh_input": 0.084,
-        "cache_read": 0.079,
+        "fresh_input": 0.0697,
+        "cache_read": 0.0689,
         "cache_write": null,
-        "output": 3.6
+        "output": 1.4
       },
       "sources": ["https://openrouter.ai/api/v1/models"],
       "notes": "OpenRouter aggregate tariff; direct Z.AI standard tariff is $1.40/$0.26/$4.40."
@@ -530,20 +602,20 @@
     "openrouter/z-ai/glm-5.3-prime": {
       "provider": "openrouter",
       "rates_per_million": {
-        "fresh_input": 2.8,
-        "cache_read": 0.56,
+        "fresh_input": 1.68,
+        "cache_read": 0.336,
         "cache_write": null,
-        "output": 8.8
+        "output": 5.28
       },
       "sources": ["https://openrouter.ai/api/v1/models"]
     },
     "openrouter/z-ai/glm-5.3-flash": {
       "provider": "openrouter",
       "rates_per_million": {
-        "fresh_input": 0.0399,
-        "cache_read": 0.03,
+        "fresh_input": 0.042,
+        "cache_read": 0.041,
         "cache_write": null,
-        "output": 0.0784
+        "output": 0.184
       },
       "sources": ["https://openrouter.ai/api/v1/models"],
       "notes": "OpenRouter aggregate tariff; direct Z.AI standard tariff is $0.15/$0.03/$0.50."
@@ -561,10 +633,30 @@
     "openrouter/moonshotai/kimi-k3.1-pro": {
       "provider": "openrouter",
       "rates_per_million": {
-        "fresh_input": 2,
-        "cache_read": 0.2,
+        "fresh_input": 0.21,
+        "cache_read": 0.18,
         "cache_write": null,
-        "output": 10
+        "output": 8.1
+      },
+      "sources": ["https://openrouter.ai/api/v1/models"]
+    },
+    "openrouter/qwen/qwen4-max": {
+      "provider": "openrouter",
+      "rates_per_million": {
+        "fresh_input": 1.425,
+        "cache_read": 0.0713,
+        "cache_write": 1.7812,
+        "output": 4.275
+      },
+      "sources": ["https://openrouter.ai/api/v1/models"]
+    },
+    "openrouter/qwen/qwen4-35b-a3b": {
+      "provider": "openrouter",
+      "rates_per_million": {
+        "fresh_input": 0.024,
+        "cache_read": 0.0012,
+        "cache_write": null,
+        "output": 0.144
       },
       "sources": ["https://openrouter.ai/api/v1/models"]
     },
@@ -614,7 +706,7 @@
   "limitations": [
     "API reference prices do not establish CLI availability, subscription cost, or quota.",
     "Roles and routing preferences remain hypotheses until measured on accepted tasks.",
-    "Composite orchestrator slugs (gemini-pro-orchestrator, gemini-pro-orchestrator-argon) are omitted because they have no standalone public API tariff.",
+    "Composite orchestrator slugs (gemini-pro-orchestrator, gemini-pro-orchestrator-neon, gemini-pro-orchestrator-argon) are omitted because they have no standalone public API tariff.",
     "Refresh official sources before changing verified_at; never move verified_at without retrieval. Rates stay usable for 30 days; an entry with an announced change carries revalidate_on and expires on that date."
   ]
 }

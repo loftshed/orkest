@@ -69,27 +69,60 @@ def version_of(model_id: str) -> tuple[int, ...]:
     return ()
 
 
+def _resolve_prefixed_candidates(
+    prefix: str,
+    candidates: list[str],
+    available: list[str],
+    exclusions: tuple[str, ...] = (),
+) -> str | None:
+    for candidate in candidates:
+        clean_candidate = candidate.strip()
+        if not clean_candidate:
+            continue
+        keyword = f"-{'-'.join(words(clean_candidate))}-"
+        matches = [
+            item
+            for item in available
+            if item.startswith(prefix)
+            and not any(_matches_exclusion(item.rsplit("/", 1)[-1], exc) for exc in exclusions)
+            and keyword in f"-{'-'.join(words(item[len(prefix) :]))}-"
+        ]
+        if matches:
+            return max(matches, key=version_of)
+    return None
+
+
 def resolve(family_name: str, tier: str | None, families: dict[str, dict[str, Any]], available: list[str]) -> str:
     family = families[family_name]
     if tier is not None and not tier.strip():
         raise SelectorError(f"Unsupported selector {f'{family_name}:{tier}'!r}")
     tier = tier.strip() if tier is not None else (family.get("default_tier") or next(iter(family["tiers"])))
+    prefix = family.get("prefix")
     if tier not in family["tiers"]:
+        # Dynamic live-stem fallback: if a prefixed family ships a new stem in its live catalog
+        # (e.g. `gemini-4-xenon-medium` or `gpt-6.4-nova`), resolve `gemini:xenon` / `gpt:nova`
+        # automatically without waiting for a manual families.json edit.
+        if isinstance(prefix, str) and prefix and re.fullmatch(r"[a-z0-9][a-z0-9._-]*", tier, re.IGNORECASE):
+            dynamic = _resolve_prefixed_candidates(
+                prefix,
+                [f"{tier}-medium", tier],
+                available,
+                native_exclusions(),
+            )
+            if dynamic is not None:
+                return dynamic
         raise SelectorError(f"{family_name} has no tier {tier!r}; tiers: {', '.join(family['tiers'])}")
     value = family["tiers"][tier]
     candidates = [item.strip() for item in value.split("|")] if isinstance(value, str) else list(value)
     for candidate in candidates:
         if candidate in available:
             return candidate
-    prefix = family.get("prefix")
     if not prefix:
         # Without a prefix a keyword would match across vendors, so tier values must be exact IDs.
         raise SelectorError(f"{candidates[0]} ({family_name}:{tier}) is not in the live {family['engine']} catalog")
-    for candidate in candidates:
-        keyword = f"-{'-'.join(words(candidate))}-"
-        matches = [i for i in available if i.startswith(prefix) and keyword in f"-{'-'.join(words(i[len(prefix) :]))}-"]
-        if matches:
-            return max(matches, key=version_of)
+    matched = _resolve_prefixed_candidates(prefix, candidates, available)
+    if matched is not None:
+        return matched
     raise SelectorError(f"no {family_name}:{tier} model in the live {family['engine']} catalog")
 
 
@@ -115,7 +148,7 @@ def report(families: dict[str, dict[str, Any]], catalogs: dict[str, list[str]]) 
     return rows
 
 
-DEFAULT_EFFORT_SUFFIXES = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+DEFAULT_EFFORT_SUFFIXES = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
 
 def load_schema(config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -402,7 +435,12 @@ def _extract_catalog_records(entry: Any) -> tuple[str, list[dict[str, Any]]]:
         for item in entry:
             if isinstance(item, str) and item.strip():
                 records.append({"id": item.strip()})
-            elif isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+            elif (
+                isinstance(item, dict)
+                and not item.get("hidden", False)
+                and isinstance(item.get("id"), str)
+                and item["id"].strip()
+            ):
                 records.append(item)
         return ("live" if records else "unavailable", records)
     if isinstance(entry, dict):
@@ -413,7 +451,12 @@ def _extract_catalog_records(entry: Any) -> tuple[str, list[dict[str, Any]]]:
             for item in models:
                 if isinstance(item, str) and item.strip():
                     records.append({"id": item.strip()})
-                elif isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                elif (
+                    isinstance(item, dict)
+                    and not item.get("hidden", False)
+                    and isinstance(item.get("id"), str)
+                    and item["id"].strip()
+                ):
                     records.append(item)
             if not status:
                 status = "live" if records else "unavailable"
@@ -510,7 +553,8 @@ def audit(
                     resolved = None
                 is_resolved = bool(resolved)
             else:
-                is_resolved = isinstance(target, str) and target.strip().lower() in available_lower
+                alts = [alt.strip().lower() for alt in str(target).split("|") if alt.strip()]
+                is_resolved = any(alt in available_lower for alt in alts)
             if not is_resolved:
                 unresolved_tiers.append(
                     {
@@ -532,6 +576,10 @@ def audit(
         if status != "live" or not records:
             continue
         engine_families = families_by_engine.get(engine, [])
+        if not engine_families:
+            # Engines like `kiro` select dynamically by live rate_multiplier rather than families.json tiers.
+            untracked_aggregator_count += len(records)
+            continue
         seen_ids: set[str] = set()
         for record in records:
             model_id = record["id"]
@@ -547,7 +595,9 @@ def audit(
                 continue
             vendor = record.get("vendor") if isinstance(record.get("vendor"), str) else None
             belongs_to_configured = any(_belongs_to_family_vendor(model_id, vendor, fam) for _, fam in engine_families)
-            if engine == "opencode" and lowered_id.startswith("openrouter/") and not belongs_to_configured:
+            if engine == "opencode" and lowered_id.startswith(("openrouter/", "ollama/", "opencode/")):
+                # OpenCode aggregates 400+ OpenRouter snapshots, local Ollama tags, and free community slugs;
+                # configured OpenCode families track rolling `~vendor/*-latest` or prefixed tiers checked above.
                 untracked_aggregator_count += 1
                 continue
             unmapped_models.append(

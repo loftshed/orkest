@@ -732,6 +732,126 @@ def _claude_help_cache_path() -> Path:
     return _agent_cache_dir() / "claude-help-v1.json"
 
 
+def _claude_version_tuple(model_id: str) -> tuple[int, ...]:
+    tokens = [tok for tok in re.split(r"[-.]", model_id.lower().removeprefix("claude-")) if tok]
+    nums: list[int] = []
+    for tok in tokens:
+        if tok.isdigit():
+            if len(tok) >= 8 and nums:
+                break  # Stop at 8-digit release date suffix like -20251001.
+            nums.append(int(tok))
+        elif nums:
+            break
+    return tuple(nums)
+
+
+_MAX_CLAUDE_BINARY_SCAN_BYTES = 1024 * 1024 * 1024
+
+
+def _extract_claude_binary_models(resolved_path: str | None, stems: tuple[str, ...]) -> list[str]:
+    if not resolved_path or not stems:
+        return []
+    target = Path(resolved_path)
+    try:
+        st = target.stat()
+    except OSError:
+        return []
+    if not target.is_file() or st.st_size <= 0 or st.st_size > _MAX_CLAUDE_BINARY_SCAN_BYTES:
+        return []
+    escaped = b"|".join(re.escape(stem).encode("ascii", errors="ignore") for stem in stems if stem)
+    if not escaped:
+        return []
+    pattern = re.compile(rb"claude-(?:" + escaped + rb")-\d+(?:-\d+)*(?![0-9A-Za-z._-])")
+    found: set[str] = set()
+    tail = b""
+    try:
+        with target.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                window = tail + chunk
+                for match in pattern.finditer(window):
+                    candidate = match.group(0).decode("ascii", errors="ignore")
+                    if CLAUDE_MODEL_ID.match(candidate):
+                        found.add(candidate)
+                tail = window[-96:]
+    except OSError:
+        return []
+    return sorted(found)
+
+
+def _write_claude_help_cache(cache_path: Path, cache_payload: dict[str, Any]) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cache_path.parent.chmod(0o700)
+        temporary_path = cache_path.parent / f".{cache_path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            _attr("write_private_text")(temporary_path, json.dumps(cache_payload, indent=2, ensure_ascii=True) + "\n")
+            os.replace(temporary_path, cache_path)
+            cache_path.chmod(0o600)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                temporary_path.unlink()
+    except OSError:
+        pass
+
+
+def _claude_cache_entry_matches(
+    entry: Any,
+    resolved_path: str | None,
+    mtime_ns: int | None,
+    size: int | None,
+    version: str | None,
+) -> bool:
+    return (
+        isinstance(entry, dict)
+        and (not entry.get("path") or not resolved_path or entry["path"] == resolved_path)
+        and (entry.get("mtime_ns") is None or mtime_ns is None or entry["mtime_ns"] == mtime_ns)
+        and (entry.get("size") is None or size is None or entry["size"] == size)
+        and (not version or not entry.get("version") or entry["version"] == version)
+    )
+
+
+def _cached_claude_binary_models(
+    executable: str,
+    version: str | None,
+    *,
+    refresh: bool = False,
+    families: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    mod = _attr("families_module")()
+    stems = mod.claude_versioned_stems(families)
+    resolved_path, mtime_ns, size = _attr("_stat_executable")(executable)
+    cache_path = _claude_help_cache_path()
+    cache_payload: dict[str, Any] = {}
+    try:
+        loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            cache_payload = loaded
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        cache_payload = {}
+
+    entry = cache_payload.get(executable)
+    if (
+        not refresh
+        and _claude_cache_entry_matches(entry, resolved_path, mtime_ns, size, version)
+        and isinstance(entry.get("binary_models"), list)
+    ):
+        return [str(v).strip() for v in entry["binary_models"] if isinstance(v, str) and v.strip()]
+
+    models = _extract_claude_binary_models(resolved_path, stems)
+    existing = entry if _claude_cache_entry_matches(entry, resolved_path, mtime_ns, size, version) else {}
+    cache_payload[executable] = {
+        **(existing if isinstance(existing, dict) else {}),
+        "version": version,
+        "path": resolved_path,
+        "mtime_ns": mtime_ns,
+        "size": size,
+        "binary_models": models,
+        "fetched_at": _attr("utc_now")(),
+    }
+    _write_claude_help_cache(cache_path, cache_payload)
+    return models
+
+
 def _cached_claude_help_efforts(
     executable: str,
     version: str | None,
@@ -752,18 +872,14 @@ def _cached_claude_help_efforts(
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         cache_payload = {}
 
-    if not refresh:
-        entry = cache_payload.get(executable)
-        if (
-            isinstance(entry, dict)
-            and isinstance(entry.get("efforts"), list)
-            and entry["efforts"]
-            and (not entry.get("path") or not resolved_path or entry["path"] == resolved_path)
-            and (entry.get("mtime_ns") is None or mtime_ns is None or entry["mtime_ns"] == mtime_ns)
-            and (entry.get("size") is None or size is None or entry["size"] == size)
-            and (not version or not entry.get("version") or entry["version"] == version)
-        ):
-            return [str(v).strip().lower() for v in entry["efforts"] if isinstance(v, str) and v.strip()]
+    entry = cache_payload.get(executable)
+    if (
+        not refresh
+        and _claude_cache_entry_matches(entry, resolved_path, mtime_ns, size, version)
+        and isinstance(entry.get("efforts"), list)
+        and entry["efforts"]
+    ):
+        return [str(v).strip().lower() for v in entry["efforts"] if isinstance(v, str) and v.strip()]
 
     runner_error_cls = _attr("RunnerError", ValueError)
     parsed: list[str] = []
@@ -776,7 +892,9 @@ def _cached_claude_help_efforts(
         parsed = []
 
     if parsed:
+        existing = entry if _claude_cache_entry_matches(entry, resolved_path, mtime_ns, size, version) else {}
         cache_payload[executable] = {
+            **(existing if isinstance(existing, dict) else {}),
             "version": version,
             "path": resolved_path,
             "mtime_ns": mtime_ns,
@@ -784,27 +902,19 @@ def _cached_claude_help_efforts(
             "efforts": parsed,
             "fetched_at": _attr("utc_now")(),
         }
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            cache_path.parent.chmod(0o700)
-            temporary_path = cache_path.parent / f".{cache_path.name}.{uuid.uuid4().hex}.tmp"
-            try:
-                _attr("write_private_text")(
-                    temporary_path, json.dumps(cache_payload, indent=2, ensure_ascii=True) + "\n"
-                )
-                os.replace(temporary_path, cache_path)
-                cache_path.chmod(0o600)
-            finally:
-                with contextlib.suppress(FileNotFoundError):
-                    temporary_path.unlink()
-        except OSError:
-            pass
+        _write_claude_help_cache(cache_path, cache_payload)
         return parsed
     return fallback
 
 
-def _observed_claude_resolved_ids(aliases: tuple[str, ...]) -> dict[str, list[str]]:
-    observed_all: set[str] = set()
+def _observed_claude_resolved_ids(
+    aliases: tuple[str, ...],
+    *,
+    extra_observed: list[str] | tuple[str, ...] = (),
+) -> dict[str, list[str]]:
+    observed_all: set[str] = {
+        item.strip() for item in extra_observed if isinstance(item, str) and CLAUDE_MODEL_ID.match(item.strip())
+    }
     claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
     stats_path = claude_dir / "stats-cache.json"
     try:
@@ -881,11 +991,39 @@ def claude_model_records(
             refresh=refresh,
             families=families,
         )
+        binary_models = _cached_claude_binary_models(
+            executable,
+            version,
+            refresh=refresh,
+            families=families,
+        )
     else:
         supported_efforts = list(mod.claude_default_efforts(families))
-    observed_map = _observed_claude_resolved_ids(aliases)
-    records: list[dict[str, Any]] = []
+        binary_models = []
+
+    effective_aliases: list[str] = []
     for alias in aliases:
+        promoted = alias
+        if alias.startswith("claude-") and binary_models:
+            stem_tokens = [tok for tok in alias.lower().removeprefix("claude-").split("-") if tok and not tok.isdigit()]
+            stem_key = stem_tokens[0] if stem_tokens else ""
+            if stem_key:
+                candidates = [
+                    bm
+                    for bm in binary_models
+                    if re.fullmatch(rf"claude-{re.escape(stem_key)}-\d+(?:-\d+)*", bm, re.IGNORECASE)
+                ]
+                if candidates:
+                    newest = max(candidates, key=_claude_version_tuple)
+                    if _claude_version_tuple(newest) > _claude_version_tuple(alias):
+                        promoted = newest
+        if promoted not in effective_aliases:
+            effective_aliases.append(promoted)
+
+    resolved_aliases = tuple(effective_aliases)
+    observed_map = _observed_claude_resolved_ids(resolved_aliases, extra_observed=binary_models)
+    records: list[dict[str, Any]] = []
+    for alias in resolved_aliases:
         stem = alias if alias.startswith("claude-") else f"claude-{alias}"
         label = f"Claude {alias.title()} (current)"
         records.append(
@@ -1246,8 +1384,15 @@ def store_catalog_in_cache(
         try:
             cache = _attr("read_model_cache")(path)
             platforms = cache.setdefault("platforms", {})
+            exec_raw = catalog.get("executable")
+            exec_path, exec_mtime_ns, exec_size = (
+                _attr("_stat_executable")(exec_raw) if isinstance(exec_raw, str) and exec_raw else ("", None, None)
+            )
             platforms[engine] = {
                 "cached_at_epoch": time.time(),
+                "executable_path": exec_path or exec_raw,
+                "executable_mtime_ns": exec_mtime_ns,
+                "executable_size": exec_size,
                 "catalog": catalog,
             }
             cache["updated_at"] = _attr("utc_now")()
@@ -1298,7 +1443,8 @@ def discover_engine_catalog(
                 aliases = tuple(
                     m["id"] for m in cached.get("models", []) if isinstance(m, dict) and isinstance(m.get("id"), str)
                 )
-                observed = _observed_claude_resolved_ids(aliases)
+                binary_models = _cached_claude_binary_models(executable, version)
+                observed = _observed_claude_resolved_ids(aliases, extra_observed=binary_models)
                 cached["models"] = [
                     {**m, "observed_resolved_ids": list(observed.get(m["id"], []))} for m in cached.get("models", [])
                 ]
@@ -1559,7 +1705,24 @@ def select_live_model(
         return choice["id"], "lowest_kiro_rate"
     assert model is not None
     if engine == "claude":
+        raw_requested = (requested_model or "").strip().lower()
         model = normalize_claude_model_id(model)
+        if (
+            raw_requested in _claude_model_shorthands()
+            and "-" not in raw_requested
+            and model not in available_models
+            and model.startswith("claude-")
+        ):
+            stem_tokens = [tok for tok in model.lower().removeprefix("claude-").split("-") if tok and not tok.isdigit()]
+            stem_key = stem_tokens[0] if stem_tokens else ""
+            if stem_key:
+                live_matches = [
+                    mid
+                    for mid in available_models
+                    if re.fullmatch(rf"claude-{re.escape(stem_key)}-\d+(?:-\d+)*", mid, re.IGNORECASE)
+                ]
+                if live_matches:
+                    model = max(live_matches, key=_claude_version_tuple)
     if model in available_models:
         reason = "exact_user_request" if requested_model else "validated_preference"
         return model, reason

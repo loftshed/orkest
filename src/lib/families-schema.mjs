@@ -13,6 +13,7 @@ const FALLBACK_EFFORTS = Object.freeze([
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ]);
 
 const DEFAULT_SCHEMA_CACHE = new Map();
@@ -155,9 +156,10 @@ function isSelectorOrFamilyMatch(model, engine, schema, engineCatalog) {
   if (lowered.includes(":")) {
     const [famName, famTier = ""] = lowered.split(":", 2);
     const fam = families[famName];
-    return Boolean(
-      fam && fam.engine === engine && (!famTier || Object.hasOwn(fam.tiers || {}, famTier)),
-    );
+    if (!fam || fam.engine !== engine) return false;
+    if (!famTier || Object.hasOwn(fam.tiers || {}, famTier)) return true;
+    const availableIds = (engineCatalog?.models || []).map((item) => item?.id).filter(Boolean);
+    return Boolean(resolveFamilySelector(famName, famTier, availableIds, schema));
   }
   const familyValues = Object.values(families);
   for (const fam of familyValues) {
@@ -296,14 +298,29 @@ export function resolveTeamModel(
           break;
         }
       }
+      if (!isMatched && engineCatalog) {
+        const availableIds = (engineCatalog.models || []).map((item) => item?.id).filter(Boolean);
+        for (const candidate of candidates) {
+          if (resolveFamilySelector(familyName, candidate, availableIds, schema)) {
+            resolved = `${familyName}:${candidate}`;
+            isMatched = true;
+            break;
+          }
+        }
+      }
       if (!isMatched && effort && engineCatalog) {
         const sibling = findStemSiblingInCatalog(engineCatalog, tier, effort);
         if (sibling?.id) resolved = sibling.id;
       }
     } else {
+      const availableIds = (engineCatalog?.models || []).map((item) => item?.id).filter(Boolean);
       if (Object.hasOwn(bareAliases, loweredTier)) {
         resolved = `${familyName}:${bareAliases[loweredTier]}`;
-      } else if (Object.hasOwn(tiers, loweredTier)) {
+      } else if (
+        Object.hasOwn(tiers, loweredTier) ||
+        (availableIds.length > 0 &&
+          resolveFamilySelector(familyName, loweredTier, availableIds, schema))
+      ) {
         resolved = `${familyName}:${loweredTier}`;
       } else if (typeof family.prefix === "string" && family.prefix) {
         const tierKeys = Object.keys(tiers);
@@ -403,6 +420,25 @@ function compareVersionTuples(left, right) {
   return 0;
 }
 
+function resolvePrefixedCandidates(prefix, candidates, availableIds, exclusions = []) {
+  for (const candidate of candidates) {
+    const clean = String(candidate || "").trim();
+    if (!clean) continue;
+    const keyword = `-${modelWords(clean).join("-")}-`;
+    const matches = availableIds.filter((id) => {
+      if (!id.startsWith(prefix)) return false;
+      const leaf = id.split("/").at(-1) || id;
+      if (exclusions.some((exc) => matchesExclusion(leaf, exc))) return false;
+      return `-${modelWords(id.slice(prefix.length)).join("-")}-`.includes(keyword);
+    });
+    if (matches.length > 0) {
+      matches.sort((a, b) => compareVersionTuples(modelVersionTuple(b), modelVersionTuple(a)));
+      return matches[0];
+    }
+  }
+  return null;
+}
+
 export function resolveFamilySelector(
   familyName,
   tier,
@@ -414,7 +450,19 @@ export function resolveFamilySelector(
   if (!family || !Array.isArray(availableIds) || availableIds.length === 0) return null;
   const resolvedTier = tier || family.default_tier || Object.keys(family.tiers || {})[0];
   const target = family.tiers?.[resolvedTier];
-  if (!target) return null;
+  const prefix = family.prefix;
+  const exclusions = Array.isArray(schema?.native_exclusions) ? schema.native_exclusions : [];
+  if (!target) {
+    if (prefix && resolvedTier && /^[a-z0-9][a-z0-9._-]*$/iu.test(resolvedTier)) {
+      return resolvePrefixedCandidates(
+        prefix,
+        [`${resolvedTier}-medium`, resolvedTier],
+        availableIds,
+        exclusions,
+      );
+    }
+    return null;
+  }
   const candidates =
     typeof target === "string"
       ? target
@@ -426,21 +474,8 @@ export function resolveFamilySelector(
   for (const candidate of candidates) {
     if (availableSet.has(candidate)) return candidate;
   }
-  const prefix = family.prefix;
   if (!prefix) return null;
-  for (const candidate of candidates) {
-    const keyword = `-${modelWords(candidate).join("-")}-`;
-    const matches = availableIds.filter(
-      (id) =>
-        id.startsWith(prefix) &&
-        `-${modelWords(id.slice(prefix.length)).join("-")}-`.includes(keyword),
-    );
-    if (matches.length > 0) {
-      matches.sort((a, b) => compareVersionTuples(modelVersionTuple(b), modelVersionTuple(a)));
-      return matches[0];
-    }
-  }
-  return null;
+  return resolvePrefixedCandidates(prefix, candidates, availableIds);
 }
 
 export function modelMatchesFamilySelector(modelId, selector, schema = loadFamiliesSchema()) {
@@ -644,6 +679,10 @@ export function auditCatalogDrift(liveEntries = [], schema = loadFamiliesSchema(
 
   for (const [engine, engineEntries] of byEngine) {
     const engineFamilies = familiesByEngine.get(engine) || [];
+    if (engineFamilies.length === 0) {
+      untracked_aggregator_count += engineEntries.length;
+      continue;
+    }
     const seenIds = new Set();
     for (const entry of engineEntries) {
       const lowered = entry.id.toLowerCase();
@@ -655,11 +694,16 @@ export function auditCatalogDrift(liveEntries = [], schema = loadFamiliesSchema(
         cross_harness_models.push({ engine, id: entry.id, native_engine: native });
         continue;
       }
-      const belongs = engineFamilies.some(([, fam]) => belongsToFamilyVendor(entry, fam));
-      if (engine === "opencode" && lowered.startsWith("openrouter/") && !belongs) {
+      if (
+        engine === "opencode" &&
+        (lowered.startsWith("openrouter/") ||
+          lowered.startsWith("ollama/") ||
+          lowered.startsWith("opencode/"))
+      ) {
         untracked_aggregator_count += 1;
         continue;
       }
+      const belongs = engineFamilies.some(([, fam]) => belongsToFamilyVendor(entry, fam));
       unmapped_models.push({
         engine,
         id: entry.id,

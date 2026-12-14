@@ -12,6 +12,7 @@ import path from "node:path";
 
 import { redactCommand } from "./agent-processes.mjs";
 import { mapDiffLines, markText } from "./diff-marks.mjs";
+import { supportedEfforts } from "./families-schema.mjs";
 import { coalesceMessages, resolveMemberWorktree } from "./horde-room.mjs";
 import { memberDisplayState, MEMBER_OUTCOMES as OUTCOMES } from "./member-state.mjs";
 import { terseLine, timeLeft } from "./monitor/render.mjs";
@@ -87,7 +88,7 @@ const RESOLVED_STATES = new Set(["accepted", "finished", "answered", "cancelled"
 const SLOT_ID_PATTERN = /^[a-z0-9.]+-\d+$/iu;
 const MULTI_HYPHEN_SLOT_PATTERN = /^([a-z0-9]+(?:-[a-z0-9.]+){2,})-(\d+)$/iu;
 const SESSION_TAG_PATTERN = /^[0-9a-f]{2}$/iu;
-const EFFORT_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+const EFFORT_LEVELS = supportedEfforts();
 const TRAILING_EFFORT_PATTERN = /^(.*\S)(?:\s*\(([a-z]+)\)|\s*\[([a-z]+)\]|-([a-z]+))$/iu;
 const DIFF_GUTTER = {
   nerd: { cursor: "", mark: "" },

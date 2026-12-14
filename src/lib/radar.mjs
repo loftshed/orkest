@@ -19,6 +19,7 @@ import {
   modelMatchesFamilySelector,
   nativeEngineForModel,
 } from "./families-schema.mjs";
+import { resolveExecutableOnPath, writePublicTariffCache } from "./model-catalog-sync.mjs";
 import { shouldUseColor } from "./monitor/render.mjs";
 import { cacheHome } from "./runtime-paths.mjs";
 import { glyphSet, glyphTier, renderPanel, renderTable, tone, wrapText } from "./tui-box.mjs";
@@ -47,7 +48,7 @@ const METRIC_COLUMNS = Object.freeze([
   { key: "aider_polyglot", label: "Aider" },
 ]);
 
-export const RADAR_HELP = `ork radar [status|diff|priors|ack] [--refresh] [--ack] [--json] [--line] [--priors <path>] [--runs-dir <dir>] [--width 120]
+export const RADAR_HELP = `ork radar [status|diff|priors|ack|sync] [--refresh] [--ack] [--json] [--line] [--priors <path>] [--runs-dir <dir>] [--width 120]
 `;
 
 function numericMetric(value) {
@@ -165,7 +166,12 @@ export function loadBenchmarkPriors(priorsPath = DEFAULT_PRIORS_PATH) {
   return parsed;
 }
 
-function isCatalogMissingOrStale(cacheObj, nowMs = Date.now(), maxAgeMs = MODELS_CACHE_MAX_AGE_MS) {
+function isCatalogMissingOrStale(
+  cacheObj,
+  nowMs = Date.now(),
+  maxAgeMs = MODELS_CACHE_MAX_AGE_MS,
+  env = process.env,
+) {
   if (!cacheObj || typeof cacheObj !== "object" || !cacheObj.platforms) return true;
   const slots = Array.isArray(cacheObj.platforms)
     ? cacheObj.platforms.map((item) => ({ catalog: item, cached_at_epoch: nowMs / 1000 }))
@@ -179,6 +185,20 @@ function isCatalogMissingOrStale(cacheObj, nowMs = Date.now(), maxAgeMs = MODELS
     if (typeof epoch !== "number" || !Number.isFinite(epoch) || nowMs - epoch * 1000 > maxAgeMs) {
       return true;
     }
+    if (
+      typeof slot?.executable_mtime_ns === "number" &&
+      typeof inner.engine === "string" &&
+      inner.engine !== "kiro"
+    ) {
+      const stat = resolveExecutableOnPath(inner.engine, env);
+      if (
+        stat &&
+        (Math.abs(slot.executable_mtime_ns - stat.mtimeNs) > 1000 ||
+          (typeof slot.executable_size === "number" && slot.executable_size !== stat.size))
+      ) {
+        return true;
+      }
+    }
     const models = Array.isArray(inner.models) ? inner.models : [];
     if (models.some((item) => !item || !Object.hasOwn(item, "supported_efforts"))) {
       return true;
@@ -188,7 +208,20 @@ function isCatalogMissingOrStale(cacheObj, nowMs = Date.now(), maxAgeMs = MODELS
 }
 
 async function refreshModelsCatalog({ cacheDir, env = process.env, refresh = false, execFn } = {}) {
-  const args = [RUN_AGENT_SCRIPT_PATH, "models", "--format", "json"];
+  const args = [
+    RUN_AGENT_SCRIPT_PATH,
+    "models",
+    "--engine",
+    "codex",
+    "--engine",
+    "agy",
+    "--engine",
+    "opencode",
+    "--engine",
+    "claude",
+    "--format",
+    "json",
+  ];
   if (refresh) args.push("--refresh");
   const childEnv = cacheDir
     ? { ...env, ORCHESTRATE_HOME: cacheDir, AGENT_EXECUTOR_HOME: cacheDir }
@@ -541,9 +574,9 @@ export async function radarCli(argv = [], options = {}) {
   if (args[0] && !args[0].startsWith("-")) {
     subcommand = args.shift();
   }
-  if (!["ack", "diff", "priors", "status"].includes(subcommand)) {
+  if (!["ack", "diff", "priors", "status", "sync"].includes(subcommand)) {
     throw new Error(
-      `Unknown radar subcommand: ${subcommand}. Expected status, diff, priors, or ack.`,
+      `Unknown radar subcommand: ${subcommand}. Expected status, diff, priors, ack, or sync.`,
     );
   }
   const { values } = parseArgs({
@@ -602,13 +635,17 @@ export async function radarCli(argv = [], options = {}) {
       liveCatalog = readJsonFileSafe(modelsCachePath) || [];
     } else {
       const cached = readJsonFileSafe(modelsCachePath);
-      if (values.refresh || isCatalogMissingOrStale(cached)) {
+      const shouldForceRefresh = Boolean(values.refresh) || subcommand === "sync";
+      if (
+        shouldForceRefresh ||
+        isCatalogMissingOrStale(cached, Date.now(), MODELS_CACHE_MAX_AGE_MS, env)
+      ) {
         try {
           liveCatalog = await refreshModelsCatalog({
             cacheDir,
             env,
             execFn: options.refreshCatalog,
-            refresh: Boolean(values.refresh),
+            refresh: shouldForceRefresh,
           });
         } catch {
           liveCatalog = cached || [];
@@ -625,6 +662,25 @@ export async function radarCli(argv = [], options = {}) {
       seenCatalog = JSON.parse(readFileSync(values["seen-catalog"], "utf8"));
     } else {
       seenCatalog = readJsonFileSafe(seenCachePath) || [];
+    }
+  }
+
+  let publicTariffs = null;
+  if (subcommand === "sync" && options.fetchPublicTariffs !== false) {
+    const fetchFn = options.fetchImpl || globalThis.fetch;
+    if (typeof fetchFn === "function") {
+      try {
+        const resp = await fetchFn("https://openrouter.ai/api/v1/models", {
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (resp.ok) {
+          const payload = await resp.json();
+          publicTariffs = writePublicTariffCache(payload, { cacheDir, env });
+        }
+      } catch {
+        // Offline or unreachable OpenRouter catalog never blocks local CLI catalog sync.
+      }
     }
   }
 
@@ -651,6 +707,10 @@ export async function radarCli(argv = [], options = {}) {
     diff,
     installedEngines,
     priors,
+    ...(publicTariffs && {
+      publicTariffsCached: publicTariffs.count,
+      publicTariffsPath: publicTariffs.path,
+    }),
     schema: "orkest.radar.v1",
     ...(hasAcknowledged && { seenPath: seenCachePath }),
     subcommand,

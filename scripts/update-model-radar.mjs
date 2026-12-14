@@ -10,6 +10,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
+import { writePublicTariffCache } from "../src/lib/model-catalog-sync.mjs";
 import {
   DEFAULT_PRIORS_PATH,
   diffCatalogAgainstSeen,
@@ -64,14 +65,14 @@ export function normalizeCatalogPayload(payload) {
   return entries;
 }
 
-export async function fetchPublicCatalog({
+export async function fetchRawPublicCatalog({
   fetchImpl = fetch,
   fixturePath,
   url = OPENROUTER_MODELS_URL,
 } = {}) {
   if (fixturePath) {
     const text = fs.readFileSync(fixturePath, "utf8");
-    return normalizeCatalogPayload(JSON.parse(text));
+    return JSON.parse(text);
   }
   const response = await fetchImpl(url, {
     headers: { Accept: "application/json" },
@@ -79,7 +80,11 @@ export async function fetchPublicCatalog({
   if (!response.ok) {
     throw new Error(`Catalog fetch failed with HTTP ${response.status}`);
   }
-  const payload = await response.json();
+  return response.json();
+}
+
+export async function fetchPublicCatalog(opts = {}) {
+  const payload = await fetchRawPublicCatalog(opts);
   return normalizeCatalogPayload(payload);
 }
 
@@ -92,18 +97,33 @@ export async function updateModelRadar(argv = process.argv.slice(2), options = {
       json: { type: "boolean" },
       priors: { type: "string" },
       url: { type: "string" },
+      "write-tariffs": { type: "boolean" },
     },
   });
 
   const priorsPath = values.priors || options.priorsPath || DEFAULT_PRIORS_PATH;
   const priors = options.priors || loadBenchmarkPriors(priorsPath);
+  const isDryRun = Boolean(values["dry-run"] || options.dryRun);
+  const shouldWriteTariffs = Boolean(values["write-tariffs"] || options.writeTariffs) && !isDryRun;
+  let rawPayload = null;
   const liveCatalog =
     options.liveCatalog ||
-    (await fetchPublicCatalog({
-      fetchImpl: options.fetchImpl,
-      fixturePath: values.fixture || options.fixturePath,
-      url: values.url || options.url,
-    }));
+    normalizeCatalogPayload(
+      (rawPayload = await fetchRawPublicCatalog({
+        fetchImpl: options.fetchImpl,
+        fixturePath: values.fixture || options.fixturePath,
+        url: values.url || options.url,
+      })),
+    );
+
+  let tariffsInfo = null;
+  if (shouldWriteTariffs && rawPayload) {
+    tariffsInfo = writePublicTariffCache(rawPayload, {
+      cacheDir: options.cacheDir,
+      env: options.env,
+      sourceUrl: values.url || options.url || OPENROUTER_MODELS_URL,
+    });
+  }
 
   const priorIds = Object.keys(priors.models || {});
   const mergedLive = [
@@ -113,10 +133,14 @@ export async function updateModelRadar(argv = process.argv.slice(2), options = {
   const diff = diffCatalogAgainstSeen(mergedLive, priorIds, priors);
   const result = {
     checked_at: new Date().toISOString(),
-    dry_run: Boolean(values["dry-run"] || options.dryRun),
+    dry_run: isDryRun,
     new_models: diff.newModels,
     priors_path: path.resolve(priorsPath),
     schema: "orkest.radar.sync.v1",
+    ...(tariffsInfo && {
+      tariffs_cached: tariffsInfo.count,
+      tariffs_path: tariffsInfo.path,
+    }),
     tracked_count: priorIds.length,
   };
 

@@ -1662,14 +1662,34 @@ def attach_tariff_estimate(result: dict[str, Any]) -> None:
     """Add the reference tariff estimate for the result's reported usage; a missing registry is a gap, not a failure."""
     usage_module = bundled_module("usage")
     registry_path = runtime_paths.runtime_root(__file__) / "references" / "model-registry.json"
+    model_name = result.get("model", "")
+    billing_mode = result.get("billing_mode", "unknown")
     try:
         registry = json.loads(registry_path.read_text(encoding="utf-8"))
-        result["tariff_estimate"] = usage_module.estimate_tariff(
+        estimate = usage_module.estimate_tariff(
             result["usage"],
-            result.get("model", ""),
+            model_name,
             registry,
-            billing_mode=result.get("billing_mode", "unknown"),
+            billing_mode=billing_mode,
         )
+        gaps = estimate.get("gaps") or []
+        if estimate.get("estimated_usd") is None and any(
+            gap in {"model_has_no_verified_tariff", "tariff_requires_live_refresh"} for gap in gaps
+        ):
+            live_tariffs_path = default_agent_cache_dir() / "public-tariffs-v1.json"
+            if live_tariffs_path.is_file():
+                with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                    live_registry = json.loads(live_tariffs_path.read_text(encoding="utf-8"))
+                    fallback = usage_module.estimate_tariff(
+                        result["usage"],
+                        model_name,
+                        live_registry,
+                        billing_mode=billing_mode,
+                    )
+                    if fallback.get("estimated_usd") is not None:
+                        fallback["model_basis"] = "live_public_catalog_tariff"
+                        estimate = fallback
+        result["tariff_estimate"] = estimate
     except (OSError, ValueError, KeyError, TypeError):
         result["tariff_estimate"] = {"estimated_usd": None, "gaps": ["tariff_registry_unavailable_or_invalid"]}
 

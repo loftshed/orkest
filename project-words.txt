@@ -103,3 +103,4 @@ yday
 wday
 mday
 gpui
+ollama

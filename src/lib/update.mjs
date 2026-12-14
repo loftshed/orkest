@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { triggerBackgroundModelCatalogSync } from "./model-catalog-sync.mjs";
 import { cacheHome, configHome } from "./runtime-paths.mjs";
 
 export const DEFAULT_UPDATE_INTERVAL_MS = 30 * 60 * 1000;
@@ -395,6 +396,11 @@ export async function runOrkestUpdate(options = {}) {
     ...(postInstall?.ok === false && { pendingPostInstall: pendingRecord(postInstall, nowIso) }),
   };
   await writeJsonFile(statePath, updatedState);
+  triggerBackgroundModelCatalogSync({
+    cacheDir: options.cacheDir,
+    env: options.env,
+    force: true,
+  });
 
   return {
     ok: true,

@@ -8,6 +8,11 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 
 import { ChiefView } from "../lib/chief-view.mjs";
+import {
+  catalogEntryForEngine,
+  loadCachedModelCatalog,
+  resolveFamilySelector,
+} from "../lib/families-schema.mjs";
 import { foundryCommand } from "../lib/foundry.mjs";
 import {
   addMembers,
@@ -29,6 +34,7 @@ import {
   renderTable,
   wrapText,
 } from "../lib/horde-view.mjs";
+import { triggerBackgroundModelCatalogSync } from "../lib/model-catalog-sync.mjs";
 import {
   jsonView,
   renderCompactReport,
@@ -64,7 +70,8 @@ ork account [add|list|tag|remove|sync] [--json]   (universal accounts and profil
 ork cleanup [status|run] [--dry-run] [--json]
 ork policy [show|allow|deny|reset] [--json]
 ork update [run|check|status|enable|disable] [--check|--apply] [--auto] [--force] [--quiet] [--json] [-h|--help]
-ork radar [status|diff|priors|ack] [--refresh] [--ack] [--line|--json]
+ork radar [status|diff|priors|ack|sync] [--refresh] [--ack] [--line|--json]
+ork models [--engine <engine>] [--families] [--audit] [--refresh] [--json]
 ork gate [--heavy] [--label <text>] -- <command>   (also: ork gate status|install|uninstall)
 ork swarm [toggle|open|close] [--chief]   (alias for ork horde toggle|open|close)
 ork factory [status|run|groom] [--dry-run] [--json]   (alias for ork foundry)
@@ -173,6 +180,8 @@ async function loadRoutesData(selected) {
       const primary = Object.fromEntries(
         Object.entries(route).filter(([key]) => key !== "alternates"),
       );
+      const cachedCatalog = loadCachedModelCatalog();
+      const schemaForResolve = { ...defaultFamilies, families: definitions };
       const candidates = [primary, ...alternates.map((candidate) => ({ ...candidate }))].map(
         (candidate) => {
           const stripped = String(candidate.model).replace(/^latest:/u, "");
@@ -181,8 +190,20 @@ async function loadRoutesData(selected) {
           const rawTier = colonIndex === -1 ? "" : stripped.slice(colonIndex + 1);
           const definition = definitions[family] || {};
           const tier = rawTier || definition.default_tier || "";
+          let resolvedModel = null;
+          if (cachedCatalog && Object.hasOwn(definitions, family)) {
+            const engineEntry = catalogEntryForEngine(cachedCatalog, candidate.engine);
+            const availableIds = (engineEntry?.models || [])
+              .filter((m) => !m?.hidden)
+              .map((m) => m?.id)
+              .filter(Boolean);
+            if (availableIds.length > 0) {
+              resolvedModel = resolveFamilySelector(family, tier, availableIds, schemaForResolve);
+            }
+          }
           return {
             ...candidate,
+            ...(resolvedModel && { resolved_model: resolvedModel }),
             tier_strengths: definition.tier_strengths?.[tier] || [],
           };
         },
@@ -374,6 +395,7 @@ async function summaryCommand(argv, stdout) {
     if (lineWidth !== undefined && (!Number.isSafeInteger(lineWidth) || lineWidth < 20))
       throw new Error("--width must be a whole number of columns, at least 20");
     const accounts = await getAccounts({ force: values.refresh === true });
+    triggerBackgroundModelCatalogSync();
     let output;
     if (values.json) output = JSON.stringify(jsonView(accounts), null, 2);
     else if (values.line) output = renderLine(accounts, Date.now(), { width: lineWidth });
@@ -392,6 +414,7 @@ async function summaryCommand(argv, stdout) {
     if (values.archetype && !ARCHETYPES.includes(values.archetype))
       throw new Error(`Unknown task archetype: ${values.archetype}`);
     const selected = values.archetype ? [values.archetype] : ARCHETYPES;
+    triggerBackgroundModelCatalogSync();
     data = await loadRoutesData(selected);
   } else {
     const args = [path.join(scripts, "telemetry.py"), "summarize"];
@@ -828,6 +851,29 @@ export async function main(
       { stdout },
       (args, { stdout: out }) => summaryCommand(["quota", ...args], out),
     );
+  }
+  if (argv[0] === "models") {
+    const rest = argv.slice(1);
+    if (rest.includes("--help") || rest.includes("-h")) {
+      stdout.write(HELP);
+      return;
+    }
+    const isFamilies = rest.includes("--families") || rest.includes("--audit");
+    const useJson = rest.includes("--json");
+    const filtered = rest.filter((arg) => arg !== "--families" && arg !== "--json");
+    const pyArgs = isFamilies
+      ? ["families", ...(useJson ? ["--format", "json"] : []), ...filtered]
+      : ["models", ...(useJson ? ["--format", "json"] : []), ...filtered];
+    const { stdout: out } = await execute(
+      "python3",
+      [path.join(scripts, "run_agent.py"), ...pyArgs],
+      {
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: 120_000,
+      },
+    );
+    stdout.write(out);
+    return;
   }
   if (argv[0] === "account") {
     const { accountCommand } = await import("../lib/accounts.mjs");
