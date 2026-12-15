@@ -744,7 +744,7 @@ export default class OrkestMod extends View {
       );
   }
 
-  renderDrawer(t) {
+  renderUsageToggle(t) {
     const isOpen = this.mode === "usage";
     const summary = usageSummary(this);
     const action = isOpen ? "Collapse" : "Expand";
@@ -793,15 +793,7 @@ export default class OrkestMod extends View {
           .text_color(t.accent)
           .child(isOpen ? "Collapse ▾" : "Expand ▴"),
       );
-    return v_flex()
-      .id("usage-drawer")
-      .w_full()
-      .flex_none()
-      .overflow_hidden()
-      .h(isOpen ? Math.max(42, this.deckHeight) : 42)
-      .transition("height", { duration: 170, easing: "ease-in-out" })
-      .child(div().flex_none().w_full().tooltip(hint).child(toggle))
-      .when(isOpen, (el) => el.child(this.renderQuota(t)));
+    return div().flex_none().w_full().h(42).tooltip(hint).child(toggle);
   }
 
   inbox() {
@@ -1828,65 +1820,78 @@ export default class OrkestMod extends View {
     const t = theme();
     const inbox = this.inbox();
     const counts = summarizeCounts(inbox.rows);
-    return v_flex()
-      .id("orkest")
-      .size_full()
-      .min_h(0)
-      .overflow_hidden()
-      .bg(this.isBare ? t.chrome : t.surface)
-      .text_color(t.foreground)
-      .track_focus(this.focusHandle)
-      .tab_stop(true)
-      .focus((style) => style.border_1().border_color(t.accent))
-      .on_key_down((ev, keyCx) => this.handleKeyDown(ev, keyCx))
-      .child(this.renderHeader(t, counts))
-      .child(
-        this.bannerText
-          ? h_flex()
-              .w_full()
-              .items_center()
-              .justify_between()
-              .px("12px")
-              .py("5px")
-              .bg(t.raised)
-              .border_b_1()
-              .border_color(t.border)
-              .child(
-                div()
-                  .text_size(12.5)
-                  .text_color(this.bannerLevel === "blocked" ? t.blocked : t.muted)
-                  .truncate()
-                  .child(this.bannerText),
-              )
-              .child(
-                this.renderQuietButton("banner-dismiss", "×", t, (_e, dismissCx) => {
-                  this.bannerText = "";
-                  dismissCx.notify();
-                }),
-              )
-          : div(),
-      )
-      .child(
-        v_flex()
-          .id("desk-body")
-          .w_full()
-          .flex_1()
-          .min_h(0)
-          .overflow_hidden()
-          .on_size_change(({ height, width }, sizeCx) => {
-            const zoom = Number(settings().zoom) || 1;
-            this.deckHeight = Math.floor(height / zoom);
-            this.deckWidth = Math.floor(width / zoom);
-            sizeCx.notify();
-          })
-          .child(
-            v_flex()
-              .flex_1()
-              .min_h(0)
-              .overflow_hidden()
-              .when(this.mode === "agents", (el) => el.child(this.renderInbox(t, inbox))),
-          )
-          .child(this.renderDrawer(t)),
-      );
+    return (
+      v_flex()
+        .id("orkest")
+        .size_full()
+        .min_h(0)
+        .overflow_hidden()
+        .bg(this.isBare ? t.chrome : t.surface)
+        .text_color(t.foreground)
+        .track_focus(this.focusHandle)
+        .tab_stop(true)
+        .focus((style) => style.border_1().border_color(t.accent))
+        .on_key_down((ev, keyCx) => this.handleKeyDown(ev, keyCx))
+        .child(this.renderHeader(t, counts))
+        .child(
+          this.bannerText
+            ? h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .px("12px")
+                .py("5px")
+                .bg(t.raised)
+                .border_b_1()
+                .border_color(t.border)
+                .child(
+                  div()
+                    .text_size(12.5)
+                    .text_color(this.bannerLevel === "blocked" ? t.blocked : t.muted)
+                    .truncate()
+                    .child(this.bannerText),
+                )
+                .child(
+                  this.renderQuietButton("banner-dismiss", "×", t, (_e, dismissCx) => {
+                    this.bannerText = "";
+                    dismissCx.notify();
+                  }),
+                )
+            : div(),
+        )
+        .child(
+          v_flex()
+            .id("desk-body")
+            .w_full()
+            .flex_1()
+            .min_h(0)
+            .overflow_hidden()
+            .on_size_change(({ height, width }, sizeCx) => {
+              const zoom = Number(settings().zoom) || 1;
+              this.deckHeight = Math.floor(height / zoom);
+              this.deckWidth = Math.floor(width / zoom);
+              sizeCx.notify();
+            })
+            .child(
+              v_flex()
+                .flex_1()
+                .min_h(0)
+                .overflow_hidden()
+                .when(this.mode === "agents", (el) => el.child(this.renderInbox(t, inbox))),
+            )
+            .child(
+              v_flex()
+                .id("usage-drawer")
+                .w_full()
+                .flex_none()
+                .overflow_hidden()
+                .h(this.mode === "usage" ? this.deckHeight : 0)
+                .transition("height", { duration: 170, easing: "ease-in-out" })
+                .when(this.mode === "usage", (el) => el.child(this.renderQuota(t))),
+            ),
+        )
+        // Keep the hit target outside the animated area so repeated clicks land in place.
+        .child(this.renderUsageToggle(t))
+    );
   }
 }
