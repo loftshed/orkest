@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.106.0
+
+- feat(api): add explicit provider routing and read-only usage reports (#305)
+- feat(herdr): streamline agent sidebars, native pane bars and currency-aware balances (#304)
+- feat(herdr): add an attention inbox and compact quota and prepaid balance views (#303)
+- feat(gemini): add Antigravity execution/Orchestrator/effort modes and complete Gemini 4 routes
+- feat(models): update Dec 2026 model catalogs and automate live model discovery
+- feat(herdr-app): refine usage bars with paced gauges and aligned quota view
+- style(herdr-desktop): dial graphical agent bars and dock down to a quiet low-key palette
+- feat(herdr-desktop): add graphical GPUI agent bars, Martian bot tiles, effort meters, and fuel gauges
+- feat(herdr-desktop): add Orkest layout, tab dock, pane headers, launchers, and worker mirrors
+- feat(herdr-app): add installer, doctor status, and Herdr Desktop docs
+- feat(herdr-app): add native GPUI Orkest mod (Swarm, Chief, Peers, Quota)
+- feat(herdr-core): wire rooms, preview, horde/chief UI, spawning, and companion dismiss
+- feat(herdr-core): add hc wake transport, direct launcher, and Herdr Desktop swarm toggle
+- feat(herdr-core): bind herdr-core terminals, sync labels, and wire Codex statusline
+- feat(herdr-core): add herdr-core & herdr-app context, CLI wrappers, and env hygiene
+
 ## 0.105.0
 
 - fix(efficiency): review and tidy fixes across hooks, handoff, monitor, diff, and skills
