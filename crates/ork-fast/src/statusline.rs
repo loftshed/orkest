@@ -886,6 +886,46 @@ fn next_arg_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> &'a st
     args[*idx].as_str()
 }
 
+// The desktop frame is optional. Keep terminal output if its active layout
+// or installed pane mod cannot be confirmed, including plain hc sessions.
+fn has_agent_bar(home: &Path) -> bool {
+    let read = |path: &str| -> Option<Value> {
+        let bytes = std::fs::read(home.join(path)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    };
+    fn contains_bar(node: &Value) -> bool {
+        let header = &node["content"]["pane"]["header"];
+        (header["content"]["mod"] == "orkest-pane" && header["position"] == "bottom")
+            || node["children"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(contains_bar))
+    }
+    read("shared.json").is_some_and(|v| v["layout"] == "orkest")
+        && home.join("mods/orkest-pane/main.js").is_file()
+        && read("layouts/orkest.json")
+            .as_ref()
+            .is_some_and(contains_bar)
+}
+
+pub(crate) fn desktop_bar_draws() -> bool {
+    let home = env::var_os("HERDR_APP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|p| Path::new(&p).join("herdr-app"))
+        })
+        .or_else(|| env::var_os("HOME").map(|p| Path::new(&p).join(".config/herdr-app")));
+    use std::os::unix::fs::FileTypeExt;
+    home.as_deref().is_some_and(|root| {
+        root.join("herdr-app.sock")
+            .metadata()
+            .is_ok_and(|m| m.file_type().is_socket())
+            && has_agent_bar(root)
+    })
+}
+
 pub fn run(args: &[String], fallback_script: Option<&Path>) -> io::Result<()> {
     let _ = fallback_script;
     let mut session_opt: Option<String> = None;
@@ -1128,6 +1168,15 @@ pub fn run(args: &[String], fallback_script: Option<&Path>) -> io::Result<()> {
         return Ok(());
     }
 
+    if native_status_opt
+        && !json_opt
+        && !tmux_opt
+        && terminal::hc_terminal_id_env().is_some()
+        && desktop_bar_draws()
+    {
+        return Ok(());
+    }
+
     let emit_tmux_waiting = || {
         if tmux_opt {
             let has_pane = codex_pane_opt.is_some() || terminal_pane_opt.is_some();
@@ -1197,6 +1246,12 @@ pub fn run(args: &[String], fallback_script: Option<&Path>) -> io::Result<()> {
     if json_opt {
         let (label, details) = joined_parts.as_deref().map(join_parts).unwrap_or_default();
         if let Some(m) = item_obj.as_object_mut() {
+            if harness_opt.as_deref() == Some("opencode")
+                && terminal::hc_terminal_id_env().is_some()
+                && desktop_bar_draws()
+            {
+                m.insert("desktopBar".to_string(), Value::Bool(true));
+            }
             m.insert("label".to_string(), Value::String(label));
             m.insert("details".to_string(), Value::String(details));
         }
@@ -1297,6 +1352,25 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn desktop_agent_bar_requires_active_layout_and_installed_mod() {
+        let root = env::temp_dir().join(format!("ork-bar-{}", std::process::id()));
+        fs::create_dir_all(root.join("layouts")).unwrap();
+        fs::create_dir_all(root.join("mods/orkest-pane")).unwrap();
+        fs::write(
+            root.join("layouts/orkest.json"),
+            include_str!("../../../adapters/herdr-app/layouts/orkest.json"),
+        )
+        .unwrap();
+        fs::write(root.join("shared.json"), r#"{"layout":"orkest"}"#).unwrap();
+        assert!(!has_agent_bar(&root));
+        fs::write(root.join("mods/orkest-pane/main.js"), "").unwrap();
+        assert!(has_agent_bar(&root));
+        fs::write(root.join("shared.json"), r#"{"layout":"main"}"#).unwrap();
+        assert!(!has_agent_bar(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn live_chief_session_requires_matching_schema_and_session() {

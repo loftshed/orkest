@@ -34,6 +34,8 @@ SUBCOMMANDS:\n\
     lease-holder <path> [--read-only] [--namespace <ns>]\n\
     gate-hook --harness <claude|codex|gemini> [--fallback-script <gate.py>]\n\
     statusline [OPTIONS] [--fallback-script <agent_statusline.py>]\n\
+    desktop-usage SESSION TERMINAL MODEL (local cache only)\n\
+    desktop-bar      (success when the native Desktop agent bar is active)\n\
     statusline-mcp   (Codex custom status line provider over stdio MCP)\n\
     mailbox-hook --harness <claude|codex|gemini> [--event <Event>] [--fallback-script <peer_mailbox.py>]\n\
     herdr-status [--fallback-script <herdr_status.py>]\n\n\
@@ -121,6 +123,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             statusline::run(&args[2..], fallback_script.as_deref())?;
+        }
+        "desktop-usage" if args.len() == 5 => {
+            let usage = quota_line::desktop_usage(&args[2], &args[3], &args[4]);
+            println!("{}", usage.unwrap_or(serde_json::Value::Null));
+        }
+        "desktop-bar" => {
+            if terminal::hc_terminal_id_env().is_none() || !statusline::desktop_bar_draws() {
+                std::process::exit(1);
+            }
         }
         "statusline-mcp" => statusline_mcp::run()?,
         "mailbox-coordination" => mailbox_coordination::run()?,

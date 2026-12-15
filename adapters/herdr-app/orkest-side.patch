@@ -1,0 +1,62 @@
+--- a/agents.js
++++ b/agents.js
+@@ -2 +2 @@
+-import { h_flex } from "gpui-base";
++import { h_flex, v_flex } from "gpui-base";
+@@ -187 +187 @@
+-  row(t, a, { label, detail }, members, now, byPriority, folded, forced) {
++  row(t, a, { label, detail }, members, now, byPriority, folded, forced, labels) {
+@@ -197,0 +198,4 @@
++    const agent = labels?.["orkest.agent"]?.split("-")[0];
++    const name = agent && agent !== title ? (full ? agent + "  ·  " + title : agent) : title;
++    const task = labels?.["orkest.task"] || detail;
++    const subtitle = task && task !== name && task !== title ? task : (name !== title && !full ? title : "");
+@@ -199,2 +203,2 @@
+-    return h_flex().id(`agent-${a.address}`).h(30).px(8).gap(7).rounded(7).flex_none().items_center()
+-      .when(a.focused, el => el.bg(t.selected))
++    return h_flex().id(`agent-${a.address}`).relative().h(subtitle ? 44 : 32).px(8).gap(7).rounded(7).flex_none().items_center()
++      .when(a.focused, el => el.bg(t.selected).child(div().absolute().left(0).top(6).bottom(6).w(3).rounded(2).bg(t.accent)))
+@@ -202 +206 @@
+-      .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))
++      .tooltip([a.space_name, labels?.["orkest.agent"], task, machine].filter(Boolean).join(" · "))
+@@ -211,4 +215,4 @@
+-      .child(h_flex().flex_1().min_w(0).items_center().gap(5)
+-        .child(div().min_w(0).max_w(full && detail ? 112 : 200).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
+-        .when(full && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
+-      .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
++      .child(v_flex().flex_1().min_w(0)
++        .child(div().truncate().text_size(13.5).font_semibold().text_color(a.focused ? t.accent : t.foreground).child(name))
++        .when(Boolean(subtitle), el => el.child(div().truncate().text_size(12).text_color(t.dim).child(subtitle))))
++      .when(Boolean(machine), el => el.child(svg("mods/workspace-chrome/server.svg").size(13).flex_none().text_color(t.dim)))
+@@ -259,0 +264 @@
++    const labelsByAddress = new Map(all.map(k => [k.address, k.labels]));
+@@ -312,2 +317,2 @@
+-      const header = h_flex().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
+-        .text_color(idle ? t.muted : t[state] ?? t.dim).child(div().font_medium().truncate().child(label))
++      const header = h_flex().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(13)
++        .text_color(idle ? t.muted : t[state] ?? t.dim).child(div().font_semibold().truncate().child(label))
+@@ -326 +331 @@
+-        .when(!open || idle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
++        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim));
+@@ -333 +338 @@
+-        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced),
++        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, labelsByAddress.get(a.address)),
+--- a/spaces.js
++++ b/spaces.js
+@@ -534 +534 @@
+-      .h(tree ? 28 : 30)
++      .h(tree ? 29 : 32)
+@@ -538 +538 @@
+-      .when(on, (el) => el.bg(t.selected))
++      .when(on, (el) => el.bg(t.selected).child(div().absolute().left(0).top(6).bottom(6).w(3).rounded(2).bg(t.accent)).font_semibold())
+@@ -579 +579 @@
+-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
++          .child(div().flex_initial().min_w(SIDE_MIN).truncate().tooltip(w.name).text_size(13.5).text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
+--- a/main.js
++++ b/main.js
+@@ -68 +68 @@
+-      .text_size(11.5).font_medium().text_color(t.dim).child(title);
++      .text_size(15).font_semibold().text_color(t.foreground).child(title);
+@@ -118 +118 @@
+-      .child(this.heading(t, narrow ? "" : "Spaces").mt(1).mx(narrow ? 0 : 8)
++      .child(this.heading(t, narrow ? "" : `Spaces   ${allSpaces.length}`).mt(1).mx(narrow ? 0 : 8)

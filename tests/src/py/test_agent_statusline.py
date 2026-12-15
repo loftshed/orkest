@@ -33,6 +33,33 @@ def bar_with_usage(left, usage, width=200):
     return f"{left:<{width - len(usage)}}{usage}\n"
 
 
+class DesktopBarLaunchTests(unittest.TestCase):
+    def launch(self, *command, native=True):
+        with (
+            mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t8", "HERDR_ENV": ""}),
+            mock.patch.object(tmux.sys.stdin, "isatty", return_value=True),
+            mock.patch.object(tmux.sys.stdout, "isatty", return_value=True),
+            mock.patch.object(tmux.shutil, "which", return_value="/fixture"),
+            mock.patch.object(tmux, "_desktop_bar_active", return_value=native),
+            mock.patch.object(tmux.os, "execvpe", side_effect=SystemExit) as execute,
+            self.assertRaises(SystemExit),
+        ):
+            tmux.main(["--", *command])
+        return execute.call_args.args[1]
+
+    def test_claude_uses_process_only_settings_when_desktop_bar_is_active(self):
+        args = self.launch("claude", "--model", "fixture")
+        self.assertEqual(args[:2], ["claude", "--settings"])
+        self.assertEqual(json.loads(args[2])["statusLine"]["command"], "true")
+        self.assertEqual(args[3:], ["--model", "fixture"])
+        self.assertEqual(self.launch("claude", native=False), ["claude"])
+        custom = ["claude", "--settings", "custom.json"]
+        self.assertEqual(self.launch(*custom), custom)
+
+    def test_desktop_kiro_launch_avoids_the_private_tmux_footer(self):
+        self.assertEqual(self.launch("kiro"), ["kiro-cli", "chat", "--agent-engine", "v3"])
+
+
 class AgentStatuslineTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

@@ -1,19 +1,24 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  agentDirectory,
   attentionInbox,
+  balanceEditor,
   buildSwarmRows,
   buildTelemetrySnapshot,
   cleanTerminalTaskTitle,
+  destination,
   detectNotificationTransitions,
   effectiveStage,
   extractPeersFromChiefStatus,
   formatResetCountdown,
   formatTerminalRows,
+  groupInbox,
   harnessIconSpec,
   harnessLabel,
   isRedundantHarnessBadge,
   martianColorKey,
+  MODES,
   normalizeApiUsage,
   normalizeQuotaAccounts,
   normalizeStatus,
@@ -25,6 +30,77 @@ import {
 } from "../../../adapters/herdr-app/mods/orkest/model.js";
 
 describe("Orkest Herdr Desktop GPUI mod view-model", () => {
+  it("routes legacy views to Agents and Usage", () => {
+    expect(MODES.map((m) => m.label)).toEqual(["Agents", "Usage"]);
+    expect(["swarm", "peers", "chief", "inbox", "quota", "usage"].map(destination)).toEqual([
+      "agents",
+      "agents",
+      "agents",
+      "agents",
+      "usage",
+      "usage",
+    ]);
+  });
+
+  it("keeps current space strict even when folders overlap or no agents match", () => {
+    const args = {
+      space: { id: "s1", folder: "/demo" },
+      terminals: [{ address: "t", status: "working", cwd: "/demo" }],
+      agents: [{ address: "t", space: "s2", space_name: "Two" }],
+      panes: [],
+      rooms: [],
+      peers: [],
+    };
+    expect(agentDirectory(args).rows).toEqual([]);
+    expect(agentDirectory({ ...args, allSpaces: true }).rows).toMatchObject([
+      { terminal: "t", space: "Two" },
+    ]);
+    expect(buildSwarmRows({ spaceId: "missing", terminals: args.terminals })).toEqual([]);
+  });
+
+  it("merges a room, terminal and mailbox session while preserving mailbox-only attention", () => {
+    const args = {
+      space: { id: "s1", folder: "/demo" },
+      terminals: [
+        { address: "t", status: "working", cwd: "/demo", labels: { "orkest.session": "s" } },
+      ],
+      agents: [{ address: "t", space: "s1", status: "idle" }],
+      panes: [{ terminal: "t", tab: "tb" }],
+      rooms: [
+        { id: "r", cwd: "/demo", coordinator: { session: "s", name: "Atlas" } },
+        { id: "old", status: "done" },
+      ],
+      peers: [
+        { session: "s", name: "Atlas" },
+        { session: "p", name: "Luna", status: "waiting", cwd: "/demo" },
+      ],
+    };
+    const { rows, rooms } = agentDirectory(args);
+    expect(rooms.map((room) => room.id)).toEqual(["r"]);
+    expect(rows).toMatchObject([
+      { terminal: "t", hasPane: true, session: "s", status: "idle" },
+      { session: "p", status: "blocked" },
+    ]);
+    expect(attentionInbox(rows, args.agents, {}).waiting.map((item) => item.session)).toEqual([
+      "p",
+    ]);
+    expect(agentDirectory({ ...args, roomId: "r" }).rows).toHaveLength(1);
+  });
+
+  it("keeps keyboard order aligned with attention, active and expanded idle rows", () => {
+    const idle = ["a", "b", "c", "d"].map((id) => ({ id, key: id, status: "idle" }));
+    const working = { id: "w", key: "w", status: "working" };
+    const waiting = { id: "wait", key: "event", status: "blocked" };
+    const snoozed = { id: "later", status: "blocked" };
+    const inbox = { waiting: [waiting], recent: [], snoozed: [snoozed] };
+    const rows = [...idle, working, waiting, snoozed];
+    expect(groupInbox(rows, inbox).visible).toEqual([waiting, working]);
+    expect(groupInbox(rows, inbox, true).visible).toEqual([waiting, working, ...idle]);
+    expect(groupInbox(rows, inbox, false, "b").expanded).toBe(true);
+    expect(groupInbox(idle, { waiting: [], recent: [], snoozed: [] }).visible).toEqual(idle);
+    expect(groupInbox(rows.slice(1), inbox).expanded).toBe(true);
+  });
+
   it("ranks actionable sessions across spaces and scopes snoozes to one event", () => {
     const now = 10_000_000;
     const agents = [
@@ -71,9 +147,61 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
   it("preserves manual balance currencies and distinguishes zero from missing data", () => {
     expect(parseBalanceReading("0")).toBe("USD 0");
     expect(parseBalanceReading("cad 12.40")).toBe("CAD 12.40");
-    expect(parseBalanceReading("$1.25")).toBe("$1.25");
+    expect(parseBalanceReading("$1.25")).toBe("USD 1.25");
     expect(parseBalanceReading("")).toBeNull();
     expect(parseBalanceReading("25%")).toBeNull();
+  });
+
+  it("preserves Claude's orange SVG in quota and live program rows", () => {
+    const claude = { icon: "icons/claude.svg", tint: false };
+    expect(harnessIconSpec("Claude")).toEqual(claude);
+    expect(harnessIconSpec("claude", { ...claude, tint: true })).toEqual(claude);
+    const custom = { icon: "icons/custom.svg", tint: true };
+    expect(harnessIconSpec("claude", custom)).toEqual(custom);
+  });
+
+  it("keeps the confirmed amount and currency through editing and estimates", () => {
+    for (const [stored, currency] of [
+      ["CAD 25.1234", "CAD"],
+      ["USD 25.1234", "USD"],
+      ["$25.1234", "USD"],
+      ["€25.1234", "EUR"],
+      ["£25.1234", "GBP"],
+      ["AUD 25.1234", "AUD"],
+    ]) {
+      const reading = Object.freeze({ amount: stored, date: "2026-12-01" });
+      const editor = balanceEditor(reading);
+      expect(editor).toEqual({ currency, amount: "25.1234" });
+      const confirmed = parseBalanceReading(editor.amount, editor.currency);
+      expect(confirmed).toBe(`${currency} 25.1234`);
+      expect(walletBalance(reading).amount).toBe(confirmed);
+    }
+    expect(parseBalanceReading("0.00", "CAD")).toBe("CAD 0.00");
+    expect(parseBalanceReading("$12.50", "CAD")).toBe("CAD 12.50");
+    expect(parseBalanceReading("12.50 cad")).toBe("CAD 12.50");
+    expect(parseBalanceReading("USD 25 CAD")).toBeNull();
+    const reading = { amount: "CAD 12.50", at: "2026-12-01T12:00:00Z" };
+    const sinceReading = { at: reading.at, amount: 2, unit: "USD" };
+    expect(walletBalance(reading, { sinceReading }).amount).toBe("CAD 12.50");
+    expect(walletBalance(reading, { sinceReading: { ...sinceReading, unit: "CAD" } }).amount).toBe(
+      "CAD 10.50",
+    );
+  });
+
+  it("labels live cash in both balance and compact views without changing credit units", () => {
+    const rows = normalizeQuotaAccounts({
+      sections: [],
+      accounts: [
+        { id: "one", credits: { unit: "CAD", balance: 1250, text: "$1,250.00" } },
+        { id: "two", credits: { unit: "USD", balance: 0.005, text: "<$0.01" } },
+        { id: "three", credits: { balance: 5, text: "5 cr" } },
+      ],
+    });
+    expect(rows.map((row) => [row.creditsText, row.creditsCompact])).toEqual([
+      ["CAD 1,250.00", "CAD 1.3k"],
+      ["USD <0.01", "USD <0.01"],
+      ["5 cr", "5.0cr"],
+    ]);
   });
 
   it("recomputes estimates from confirmed credit and rejects stale or mismatched costs", () => {
@@ -91,7 +219,7 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       { sinceReading: { ...costs, unit: "CAD" } },
       { sinceReading: { ...costs, unavailable: true } },
     ]) {
-      expect(walletBalance(reading, input)).toMatchObject({ status: "Manual", amount: "$25" });
+      expect(walletBalance(reading, input)).toMatchObject({ status: "Manual", amount: "USD 25" });
     }
     expect(walletBalance({ ...reading, at: undefined }, source).status).toBe("Manual");
     expect(walletBalance({ ...reading, at: "2026-12-01T10:00:00Z" }, source).status).toBe("Manual");
@@ -154,13 +282,15 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       exhausted: [{ accountId: "spent", window: "wk" }],
     };
     const rows = normalizeQuotaAccounts(snapshot);
-    expect(normalizeApiUsage(snapshot)).toMatchObject([{ label: "openrouter", amount: "$25.00" }]);
+    expect(normalizeApiUsage(snapshot)).toMatchObject([
+      { label: "openrouter", amount: "USD 25.00" },
+    ]);
     expect(rows.filter((row) => row.isCredits).map((row) => row.creditsText)).toEqual([
       "85 cr",
-      "$0.00",
+      "USD 0.00",
       "10 cr",
     ]);
-    expect(rows.filter((row) => row.isPrepaidApi).map((row) => row.accountId)).toEqual([
+    expect(rows.filter((row) => row.isApiWallet).map((row) => row.accountId)).toEqual([
       "openrouter",
     ]);
     expect(rows.find((row) => row.accountId === "a").otherWindows).toMatchObject([
@@ -331,7 +461,7 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     });
     expect(lines).toEqual(["hi"]);
     expect(normalizeStatus({ app: "antigravity", state: "working" }, "")).toBe("working");
-    expect(harnessIconSpec("claude")).toEqual({ icon: "icons/claude.svg", tint: true });
+
     expect(harnessIconSpec("gemini")).toEqual({ icon: "icons/antigravity.svg", tint: false });
     expect(isRedundantHarnessBadge("Codex", "Codex")).toBe(true);
     expect(isRedundantHarnessBadge("Antigravity", "Agy")).toBe(true);
@@ -467,8 +597,8 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       label: "OpenCode · OpenRouter",
       shortCode: "OR",
       isCredits: true,
-      creditsText: "$49.79",
-      creditsCompact: "$49.79",
+      creditsText: "USD 49.79",
+      creditsCompact: "USD 49.79",
     });
 
     const peers = extractPeersFromChiefStatus({
@@ -542,7 +672,7 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     expect(telemetry.quotaByHarness.opencode).toMatchObject({
       short: "OR",
       isCredits: true,
-      creditsCompact: "$49.79",
+      creditsCompact: "USD 49.79",
     });
     expect(telemetry.quotaByHarness.kiro).toMatchObject({
       short: "KI",
@@ -552,7 +682,7 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     expect(telemetry.fuelStrip[3]).toMatchObject({
       short: "OR",
       isCredits: true,
-      creditsText: "$49.79",
+      creditsText: "USD 49.79",
     });
     expect(telemetry.fuelStrip[4]).toMatchObject({
       short: "KI",

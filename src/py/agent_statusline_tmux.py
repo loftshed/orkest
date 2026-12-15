@@ -1459,6 +1459,22 @@ def _resolve_label_harness(cmd: str) -> str | None:
     return None
 
 
+def _desktop_bar_active() -> bool:
+    """Use the same layout and terminal check as the status providers."""
+    try:
+        result = subprocess.run(
+            [str(runtime_paths.ork_fast_bin()), "desktop-bar"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def main(arguments: list[str]) -> int:
     if not arguments or arguments == ["--help"]:
         print("Usage: ork label -- codex|claude|agy|gemini|opencode|kiro|<account-alias> [arguments]")
@@ -1646,7 +1662,15 @@ def main(arguments: list[str]) -> int:
         if room and not explicit_room:
             restore_view = _saved_swarm_open(mailbox.root(), room, dict(os.environ))
         # Inside Herdr Core / Herdr Desktop, exec directly in the hc pane (no nested private tmux).
-        if hc_active and (harness != "kiro" or room):
+        native_bar = hc_active and harness in {"claude", "kiro"} and _desktop_bar_active()
+        if hc_active and (harness != "kiro" or room or native_bar):
+            if (
+                native_bar
+                and harness == "claude"
+                and not any(arg == "--settings" or arg.startswith("--settings=") for arg in command[1:])
+            ):
+                # Only this invocation. Preserve the user's status provider elsewhere.
+                command = [command[0], "--settings", '{"statusLine":{"type":"command","command":"true"}}', *command[1:]]
             environment = dict(os.environ)
             environment.pop("TMUX", None)
             environment.pop("TMUX_PANE", None)

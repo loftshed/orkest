@@ -1,6 +1,6 @@
 {
   "name": "Orkest",
-  "about": "Orkest swarm coordinator, Chief overview, live peers, and quota monitor",
+  "about": "Agent attention, missions, mailbox and usage",
   "place": "none",
   "focusable": true,
   "overlay": {
@@ -9,22 +9,22 @@
   },
   "palette": [
     {
-      "title": "Orkest: Open Swarm Panel",
+      "title": "Orkest: Open Agents Panel",
       "command": "pane.split",
       "args": {
         "direction": "right",
         "mod": "orkest",
         "props": {
-          "mode": "swarm"
+          "mode": "agents"
         }
       },
       "words": "swarm horde agents room coordinator"
     },
     {
-      "title": "Orkest: Chief Overview Tab",
+      "title": "Orkest: New mission",
       "command": "tab.new",
       "args": {
-        "name": "Orkest Chief",
+        "name": "Orkest Agents",
         "mod": "orkest",
         "props": {
           "mode": "chief"
@@ -41,13 +41,13 @@
       "words": "peers mailbox overlay desk window"
     },
     {
-      "title": "Orkest: Quota Monitor",
+      "title": "Orkest: Usage",
       "command": "pane.split",
       "args": {
         "direction": "right",
         "mod": "orkest",
         "props": {
-          "mode": "quota"
+          "mode": "usage"
         }
       },
       "words": "quota monitor usage limits"

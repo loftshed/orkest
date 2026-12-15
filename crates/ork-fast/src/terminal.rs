@@ -1520,19 +1520,33 @@ fn bind_hc(
         .unwrap_or("")
         .trim()
         .to_string();
-    let (model_str, _, _) = extract_model_and_effort(Some(peer), Some(payload));
+    let (model_str, effort_str, _) = extract_model_and_effort(Some(peer), Some(payload));
+    let selection = peer.get("agySelection").filter(|_| harness_str == "gemini");
+    let selected = |key: &str| {
+        selection
+            .and_then(|v| v[key].as_str())
+            .filter(|v| !v.is_empty())
+    };
+    let model_str = bounded(selected("model").unwrap_or(&model_str), 120);
+    let effort_str = bounded(selected("effort").unwrap_or(&effort_str), 24);
+    let planner = bounded(selected("planner").unwrap_or_default(), 120);
+    let executor = bounded(selected("executor").unwrap_or_default(), 120);
+    let goal_str = progress
+        .as_ref()
+        .map(|p| bounded(&p.goal, 160))
+        .unwrap_or_default();
     let stage_str = progress
         .as_ref()
         .map(|p| bounded(&p.stage, 40))
         .unwrap_or_default();
     let task_str = progress
         .as_ref()
-        .map(|p| bounded(&p.task, 80))
+        .map(|p| bounded(&p.task, 160))
         .unwrap_or_default();
     let role_str = bounded(&structural_role, 32);
 
     let sync_key = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{goal_str}|{effort_str}|{planner}|{executor}",
         ctx.terminal_id,
         ctx.socket,
         agent_name,
@@ -1587,6 +1601,10 @@ fn bind_hc(
             &format!("orkest.agent={agent_name}"),
             &format!("orkest.harness={harness_str}"),
             &format!("orkest.model={model_str}"),
+            &format!("orkest.effort={effort_str}"),
+            &format!("orkest.planner={planner}"),
+            &format!("orkest.executor={executor}"),
+            &format!("orkest.goal={goal_str}"),
             &format!("orkest.role={role_str}"),
             &format!("orkest.stage={stage_str}"),
             &format!("orkest.task={task_str}"),
@@ -2182,7 +2200,7 @@ mod tests {
             &base,
             "hc-session-1".to_string(),
             Some("claude"),
-            &json!({"model": "sonnet-4"}),
+            &json!({"model": "sonnet-4", "effort": "high"}),
             false,
         ));
         let stored = mailbox_records::read_peer(&base, "hc-session-1").unwrap();
@@ -2204,12 +2222,16 @@ mod tests {
         assert!(logged.contains("orkest.harness=claude"), "{logged}");
         assert!(logged.contains("orkest.model=sonnet-4"), "{logged}");
 
+        assert!(logged.contains("orkest.effort=high"), "{logged}");
+        assert!(logged.contains("orkest.goal="), "{logged}");
+        assert!(logged.contains("orkest.executor="), "{logged}");
+
         // Second bind with identical state should not re-spawn `hc label`.
         assert!(bind_terminal(
             &base,
             "hc-session-1".to_string(),
             Some("claude"),
-            &json!({"model": "sonnet-4"}),
+            &json!({"model": "sonnet-4", "effort": "high"}),
             false,
         ));
         assert_eq!(

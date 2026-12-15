@@ -1,11 +1,12 @@
 // Orkest native GPUI mod for Herdr Desktop (`herdr-app`).
-// Modes: Inbox | Swarm | Chief | Peers | Quota. Uses 100% semantic `theme()` tokens and native GPUI components.
+// Agents and Usage share a single dock or floating view.
 /* eslint-disable unicorn/max-nested-calls -- GPUI fluent element trees compose nested .child(...) calls. */
 
 import { Button, h_flex, Input, InputState, Tab, Tabs, v_flex } from "gpui-base";
 import { div, image, svg, View } from "gpui-kit";
 import {
   agents,
+  appHome,
   checking,
   closeOverlay,
   exec,
@@ -17,6 +18,7 @@ import {
   openOverlay,
   panes,
   props,
+  readTextFile,
   run,
   setBadge,
   setShared,
@@ -28,25 +30,24 @@ import {
 } from "herdr";
 
 import {
+  agentDirectory,
   attentionInbox,
-  botIconForStatus,
-  buildSwarmRows,
+  balanceEditor,
   buildTelemetrySnapshot,
   cleanText,
+  destination,
   detectNotificationTransitions,
   extractPeersFromChiefStatus,
   formatRelativeAge,
   formatResetCountdown,
   formatTerminalRows,
+  groupInbox,
   harnessIconSpec,
-  isRedundantHarnessBadge,
-  martianColorKey,
+  latestBalance,
   MODES,
   normalizeApiUsage,
   normalizeQuotaAccounts,
-  parseAgentIdentity,
   parseBalanceReading,
-  shortMartianName,
   statusLabel,
   summarizeCounts,
   walletBalance,
@@ -84,11 +85,16 @@ export default class OrkestMod extends View {
   init(initialProps, cx) {
     const startProps = initialProps || props() || {};
     this.isBare = startProps.bare === true;
-    this.mode = startProps.room ? "swarm" : "inbox";
-    if (MODES.some((m) => m.id === startProps.mode)) this.mode = startProps.mode;
+    this.mode = destination(startProps.mode);
+    this.allSpaces = Boolean(
+      startProps.allSpaces || startProps.room || startProps.mode === "peers",
+    );
+    this.showMission = startProps.mode === "chief";
+    this.mailOnly = false;
     this.inboxKey = "";
     this.showSnoozed = false;
-    this.inboxInput = InputState.new({ placeholder: "Steer this agent…" });
+    this.idleExpanded = null;
+    this.inboxInput = InputState.new({ placeholder: "Message…" });
     this.inboxInput.on("submit", (_event, eventCx) => this.sendSteerMessage(eventCx));
     this.requestedRoom = typeof startProps.room === "string" ? startProps.room.trim() : "";
     this.overlayId = typeof startProps.overlay === "string" ? startProps.overlay : "";
@@ -98,28 +104,23 @@ export default class OrkestMod extends View {
         : `${home()}/.cache/orchestrate/mailbox-v1`;
 
     this.focusHandle = cx.focus_handle();
-    this.steerInput = InputState.new({ placeholder: "Message or steer selected agent…" });
     this.missionInput = InputState.new({ placeholder: "New mission goal for Chief…" });
-    this.peerInput = InputState.new({ placeholder: "Send mailbox message to selected peer…" });
 
+    this.externalBalances = new Map();
     this.editingWallet = null;
-    this.balanceInput = InputState.new({ placeholder: "USD 25.00" });
+    this.balanceCurrency = "USD";
+    this.balanceInput = InputState.new({ placeholder: "0.00" });
     this.balanceInput.on("submit", (_event, eventCx) => this.saveBalance(eventCx));
 
     this.rooms = [];
-    this.activeRoomId = this.requestedRoom;
-    this.isRoomManuallyPinned = Boolean(this.requestedRoom);
     this.lastSpaceId = "";
     this.chiefStatus = null;
     this.peers = [];
     this.quotaAccounts = [];
     this.apiUsage = [];
     this.apiSpending = [];
-    this.showUsageStats = false;
     this.quotaFetchedAtMs = 0;
     this.quotaUpdatedAt = "";
-    this.selectedId = "";
-    this.selectedPeerSession = "";
     this.showScreen = false;
     this.screenLines = [];
     this.screenTerminal = "";
@@ -132,17 +133,10 @@ export default class OrkestMod extends View {
     this.lastStatusMap = new Map();
     this.lastBadge = null;
     this.lastTelemetryJson = "";
-    this.fuelStrip = [];
     this.wasWindowVisible = herdrWindow()?.visible !== false;
     this.isDisposed = false;
     this.pollTimer = null;
 
-    this.steerInput.on("submit", (_ev, eventCx) => {
-      this.sendSteerMessage(eventCx);
-    });
-    this.peerInput.on("submit", (_ev, eventCx) => {
-      this.sendPeerMessage(eventCx);
-    });
     this.missionInput.on("submit", (_ev, eventCx) => {
       this.spawnMission(eventCx);
     });
@@ -168,9 +162,7 @@ export default class OrkestMod extends View {
     this.pollTimer?.cancel?.();
     this.pollTimer = null;
     this.inboxInput?.release?.();
-    this.steerInput?.release?.();
     this.missionInput?.release?.();
-    this.peerInput?.release?.();
     this.balanceInput?.release?.();
     this.focusHandle?.release?.();
   }
@@ -181,14 +173,14 @@ export default class OrkestMod extends View {
         this.focusHandle?.focus?.();
         return;
       }
+      case "agents":
       case "inbox":
       case "swarm":
       case "chief":
       case "peers":
       case "usage":
       case "quota": {
-        this.showUsageStats = command === "usage";
-        this.mode = this.showUsageStats ? "quota" : command;
+        this.navigate(command);
         this.focusHandle?.focus?.();
         asyncCx.notify();
         await this.refreshAll(asyncCx);
@@ -239,7 +231,6 @@ export default class OrkestMod extends View {
 
   publishTelemetry() {
     const snapshot = buildTelemetrySnapshot(this.chiefStatus, this.quotaAccounts);
-    this.fuelStrip = snapshot.fuelStrip || [];
     const serialized = JSON.stringify(snapshot);
     if (serialized === this.lastTelemetryJson) return;
     this.lastTelemetryJson = serialized;
@@ -251,11 +242,13 @@ export default class OrkestMod extends View {
     this.isRefreshing = true;
     cx.notify();
     try {
+      await this.refreshBalances();
+      if (this.isDisposed) return;
       const now = Date.now();
       const shouldFetchQuota =
         forceQuota ||
-        this.quotaAccounts.length === 0 ||
-        now - this.quotaFetchedAtMs >= QUOTA_TTL_MS;
+        (this.mode === "usage" &&
+          (this.quotaFetchedAtMs === 0 || now - this.quotaFetchedAtMs >= QUOTA_TTL_MS));
 
       const chiefData = await this.runOrkJson(["chief", "status", "--no-quota", "--json"]);
       if (chiefData && typeof chiefData === "object") {
@@ -263,11 +256,6 @@ export default class OrkestMod extends View {
         const list = Array.isArray(chiefData.rooms) ? chiefData.rooms : [];
         this.rooms = list;
         this.peers = extractPeersFromChiefStatus(chiefData);
-        if (this.requestedRoom && list.some((r) => r.id === this.requestedRoom)) {
-          this.activeRoomId = this.requestedRoom;
-        } else if (!this.activeRoomId || list.every((r) => r.id !== this.activeRoomId)) {
-          this.activeRoomId = list[0]?.id || "";
-        }
       }
 
       if (!checking() && chiefData) {
@@ -280,7 +268,7 @@ export default class OrkestMod extends View {
           try {
             const args = ["quota", "--json"];
             for (const wallet of API_WALLETS) {
-              const reading = parseJsonSafe(localStorage.getItem(`orkest.balance.${wallet.id}`));
+              const reading = this.walletReading(wallet.id);
               if (Number.isFinite(Date.parse(reading?.at))) {
                 args.push(`--${wallet.id}-since`, reading.at);
               }
@@ -288,6 +276,7 @@ export default class OrkestMod extends View {
             if (forceQuota) args.push("--refresh");
             const quotaData = await this.runOrkJson(args, 45_000);
             this.apiSpending = Array.isArray(quotaData?.apiSpending) ? quotaData.apiSpending : [];
+            this.quotaFailed = !quotaData;
             if (!quotaData && !this.isDisposed) {
               this.setBanner("Quota refresh failed. Check ork quota.", "blocked");
             }
@@ -306,7 +295,7 @@ export default class OrkestMod extends View {
         });
       }
 
-      const rows = this.currentSwarmRows();
+      const { rows } = this.directory(true);
       const { nextMap, notifications } = detectNotificationTransitions(this.lastStatusMap, rows);
       this.lastStatusMap = nextMap;
       // Herdr already posts lifecycle notifications for native agents.
@@ -334,7 +323,7 @@ export default class OrkestMod extends View {
         setBadge(nextBadge);
       }
 
-      if (this.showScreen) {
+      if (this.mode === "agents" && this.showScreen) {
         await this.refreshSelectedScreen(cx);
       }
     } finally {
@@ -348,55 +337,46 @@ export default class OrkestMod extends View {
     return Array.isArray(list) ? list.find((s) => s.active) || null : null;
   }
 
-  activeRoom() {
-    const space = this.activeSpace();
-    if (space && space.id !== this.lastSpaceId) {
-      if (this.lastSpaceId) this.isRoomManuallyPinned = false;
-      this.lastSpaceId = space.id;
-    }
-    if (this.isRoomManuallyPinned && this.activeRoomId) {
-      const pinned = this.rooms.find((r) => r.id === this.activeRoomId);
-      if (pinned) return pinned;
-    }
-    const spaceFolder = cleanText(space?.folder || "", 300).replace(/\/+$/u, "");
-    if (spaceFolder) {
-      const matching = this.rooms.find((r) => {
-        const roomCwd = cleanText(r?.cwd || "", 300).replace(/\/+$/u, "");
-        return (
-          roomCwd &&
-          (roomCwd === spaceFolder ||
-            roomCwd.startsWith(`${spaceFolder}/`) ||
-            spaceFolder.startsWith(`${roomCwd}/`))
-        );
-      });
-      if (matching) {
-        this.activeRoomId = matching.id;
-        return matching;
-      }
-      // Active space has no Orkest room of its own: show its live Herdr agents without borrowing another repo's room banner.
-      return null;
-    }
-    return this.rooms.find((r) => r.id === this.activeRoomId) || this.rooms[0] || null;
+  selectAgent(item) {
+    this.inboxKey = item?.key || "";
+    this.inboxInput.set_value("");
+    this.mailOnly = false;
+    this.showScreen = false;
+    this.screenLines = [];
+    this.screenTerminal = "";
   }
 
-  currentSwarmRows() {
+  navigate(command) {
+    this.mode = destination(command);
+    this.showMission = command === "chief";
+    if (!["peers", "swarm", "inbox"].includes(command)) {
+      return;
+    }
+
+    this.allSpaces = command !== "swarm";
+    this.requestedRoom = "";
+    this.selectAgent(null);
+  }
+
+  directory(isGlobal = false) {
     const space = this.activeSpace();
-    const spaceTabs = Array.isArray(space?.tabs) ? space.tabs.map((tab) => tab.id) : [];
-    return buildSwarmRows({
-      room: this.activeRoom(),
-      spaceId: space?.id || "",
-      spaceFolder: space?.folder || "",
-      spaceTabIds: spaceTabs,
+    if (!isGlobal && space?.id !== this.lastSpaceId) {
+      if (this.lastSpaceId && !this.allSpaces) {
+        this.requestedRoom = "";
+        this.selectAgent(null);
+      }
+      this.lastSpaceId = space?.id;
+    }
+    return agentDirectory({
+      space,
+      allSpaces: isGlobal || this.allSpaces,
+      roomId: isGlobal ? "" : this.requestedRoom,
       terminals: terminals(),
       panes: panes(),
+      agents: agents(),
+      rooms: this.rooms,
       peers: this.peers,
-      quotaAccounts: this.quotaAccounts,
     });
-  }
-
-  selectedRow(rows) {
-    if (rows.length === 0) return null;
-    return rows.find((row) => row.id === this.selectedId) || rows[0];
   }
 
   focusSession(terminal) {
@@ -428,17 +408,15 @@ export default class OrkestMod extends View {
       height: 640,
       props: {
         mode: this.mode,
-        room: this.activeRoomId,
+        room: this.requestedRoom,
+        allSpaces: this.allSpaces,
         mailboxRoot: this.mailboxRoot,
       },
     });
   }
 
   async refreshSelectedScreen(cx) {
-    const row =
-      this.mode === "inbox"
-        ? this.inboxSelection(this.inbox())
-        : this.selectedRow(this.currentSwarmRows());
+    const row = this.inboxSelection(this.inbox());
     if (!row?.terminal) {
       this.screenLines = [];
       return;
@@ -464,73 +442,34 @@ export default class OrkestMod extends View {
   }
 
   sendSteerMessage(cx) {
-    const isInbox = this.mode === "inbox";
-    const input = isInbox ? this.inboxInput : this.steerInput;
+    const row = this.inboxSelection(this.inbox());
+    const input = this.inboxInput;
     const text = cleanText(input.value(), 2000);
-    if (!text || this.isSending) return;
-    const row = isInbox
-      ? this.inboxSelection(this.inbox())
-      : this.selectedRow(this.currentSwarmRows());
-    if (!row) return;
+    if (!row || !text || this.isSending) return;
+    const mailbox = this.mailOnly || !row.terminal;
+    if (mailbox && !row.session) return;
     this.isSending = true;
-    if (!isInbox) input.set_value("");
     cx.notify();
     cx.spawn(async (asyncCx) => {
       try {
-        if (row.terminal) {
+        let queued = mailbox;
+        if (!queued) {
           const res = await hc(["send", "--if", "idle", row.terminal, text, "--json"]);
-          if (res.code === 0) {
-            this.setBanner(`Sent to ${row.shortName}`, "done");
-          } else {
-            if (isInbox && !row.session) {
-              this.setBanner("Agent busy. Open the session to respond.", "blocked");
-              return;
-            }
-            const target = row.session || row.fullName;
-            const delivery = await this.execOrk(["chief", "send", "--to", target, text], 8000);
-            if (delivery.code !== 0) throw new Error("Mailbox delivery failed");
-            this.setBanner(`Queued for ${row.shortName}`, "info");
-          }
-          if (isInbox && this.inboxKey === row.key && cleanText(input.value(), 2000) === text) {
-            input.set_value("");
-          }
-        } else if (row.session || row.fullName) {
-          const target = row.session || row.fullName;
-          const res = await this.execOrk(["chief", "send", "--to", target, text], 8000);
-          this.setBanner(
-            res.code === 0 ? `Delivered to ${row.shortName}` : `Couldn't send to ${row.shortName}`,
-            res.code === 0 ? "done" : "blocked",
-          );
+          queued = res.code !== 0;
         }
+        if (queued) {
+          if (!row.session) {
+            this.setBanner("Agent busy. Open the session to respond.", "blocked");
+            return;
+          }
+          const res = await this.execOrk(["chief", "send", "--to", row.session, text], 8000);
+          if (res.code !== 0) throw new Error("Mailbox delivery failed");
+        }
+        this.setBanner(queued ? `Queued for ${row.shortName}` : `Sent to ${row.shortName}`, "done");
+        if (this.inboxKey === row.key && cleanText(input.value(), 2000) === text)
+          input.set_value("");
       } catch {
         this.setBanner(`Couldn't reach ${row.shortName}`, "blocked");
-      } finally {
-        this.isSending = false;
-        asyncCx.notify();
-      }
-    });
-  }
-
-  sendPeerMessage(cx) {
-    const text = cleanText(this.peerInput.value(), 2000);
-    const peer =
-      this.peers.find((p) => p.session === this.selectedPeerSession) || this.peers[0] || null;
-    if (!text || !peer?.name || this.isSending) return;
-    this.isSending = true;
-    this.peerInput.set_value("");
-    cx.notify();
-    cx.spawn(async (asyncCx) => {
-      try {
-        const target = peer.session || peer.name;
-        const res = await this.execOrk(["chief", "send", "--to", target, text], 8000);
-        this.setBanner(
-          res.code === 0
-            ? `Sent to ${shortMartianName(peer.name)}`
-            : `Couldn't message ${shortMartianName(peer.name)}`,
-          res.code === 0 ? "done" : "blocked",
-        );
-      } catch {
-        this.setBanner("Couldn't send peer message", "blocked");
       } finally {
         this.isSending = false;
         asyncCx.notify();
@@ -569,41 +508,25 @@ export default class OrkestMod extends View {
 
   handleKeyDown(event, cx) {
     const key = event?.key || "";
-    if (key === "5") {
-      this.mode = "inbox";
-      cx.notify();
-      return;
-    }
-    if (key === "1") {
-      this.mode = "swarm";
-      cx.notify();
-      return;
-    }
-    if (key === "2") {
-      this.mode = "chief";
-      cx.notify();
-      return;
-    }
-    if (key === "3") {
-      this.mode = "peers";
-      cx.notify();
-      return;
-    }
-    if (key === "4") {
-      this.showUsageStats = false;
-      this.mode = "quota";
+    const shortcut = { 1: "agents", 2: "chief", 3: "peers", 4: "usage", 5: "inbox" }[key];
+    if (shortcut) {
+      this.navigate(shortcut);
+      if (shortcut === "usage")
+        cx.spawn(async (asyncCx) => {
+          await this.refreshAll(asyncCx);
+        });
       cx.notify();
       return;
     }
     if (key === "r") {
       cx.spawn(async (asyncCx) => {
-        await this.refreshAll(asyncCx, { forceQuota: this.mode === "quota" });
+        await this.refreshAll(asyncCx, { forceQuota: this.mode === "usage" });
       });
       return;
     }
     if (key === "escape") {
-      if (this.showUsageStats) {
-        this.showUsageStats = false;
+      if (this.showMission) {
+        this.showMission = false;
         cx.notify();
       } else if (this.showScreen) {
         this.showScreen = false;
@@ -613,23 +536,22 @@ export default class OrkestMod extends View {
       }
       return;
     }
-    if (this.mode !== "swarm") return;
-    const rows = this.currentSwarmRows();
+    if (this.mode !== "agents") return;
+    const rows = this.inbox().visible;
     if (rows.length === 0) return;
-    const currentIdx = Math.max(
-      0,
-      rows.findIndex((r) => r.id === this.selectedId),
-    );
+    const currentIdx = rows.findIndex((r) => r.key === this.inboxKey);
     switch (key) {
       case "down":
       case "j": {
-        this.selectedId = rows[(currentIdx + 1) % rows.length].id;
+        this.selectAgent(rows[(currentIdx + 1) % rows.length]);
         cx.notify();
         break;
       }
       case "up":
       case "k": {
-        this.selectedId = rows[(currentIdx - 1 + rows.length) % rows.length].id;
+        this.selectAgent(
+          rows[(currentIdx === -1 ? rows.length - 1 : currentIdx - 1 + rows.length) % rows.length],
+        );
         cx.notify();
         break;
       }
@@ -667,105 +589,6 @@ export default class OrkestMod extends View {
       : image(iconPath).size(size).flex_none();
   }
 
-  renderStatusIndicator(status, t) {
-    switch (status) {
-      case "working": {
-        return svg("mods/workspace-chrome/spinner.svg")
-          .size(12)
-          .flex_none()
-          .text_color(t.working)
-          .spin(900);
-      }
-      case "blocked": {
-        return div()
-          .flex_none()
-          .px("6px")
-          .h(18)
-          .flex()
-          .items_center()
-          .rounded(5)
-          .bg(`${t.blocked}26`)
-          .text_size(10.5)
-          .font_semibold()
-          .text_color(t.blocked)
-          .child("Needs you");
-      }
-      case "done": {
-        return div().size(7).flex_none().rounded_full().bg(t.done);
-      }
-      default: {
-        return div().size(7).flex_none().rounded_full().bg(t.idle);
-      }
-    }
-  }
-
-  renderEffortPips(level, label, isEmphasized, t) {
-    if (!level) return div();
-    const heights = [4, 6, 8, 10];
-    const litColor = isEmphasized ? t.muted : t.dim;
-    return h_flex()
-      .items_end()
-      .gap(1.5)
-      .h(11)
-      .when(Boolean(label), (el) => el.tooltip(`Effort: ${label}`))
-      .children(
-        heights.map((barH, idx) =>
-          div()
-            .w(2)
-            .h(barH)
-            .rounded(1)
-            .bg(idx < level ? litColor : `${t.muted}28`),
-        ),
-      );
-  }
-
-  renderStageBadge(stage, status, t) {
-    const isWorking =
-      status === "working" || ["working", "testing", "review", "planning"].includes(stage);
-    const isBlocked = status === "blocked" || stage === "blocked";
-    const isDone =
-      !isWorking && !isBlocked && (status === "done" || ["complete", "done"].includes(stage));
-
-    if (isBlocked) {
-      return div()
-        .flex_none()
-        .px("6px")
-        .h(18)
-        .flex()
-        .items_center()
-        .rounded(5)
-        .bg(`${t.blocked}26`)
-        .text_size(10.5)
-        .font_semibold()
-        .text_color(t.blocked)
-        .child("Needs you");
-    }
-
-    if (isWorking) {
-      const label = stage && stage !== "working" ? stage : "";
-      return h_flex()
-        .flex_none()
-        .items_center()
-        .gap("5px")
-        .when(Boolean(label), (el) =>
-          el.child(div().text_size(10.5).text_color(t.dim).child(label)),
-        )
-        .child(
-          svg("mods/workspace-chrome/spinner.svg")
-            .size(11)
-            .flex_none()
-            .text_color(t.working)
-            .spin(900),
-        );
-    }
-
-    return div()
-      .size(6)
-      .flex_none()
-      .rounded_full()
-      .bg(isDone ? t.done : `${t.muted}45`);
-  }
-
   monoFontFamily() {
     const raw = settings()?.font_family;
     return typeof raw === "string" && raw.trim() ? raw.trim() : "";
@@ -782,131 +605,6 @@ export default class OrkestMod extends View {
     return quiet ? `${t.foreground}62` : `${t.accent}cc`;
   }
 
-  renderFuelStrip(t) {
-    if (!Array.isArray(this.fuelStrip) || this.fuelStrip.length === 0) return div();
-    const mono = this.monoFontFamily();
-
-    return h_flex()
-      .w_full()
-      .px("10px")
-      .pb("8px")
-      .pt("1px")
-      .gap("4px")
-      .items_stretch()
-      .flex_wrap()
-      .children(
-        this.fuelStrip.map((fuel) => {
-          const isLow = !fuel.isCredits && typeof fuel.pct === "number" && fuel.pct <= 15;
-          const isMid =
-            !fuel.isCredits && typeof fuel.pct === "number" && fuel.pct > 15 && fuel.pct <= 30;
-          let valueText = "—";
-          if (fuel.isCredits) valueText = fuel.creditsText || "—";
-          else if (typeof fuel.pct === "number") valueText = `${fuel.pct}%`;
-
-          let valueColor = t.muted;
-          if (isLow) valueColor = t.blocked;
-          else if (isMid) valueColor = t.working;
-
-          const tipParts = [fuel.label || fuel.short];
-          if (fuel.stale) {
-            tipParts.push(fuel.stale);
-            valueText = "Stale";
-            valueColor = t.accent;
-          }
-          if (fuel.isCredits) {
-            tipParts.push(`${fuel.fullCredits || fuel.creditsText} credit balance`);
-          } else if (typeof fuel.pct === "number") {
-            tipParts.push(`${fuel.windowLabel} · ${fuel.pct}% left`);
-            if (typeof fuel.surplusPts === "number") {
-              const sign = fuel.surplusPts >= 0 ? "+" : "";
-              tipParts.push(`${sign}${fuel.surplusPts} vs pace`);
-            }
-            if (fuel.reset) tipParts.push(`resets ${fuel.reset}`);
-          }
-
-          const pct = typeof fuel.pct === "number" ? Math.max(0, Math.min(100, fuel.pct)) : 0;
-          const barColor = this.quotaBarColor(pct, true, t, { quiet: true });
-          const hasPace = !fuel.stale && !fuel.isCredits && typeof fuel.pacePct === "number";
-
-          return Button.new(`fuel-${fuel.id || fuel.short}`)
-            .flex_1()
-            .flex_basis(80)
-            .min_w(72)
-            .px("4px")
-            .py("4px")
-            .gap("4px")
-            .flex()
-            .flex_col()
-            .rounded(5)
-            .tooltip(tipParts.join(" · "))
-            .hover((s) => s.bg(t.hover))
-            .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-            .on_click((_ev, cx) => {
-              cx.stop_propagation();
-              this.mode = "quota";
-              cx.notify();
-            })
-            .child(
-              h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap("2px")
-                .child(
-                  div()
-                    .text_size(9.5)
-                    .text_color(t.dim)
-                    .truncate()
-                    .when(Boolean(mono), (el) => el.font_family(mono))
-                    .child(fuel.short),
-                )
-                .child(
-                  div()
-                    .text_size(9.5)
-                    .font_medium()
-                    .text_color(valueColor)
-                    .whitespace_nowrap()
-                    .when(Boolean(mono), (el) => el.font_family(mono))
-                    .child(valueText),
-                ),
-            )
-            .child(
-              fuel.isCredits || fuel.stale
-                ? h_flex()
-                    .w_full()
-                    .h(4)
-                    .items_center()
-                    .gap(2)
-                    .child(div().flex_1().h(1).bg(`${t.foreground}24`))
-                    .child(div().flex_1().h(1).bg(`${t.foreground}24`))
-                    .child(div().flex_1().h(1).bg(`${t.foreground}24`))
-                : div()
-                    .relative()
-                    .w_full()
-                    .h(4)
-                    .rounded(2)
-                    .bg(`${t.foreground}14`)
-                    .child(div().h_full().w(`${pct}%`).rounded(2).bg(barColor))
-                    .child(
-                      div().absolute().top(0).left("50%").w(1).h_full().bg(`${t.background}58`),
-                    )
-                    .when(hasPace, (el) =>
-                      el.child(
-                        div()
-                          .absolute()
-                          .top(-1)
-                          .left(`${Math.max(2, Math.min(98, fuel.pacePct))}%`)
-                          .w(1.5)
-                          .h(6)
-                          .rounded(1)
-                          .bg(`${t.foreground}88`),
-                      ),
-                    ),
-            );
-        }),
-      );
-  }
-
   renderQuietButton(id, childContent, t, onClick, { primary = false, disabled = false } = {}) {
     return Button.new(id)
       .disabled(disabled)
@@ -918,12 +616,12 @@ export default class OrkestMod extends View {
       .py("4px")
       .rounded(6)
       .border_1()
-      .border_color(primary ? t.solid : t.border)
-      .bg(primary ? t.solid : t.raised)
-      .text_color(primary ? t.solid_foreground : t.foreground)
+      .border_color(primary ? t.accent : t.border)
+      .bg(primary ? t.selected : t.raised)
+      .text_color(t.foreground)
       .text_xs()
       .font_weight(primary ? 600 : 500)
-      .hover((el) => el.bg(primary ? t.accent : t.hover))
+      .hover((el) => el.bg(t.hover))
       .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
       .on_click((ev, cx) => {
         cx.stop_propagation();
@@ -933,9 +631,12 @@ export default class OrkestMod extends View {
   }
 
   renderHeader(t, counts) {
-    const activity = counts.working > 0 ? `${counts.working} active` : "Quiet";
-    const context = this.mode === "inbox" ? "All spaces" : activity;
-    const checked = this.quotaUpdatedAt ? `Checked ${this.quotaUpdatedAt}` : "Checking…";
+    const context =
+      counts.working > 0
+        ? `${counts.working} active`
+        : `${counts.total} agent${counts.total === 1 ? "" : "s"}`;
+    const fallback = this.isFetchingQuota || this.isRefreshing ? "Checking…" : "No reading";
+    const checked = this.quotaUpdatedAt ? `Checked ${this.quotaUpdatedAt}` : fallback;
     const refreshChild =
       this.isRefreshing || this.isFetchingQuota
         ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.muted).spin(900)
@@ -962,13 +663,13 @@ export default class OrkestMod extends View {
               .child(this.renderEmblem(t))
               .child(
                 div()
-                  .text_size(this.isBare ? 12.5 : 13.5)
-                  .font_weight(this.isBare ? 500 : 600)
+                  .text_size(this.isBare ? 15 : 16)
+                  .font_semibold()
                   .text_color(t.foreground)
                   .child("Orkest"),
               )
               .child(
-                counts.blocked > 0 && this.mode !== "quota"
+                counts.blocked > 0 && this.mode !== "usage"
                   ? div()
                       .flex_none()
                       .px("6px")
@@ -984,7 +685,7 @@ export default class OrkestMod extends View {
                   : div()
                       .text_xs()
                       .text_color(t.dim)
-                      .child(this.mode === "quota" ? checked : context),
+                      .child(this.mode === "usage" ? checked : context),
               ),
           )
           .child(
@@ -994,7 +695,7 @@ export default class OrkestMod extends View {
               .child(
                 this.renderQuietButton("ork-refresh", refreshChild, t, (_e, cx) => {
                   cx.spawn(async (asyncCx) => {
-                    await this.refreshAll(asyncCx, { forceQuota: this.mode === "quota" });
+                    await this.refreshAll(asyncCx, { forceQuota: this.mode === "usage" });
                   });
                 }),
               )
@@ -1013,18 +714,13 @@ export default class OrkestMod extends View {
         div()
           .w_full()
           .px(this.isBare ? "10px" : "12px")
-          .pb("8px")
+          .pb(0)
           .pt(this.isBare ? "2px" : "0px")
           .child(
             Tabs.new("orkest-modes")
               .h_flex()
               .w_full()
-              .gap("2px")
-              .p("2px")
-              .rounded(7)
-              .bg(t.input)
-              .border_1()
-              .border_color(t.border)
+              .gap(6)
               .children(
                 MODES.map((mode) => {
                   const isSelected = this.mode === mode.id;
@@ -1034,22 +730,21 @@ export default class OrkestMod extends View {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .py("4px")
-                    .px("3px")
-                    .rounded(5)
-                    .bg(isSelected ? t.selected : t.canvas)
-                    .text_color(isSelected ? t.foreground : t.muted)
-                    .text_xs()
+                    .py("5px")
+                    .px("1px")
+                    .border_b(2)
+                    .border_color(isSelected ? t.accent : t.chrome)
+                    .text_color(isSelected ? t.accent : t.muted)
+                    .text_size(14)
                     .font_weight(isSelected ? 600 : 500)
                     .hover((el) => (isSelected ? el : el.bg(t.hover).text_color(t.foreground)))
                     .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                     .on_click((_ev, cx) => {
                       cx.stop_propagation();
-                      this.showUsageStats = false;
-                      this.mode = mode.id;
+                      this.navigate(mode.id);
                       cx.notify();
                       if (
-                        mode.id === "quota" &&
+                        mode.id === "usage" &&
                         (this.quotaAccounts.length === 0 ||
                           Date.now() - this.quotaFetchedAtMs >= QUOTA_TTL_MS)
                       ) {
@@ -1058,69 +753,47 @@ export default class OrkestMod extends View {
                         });
                       }
                     })
-                    .child(mode.label);
+                    .child(
+                      mode.id === "usage" &&
+                        (this.quotaFailed ||
+                          this.quotaAccounts.some((acc) => acc.stale || acc.unavailable))
+                        ? "Usage · Check data"
+                        : mode.label,
+                    );
                 }),
               ),
           ),
-      )
-      .when(this.mode === "inbox", (el) => el.child(this.renderHealth(t)))
-      .when(this.mode !== "quota" && this.mode !== "inbox", (el) =>
-        el.child(this.renderFuelStrip(t)),
       );
   }
 
   inbox() {
-    const rows = buildSwarmRows({ terminals: terminals(), panes: panes() });
+    const { rows, rooms } = this.directory();
     const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
-    return attentionInbox(rows, agents(), snoozes);
+    const inbox = attentionInbox(rows, agents(), snoozes);
+    return { rows, rooms, ...groupInbox(rows, inbox, this.idleExpanded, this.inboxKey) };
   }
 
   inboxSelection(inbox) {
-    return [...inbox.waiting, ...inbox.recent].find((item) => item.key === this.inboxKey);
-  }
-
-  renderHealth(t) {
-    const pools = this.fuelStrip.filter((item) => !item.isCredits && !item.stale);
-    const low = pools.filter((item) => Math.min(item.pct, item.fiveHour ?? 100) <= 15);
-    const stale = this.quotaAccounts.filter((item) => item.stale || item.unavailable);
-    const labels = [this.quotaFetchedAtMs ? `${pools.length} pools` : "Checking…"];
-    if (low.length > 0) labels.push(`${low.length} low`);
-    if (stale.length > 0) labels.push(`${stale.length} stale or missing`);
-    return h_flex()
-      .id("inbox-health")
-      .w_full()
-      .px(14)
-      .py(7)
-      .gap(6)
-      .items_center()
-      .bg(t.canvas)
-      .hover((el) => el.bg(t.hover))
-      .cursor_pointer()
-      .on_click((_event, cx) => {
-        this.mode = "quota";
-        cx.notify();
-      })
-      .child(div().text_xs().font_medium().child("Quota"))
-      .child(div().flex_1().text_size(11).text_color(t.dim).child(labels.join(" · ")))
-      .children(
-        pools.slice(0, 8).map((item) =>
-          div()
-            .id(`health-${item.id}`)
-            .tooltip(`${item.label} · ${item.pct}% remaining`)
-            .w(6)
-            .h(12)
-            .rounded(2)
-            .bg(low.includes(item) ? t.blocked : t.done),
-        ),
-      );
+    return inbox.visible.find((item) => item.key === this.inboxKey);
   }
 
   renderInbox(t, inbox) {
     const selected = this.inboxSelection(inbox);
-    const groups = [
-      ["Needs you", inbox.waiting, t.blocked],
-      ["Finished in the last hour", inbox.recent, t.done],
-    ];
+    const group = (title, items, color) =>
+      v_flex()
+        .w_full()
+        .gap(4)
+        .child(
+          h_flex()
+            .items_center()
+            .gap(6)
+            .pt(10)
+            .pb(3)
+            .child(div().size(6).rounded_full().bg(color))
+            .child(div().text_size(14).font_semibold().child(title))
+            .child(div().text_xs().text_color(t.dim).child(String(items.length))),
+        )
+        .children(items.map((item) => this.renderInboxItem(t, item, selected?.key === item.key)));
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -1132,31 +805,121 @@ export default class OrkestMod extends View {
           .overflow_y_scrollbar()
           .px(10)
           .gap(5)
-          .when(inbox.waiting.length === 0 && inbox.recent.length === 0, (el) =>
+          .child(
+            h_flex()
+              .items_center()
+              .gap(4)
+              .pt(8)
+              .children(
+                ["This space", "All spaces"].map((label, index) =>
+                  this.renderQuietButton(
+                    "scope-" + index,
+                    label,
+                    t,
+                    (_ev, cx) => {
+                      this.allSpaces = Boolean(index);
+                      this.idleExpanded = null;
+                      this.requestedRoom = "";
+                      this.selectAgent(null);
+                      cx.notify();
+                    },
+                    { primary: this.allSpaces === Boolean(index) },
+                  ),
+                ),
+              )
+              .child(div().flex_1())
+              .child(
+                this.renderQuietButton(
+                  "mission",
+                  this.showMission ? "Cancel" : "New mission",
+                  t,
+                  (_ev, cx) => {
+                    this.showMission = !this.showMission;
+                    cx.notify();
+                  },
+                ),
+              ),
+          )
+          .when(this.showMission, (el) => el.child(this.renderMission(t)))
+          .when(inbox.visible.length === 0 && inbox.idle.length === 0, (el) =>
             el.child(
-              div().py(14).text_sm().text_color(t.muted).child("Nothing needs your attention"),
+              div()
+                .py(14)
+                .text_sm()
+                .text_color(t.muted)
+                .child(
+                  inbox.snoozed.length > 0
+                    ? "All visible agents snoozed"
+                    : "No agents in this scope",
+                ),
             ),
           )
-          .children(
-            groups
-              .filter(([, items]) => items.length)
-              .map(([title, items, color]) =>
-                v_flex()
-                  .w_full()
-                  .gap(4)
+          .when(inbox.waiting.length > 0, (el) =>
+            el.child(group("Needs you", inbox.waiting, t.blocked)),
+          )
+          .when(inbox.recent.length > 0, (el) =>
+            el.child(group("Recent completions", inbox.recent, t.done)),
+          )
+          .when(inbox.rooms.length > 0, (el) =>
+            el.child(div().pt(9).text_size(14).font_semibold().child("Active rooms")).children(
+              inbox.rooms.map((room) =>
+                this.renderQuietButton(
+                  "room-" + room.id,
+                  div()
+                    .flex_1()
+                    .child(
+                      (this.requestedRoom === room.id ? "✓ " : "") +
+                        (room.title || room.task || room.id),
+                    ),
+                  t,
+                  (_ev, cx) => {
+                    this.requestedRoom = this.requestedRoom === room.id ? "" : room.id;
+                    this.selectAgent(null);
+                    cx.notify();
+                  },
+                  { primary: this.requestedRoom === room.id },
+                ),
+              ),
+            ),
+          )
+          .when(inbox.active.length > 0, (el) =>
+            el.child(group("Directory", inbox.active, t.working)),
+          )
+          .when(inbox.idle.length > 0, (el) =>
+            el
+              .child(
+                h_flex()
+                  .id("idle-toggle")
+                  .items_center()
+                  .gap(6)
+                  .h(30)
+                  .mt(4)
+                  .cursor_pointer()
+                  .hover((style) => style.bg(t.hover))
+                  .on_click((_ev, cx) => {
+                    this.idleExpanded = !inbox.expanded;
+                    if (!this.idleExpanded && inbox.idle.some((row) => row.key === this.inboxKey))
+                      this.selectAgent(null);
+                    cx.notify();
+                  })
                   .child(
-                    h_flex()
-                      .items_center()
-                      .gap(6)
-                      .pt(10)
-                      .pb(3)
-                      .child(div().size(6).rounded_full().bg(color))
-                      .child(div().text_xs().font_semibold().child(title))
-                      .child(div().text_xs().text_color(t.dim).child(String(items.length))),
+                    svg(
+                      inbox.expanded
+                        ? "mods/workspace-chrome/chevron-down.svg"
+                        : "mods/workspace-chrome/chevron-right.svg",
+                    )
+                      .size(14)
+                      .text_color(t.dim),
                   )
-                  .children(
-                    items.map((item) => this.renderInboxItem(t, item, selected?.key === item.key)),
+                  .child(div().text_size(14).font_semibold().child("Idle"))
+                  .child(div().text_size(12).text_color(t.dim).child(String(inbox.idle.length))),
+              )
+              .when(inbox.expanded, (list) =>
+                list.children(
+                  inbox.idle.map((item) =>
+                    this.renderInboxItem(t, item, selected?.key === item.key),
                   ),
+                ),
               ),
           )
           .when(inbox.snoozed.length > 0, (el) =>
@@ -1182,280 +945,154 @@ export default class OrkestMod extends View {
 
   renderInboxItem(t, item, isSelected) {
     const isSnoozed = item.until > Date.now();
+    const isEvent = item.key !== item.id;
     const repo = repoBasename(item.cwd);
-    const context = [...new Set([item.space, repo, item.branch].filter(Boolean))].join(" · ");
+    const context = [
+      ...new Set(
+        [this.allSpaces && item.space, repo, item.modelShort || item.model || item.harness].filter(
+          Boolean,
+        ),
+      ),
+    ].join(" · ");
     const age = isSnoozed ? formatResetCountdown(item.until) : formatRelativeAge(item.since);
     return v_flex()
       .w_full()
-      .p(9)
-      .rounded(7)
-      .gap(5)
-      .bg(isSelected ? t.selected : t.surface)
+      .px(8)
+      .py(6)
+      .rounded(6)
+      .gap(3)
+      .bg(isSelected ? t.selected : t.canvas)
+      .when(isEvent || isSelected, (el) =>
+        el.border_l(3).border_color(isEvent ? t[item.status] : t.accent),
+      )
       .id(`inbox-${item.id}`)
       .cursor_pointer()
       .hover((el) => el.bg(t.hover))
-      .on_click(() => this.focusSession(item.terminal))
+      .on_click((_ev, cx) => {
+        if (item.terminal) this.focusSession(item.terminal);
+        else if (!isSnoozed) {
+          this.selectAgent(item);
+          cx.notify();
+        }
+      })
       .child(
         h_flex()
           .items_center()
           .gap(6)
-          .child(this.renderHarnessIcon(item.icon, item.iconTint, 14, t.muted))
+          .child(this.renderHarnessIcon(item.icon, item.iconTint, 16, t.muted))
           .child(
             div()
               .min_w(0)
-              .flex_1()
               .truncate()
-              .text_size(13)
+              .text_size(14)
               .font_semibold()
               .tooltip(item.fullName)
               .child(item.shortName),
           )
-          .child(div().text_size(11).text_color(t.dim).child(age)),
-      )
-      .when(Boolean(context), (el) =>
-        el.child(div().truncate().text_size(11).text_color(t.dim).child(context)),
-      )
-      .when(Boolean(item.task), (el) =>
-        el.child(div().text_xs().text_color(t.muted).child(item.task)),
-      )
-      .child(
-        h_flex()
-          .items_center()
-          .gap(5)
-          .pt(2)
           .child(
-            this.renderQuietButton(
-              `open-${item.id}`,
-              "Open",
-              t,
-              () => this.focusSession(item.terminal),
-              { primary: true },
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(12)
+              .text_color(t.dim)
+              .tooltip(context)
+              .child(context),
+          )
+          .when(!isEvent && item.status !== "idle", (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .font_semibold()
+                .text_size(12)
+                .text_color(t[item.status] || t.dim)
+                .child(statusLabel(item.status)),
             ),
+          )
+          .when(Boolean(age), (el) =>
+            el.child(div().flex_none().text_size(12).text_color(t.dim).child(age)),
           )
           .when(!isSnoozed, (el) =>
             el.child(
-              this.renderQuietButton(
-                `details-${item.id}`,
-                isSelected ? "Hide" : "Details",
-                t,
-                (_ev, cx) => {
-                  if (this.inboxKey !== item.key) this.inboxInput.set_value("");
-                  this.inboxKey = isSelected ? "" : item.key;
-                  this.showScreen = false;
-                  this.screenLines = [];
+              Button.new(`details-${item.id}`)
+                .size(24)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(5)
+                .accessibility_label(`Details for ${item.shortName}`)
+                .tooltip(isSelected ? "Hide details" : "Show details and mailbox")
+                .bg(isSelected ? t.chrome : t.raised)
+                .hover((style) => style.bg(t.selected))
+                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                .on_click((_ev, cx) => {
+                  cx.stop_propagation();
+                  this.selectAgent(isSelected ? null : item);
                   cx.notify();
-                },
-              ),
-            ),
-          )
-          .child(div().flex_1())
-          .child(
-            this.renderQuietButton(
-              `snooze-${item.id}`,
-              isSnoozed ? "Restore" : "Snooze 15m",
-              t,
-              (_ev, cx) => {
-                const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
-                const now = Date.now();
-                for (const key of Object.keys(snoozes)) {
-                  if (snoozes[key] <= now) delete snoozes[key];
-                }
-                if (isSnoozed) delete snoozes[item.key];
-                else snoozes[item.key] = now + 15 * 60_000;
-                localStorage.setItem("inbox.snoozes", JSON.stringify(snoozes));
-                cx.notify();
-              },
+                })
+                .child(
+                  svg(
+                    isSelected
+                      ? "mods/workspace-chrome/chevron-down.svg"
+                      : "mods/workspace-chrome/chevron-right.svg",
+                  )
+                    .size(14)
+                    .text_color(t.foreground),
+                ),
             ),
           ),
-      );
-  }
-
-  renderSwarm(t, rows, counts) {
-    const room = this.activeRoom();
-    const selected = this.selectedRow(rows);
-    const space = this.activeSpace();
-    const rowBaseBg = this.isBare ? t.chrome : t.surface;
-    const summaryTitle = room
-      ? cleanText(room.title || room.id, 64)
-      : cleanText(space?.name || "Active workspace", 48);
-
-    return v_flex()
-      .flex_1()
-      .min_h(0)
-      .w_full()
-      .child(
-        room
-          ? h_flex()
-              .w_full()
-              .px("12px")
-              .py("6px")
-              .items_center()
-              .justify_between()
-              .gap("8px")
-              .border_b_1()
-              .border_color(t.border)
-              .bg(rowBaseBg)
-              .child(
-                div()
-                  .flex_1()
-                  .min_w(0)
-                  .truncate()
-                  .text_xs()
-                  .font_medium()
-                  .text_color(t.muted)
-                  .child(summaryTitle),
-              )
-              .child(
-                div()
-                  .text_size(11)
-                  .text_color(t.dim)
-                  .whitespace_nowrap()
-                  .child(`${counts.working}/${counts.total}`),
-              )
-          : div(),
       )
-      .child(
-        rows.length === 0
-          ? v_flex()
-              .flex_1()
-              .items_center()
-              .justify_center()
-              .p("24px")
-              .gap("10px")
-              .child(
-                div()
-                  .text_sm()
-                  .font_weight(600)
-                  .text_color(t.foreground)
-                  .child("No active agents yet"),
-              )
-              .child(
-                div()
-                  .text_xs()
-                  .text_color(t.muted)
-                  .child("Start an agent in Herdr Desktop or launch one below."),
-              )
-              .child(
-                h_flex()
-                  .gap("8px")
-                  .child(
-                    this.renderQuietButton("start-claude", "Start Claude", t, () => {
-                      run("terminal.open", { argv: ["claude"], place: "tab" });
-                    }),
-                  )
-                  .child(
-                    this.renderQuietButton("start-codex", "Start Codex", t, () => {
-                      run("terminal.open", { argv: ["codex", "--no-daemon"], place: "tab" });
-                    }),
-                  ),
-              )
-          : v_flex()
-              .flex_1()
-              .min_h(0)
-              .w_full()
-              .p("6px")
-              .gap("2px")
-              .overflow_y_scrollbar()
-              .children(
-                rows.map((row) => {
-                  const isSelected = selected?.id === row.id;
-                  const sigColor = t[row.colorKey] || t.accent;
-                  const botTint = isSelected || row.status === "working" ? sigColor : t.muted;
-                  const leftPad = row.depth > 0 ? `${8 + row.depth * 14}px` : "8px";
-                  const subtitle =
-                    row.task ||
-                    [row.modelShort || row.model, row.branch].filter(Boolean).join(" · ") ||
-                    statusLabel(row.status);
-                  const shouldShowHarnessTag =
-                    !row.role && !isRedundantHarnessBadge(row.shortName, row.harness);
-
-                  return Button.new(`agent-row-${row.id}`)
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap("3px")
-                    .pl(leftPad)
-                    .pr("8px")
-                    .py("6px")
-                    .rounded(7)
-                    .bg(isSelected ? t.selected : rowBaseBg)
-                    .hover((el) => (isSelected ? el : el.bg(t.hover)))
-                    .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                    .on_click((_ev, cx) => {
-                      cx.stop_propagation();
-                      this.selectedId = row.id;
-                      this.focusSession(row.terminal);
-                      cx.notify();
-                      if (this.showScreen) {
-                        cx.spawn(async (asyncCx) => {
-                          await this.refreshSelectedScreen(asyncCx);
-                        });
-                      }
-                    })
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap("6px")
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .items_center()
-                            .gap("6px")
-                            .child(svg(row.botIcon).size(13).flex_none().text_color(botTint))
-                            .child(
-                              div()
-                                .text_size(12.5)
-                                .font_medium()
-                                .text_color(t.foreground)
-                                .truncate()
-                                .child(row.shortName),
-                            )
-                            .when(Boolean(row.role), (el) =>
-                              el.child(
-                                div()
-                                  .px("5px")
-                                  .py("1px")
-                                  .rounded(4)
-                                  .bg(t.raised)
-                                  .text_size(10)
-                                  .text_color(t.dim)
-                                  .whitespace_nowrap()
-                                  .child(row.role),
-                              ),
-                            )
-                            .when(shouldShowHarnessTag, (el) =>
-                              el.child(this.renderHarnessIcon(row.icon, row.iconTint, 12, t.dim)),
-                            )
-                            .when(row.effortLevel > 0, (el) =>
-                              el.child(
-                                this.renderEffortPips(
-                                  row.effortLevel,
-                                  row.effortLabel,
-                                  isSelected,
-                                  t,
-                                ),
-                              ),
-                            ),
-                        )
-                        .child(this.renderStageBadge(row.stage, row.status, t)),
-                    )
-                    .child(
-                      div()
-                        .w_full()
-                        .pl("19px")
-                        .text_xs()
-                        .text_color(t.dim)
-                        .truncate()
-                        .child(subtitle),
-                    );
-                }),
+      .when(Boolean(item.task), (el) =>
+        el.child(
+          div()
+            .text_size(13)
+            .text_color(item.status === "idle" ? t.dim : t.foreground)
+            .tooltip(item.task)
+            .when(!isSelected && !isEvent, (text) => text.truncate())
+            .child(item.task),
+        ),
+      )
+      .when(isEvent, (actions) =>
+        actions.child(
+          h_flex()
+            .items_center()
+            .gap(5)
+            .pt(2)
+            .when(Boolean(item.terminal), (el) =>
+              el.child(
+                this.renderQuietButton(
+                  `open-${item.id}`,
+                  "Open",
+                  t,
+                  () => this.focusSession(item.terminal),
+                  { primary: true },
+                ),
               ),
-      )
-      .child(selected ? this.renderAgentInspector(t, selected) : div());
+            )
+            .child(div().flex_1())
+            .when(isEvent, (el) =>
+              el.child(
+                this.renderQuietButton(
+                  `snooze-${item.id}`,
+                  isSnoozed ? "Restore" : "Snooze 15m",
+                  t,
+                  (_ev, cx) => {
+                    const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
+                    const now = Date.now();
+                    for (const key of Object.keys(snoozes)) {
+                      if (snoozes[key] <= now) delete snoozes[key];
+                    }
+                    if (isSnoozed) delete snoozes[item.key];
+                    else snoozes[item.key] = now + 15 * 60_000;
+                    localStorage.setItem("inbox.snoozes", JSON.stringify(snoozes));
+                    cx.notify();
+                  },
+                ),
+              ),
+            ),
+        ),
+      );
   }
 
   renderScreenChildren(t) {
@@ -1474,6 +1111,7 @@ export default class OrkestMod extends View {
   }
 
   renderAgentInspector(t, row) {
+    const sendLabel = this.mailOnly || !row.terminal ? "Mail" : "Send";
     return v_flex()
       .w_full()
       .bg(this.isBare ? t.surface : t.chrome)
@@ -1492,11 +1130,18 @@ export default class OrkestMod extends View {
               .flex_1()
               .min_w(0)
               .truncate()
-              .text_xs()
+              .text_size(14)
               .font_weight(600)
-              .text_color(t.foreground)
+              .text_color(t.accent)
               .tooltip(row.fullName)
               .child(row.shortName),
+          )
+          .child(
+            this.renderQuietButton("copy-name", "Copy", t, (_ev, cx) => {
+              cx.write_to_clipboard(row.fullName);
+              this.setBanner("Name copied", "done");
+              cx.notify();
+            }),
           )
           .child(
             h_flex()
@@ -1562,8 +1207,22 @@ export default class OrkestMod extends View {
           .w_full()
           .items_center()
           .gap("6px")
+          .when(Boolean(row.session && row.terminal), (el) =>
+            el.child(
+              this.renderQuietButton(
+                "mail-only",
+                this.mailOnly ? "Mailbox" : "Steer",
+                t,
+                (_ev, cx) => {
+                  this.mailOnly = !this.mailOnly;
+                  cx.notify();
+                },
+                { primary: this.mailOnly },
+              ),
+            ),
+          )
           .child(
-            Input.new(this.mode === "inbox" ? this.inboxInput : this.steerInput)
+            Input.new(this.inboxInput)
               .flex_1()
               .min_w(0)
               .px("8px")
@@ -1583,7 +1242,7 @@ export default class OrkestMod extends View {
                     .size(12)
                     .text_color(t.solid_foreground)
                     .spin(900)
-                : "Send",
+                : sendLabel,
               t,
               (_e, cx) => {
                 this.sendSteerMessage(cx);
@@ -1594,315 +1253,33 @@ export default class OrkestMod extends View {
       );
   }
 
-  renderChief(t) {
-    const rooms = this.rooms;
-    const rowBaseBg = this.isBare ? t.chrome : t.surface;
-    return v_flex()
-      .flex_1()
-      .min_h(0)
+  renderMission(t) {
+    return h_flex()
       .w_full()
+      .gap(5)
       .child(
-        rooms.length === 0
-          ? v_flex()
-              .flex_1()
-              .items_center()
-              .justify_center()
-              .p("24px")
-              .gap("6px")
-              .child(
-                div()
-                  .text_sm()
-                  .font_weight(600)
-                  .text_color(t.foreground)
-                  .child("No active swarm rooms"),
-              )
-              .child(
-                div()
-                  .text_xs()
-                  .text_color(t.muted)
-                  .child("Enter a goal below to spawn a new room orchestrator."),
-              )
-          : v_flex()
-              .flex_1()
-              .min_h(0)
-              .w_full()
-              .overflow_y_scrollbar()
-              .children(
-                rooms.map((room) => {
-                  const blocked = Number(room?.counts?.blocked || 0);
-                  const working = Number(room?.counts?.working || room?.counts?.running || 0);
-                  const done = Number(room?.counts?.done || room?.counts?.completed || 0);
-                  let roomStatus = "idle";
-                  if (blocked > 0) roomStatus = "blocked";
-                  else if (working > 0) roomStatus = "working";
-                  else if (done > 0) roomStatus = "done";
-                  return Button.new(`chief-room-${room.id}`)
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap("4px")
-                    .px("12px")
-                    .py("9px")
-                    .border_b_1()
-                    .border_color(t.border)
-                    .bg(room.id === this.activeRoomId ? t.selected : rowBaseBg)
-                    .hover((el) => el.bg(t.hover))
-                    .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                    .on_click((_ev, cx) => {
-                      cx.stop_propagation();
-                      this.activeRoomId = room.id;
-                      this.isRoomManuallyPinned = true;
-                      this.mode = "swarm";
-                      cx.notify();
-                    })
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap("8px")
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .items_center()
-                            .gap("6px")
-                            .child(this.renderStatusIndicator(roomStatus, t))
-                            .child(
-                              div()
-                                .text_sm()
-                                .font_weight(600)
-                                .text_color(t.foreground)
-                                .truncate()
-                                .child(cleanText(room.title || room.id, 60)),
-                            ),
-                        )
-                        .child(
-                          div()
-                            .text_xs()
-                            .text_color(blocked > 0 ? t.blocked : t.muted)
-                            .whitespace_nowrap()
-                            .child(
-                              blocked > 0
-                                ? `${blocked} blocked`
-                                : `${working} active · ${done} done`,
-                            ),
-                        ),
-                    )
-                    .child(
-                      div()
-                        .w_full()
-                        .pl("18px")
-                        .text_xs()
-                        .text_color(t.muted)
-                        .truncate()
-                        .child(
-                          [
-                            repoBasename(room.cwd),
-                            shortMartianName(
-                              room.coordinator?.name || room.conductor?.name || "",
-                              "",
-                            ),
-                          ]
-                            .filter(Boolean)
-                            .join(" · "),
-                        ),
-                    );
-                }),
-              ),
+        Input.new(this.missionInput)
+          .flex_1()
+          .min_w(0)
+          .px("8px")
+          .py("5px")
+          .rounded(6)
+          .bg(t.input)
+          .border_1()
+          .border_color(t.input)
+          .text_color(t.foreground)
+          .text_xs(),
       )
       .child(
-        h_flex()
-          .w_full()
-          .p("10px")
-          .gap("6px")
-          .bg(this.isBare ? t.surface : t.chrome)
-          .border_t_1()
-          .border_color(t.border)
-          .child(
-            Input.new(this.missionInput)
-              .flex_1()
-              .min_w(0)
-              .px("8px")
-              .py("5px")
-              .rounded(6)
-              .bg(t.input)
-              .border_1()
-              .border_color(t.input)
-              .text_color(t.foreground)
-              .text_xs(),
-          )
-          .child(
-            this.renderQuietButton(
-              "chief-spawn",
-              "Spawn",
-              t,
-              (_e, cx) => {
-                this.spawnMission(cx);
-              },
-              { primary: true, disabled: this.isSending },
-            ),
-          ),
-      );
-  }
-
-  renderPeers(t) {
-    const selectedPeer =
-      this.peers.find((p) => p.session === this.selectedPeerSession) || this.peers[0] || null;
-    return v_flex()
-      .flex_1()
-      .min_h(0)
-      .w_full()
-      .child(
-        this.peers.length === 0
-          ? v_flex()
-              .flex_1()
-              .items_center()
-              .justify_center()
-              .p("24px")
-              .child(
-                div()
-                  .text_xs()
-                  .text_color(t.muted)
-                  .child("No live Orkest peers registered on this machine."),
-              )
-          : v_flex()
-              .flex_1()
-              .min_h(0)
-              .w_full()
-              .p("6px")
-              .gap("2px")
-              .overflow_y_scrollbar()
-              .children(
-                this.peers.map((peer) => {
-                  const isSelected = selectedPeer?.session === peer.session;
-                  const isBusy = peer.state === "busy";
-                  const fullName = cleanText(peer.name || peer.session, 120);
-                  const sigColor = t[martianColorKey(fullName)] || t.accent;
-                  const botTint = isSelected || isBusy ? sigColor : t.muted;
-                  const identity = parseAgentIdentity(fullName, peer.model || "", "");
-                  const iconSpec = harnessIconSpec(peer.harness);
-                  const peerRowBg = this.isBare ? t.chrome : t.surface;
-                  return Button.new(`peer-${peer.session}`)
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap("3px")
-                    .px("8px")
-                    .py("6px")
-                    .rounded(7)
-                    .bg(isSelected ? t.selected : peerRowBg)
-                    .hover((el) => (isSelected ? el : el.bg(t.hover)))
-                    .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                    .on_click((_ev, cx) => {
-                      cx.stop_propagation();
-                      this.selectedPeerSession = peer.session;
-                      this.focusSession(peer.hcTerminalId);
-                      cx.notify();
-                    })
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap("8px")
-                        .child(
-                          h_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .items_center()
-                            .gap("6px")
-                            .child(
-                              svg(botIconForStatus(isBusy ? "working" : "idle"))
-                                .size(13)
-                                .flex_none()
-                                .text_color(botTint),
-                            )
-                            .child(
-                              div()
-                                .text_size(12.5)
-                                .font_medium()
-                                .text_color(t.foreground)
-                                .truncate()
-                                .child(shortMartianName(fullName)),
-                            )
-                            .child(this.renderHarnessIcon(iconSpec.icon, iconSpec.tint, 12, t.dim))
-                            .when(identity.effortLevel > 0, (el) =>
-                              el.child(
-                                this.renderEffortPips(
-                                  identity.effortLevel,
-                                  identity.effortLabel,
-                                  isSelected,
-                                  t,
-                                ),
-                              ),
-                            ),
-                        )
-                        .child(
-                          h_flex()
-                            .gap("4px")
-                            .child(
-                              this.renderQuietButton(
-                                `copy-${peer.session}`,
-                                "Copy",
-                                t,
-                                (_e, cx) => {
-                                  cx.write_to_clipboard(fullName);
-                                  this.setBanner(`Copied ${fullName}`, "done");
-                                  cx.notify();
-                                },
-                              ),
-                            ),
-                        ),
-                    )
-                    .child(
-                      div()
-                        .w_full()
-                        .pl("19px")
-                        .text_xs()
-                        .text_color(t.dim)
-                        .truncate()
-                        .child(cleanText(peer.focus || fullName, 100)),
-                    );
-                }),
-              ),
-      )
-      .child(
-        selectedPeer
-          ? h_flex()
-              .w_full()
-              .p("10px")
-              .gap("6px")
-              .bg(this.isBare ? t.surface : t.chrome)
-              .border_t_1()
-              .border_color(t.border)
-              .child(
-                Input.new(this.peerInput)
-                  .flex_1()
-                  .min_w(0)
-                  .px("8px")
-                  .py("5px")
-                  .rounded(6)
-                  .bg(t.canvas)
-                  .border_1()
-                  .border_color(t.input)
-                  .text_color(t.foreground)
-                  .text_xs(),
-              )
-              .child(
-                this.renderQuietButton(
-                  "peer-send",
-                  "Send",
-                  t,
-                  (_e, cx) => {
-                    this.sendPeerMessage(cx);
-                  },
-                  { primary: true, disabled: this.isSending },
-                ),
-              )
-          : div(),
+        this.renderQuietButton(
+          "chief-spawn",
+          "Spawn",
+          t,
+          (_e, cx) => {
+            this.spawnMission(cx);
+          },
+          { primary: true, disabled: this.isSending },
+        ),
       );
   }
 
@@ -1949,6 +1326,7 @@ export default class OrkestMod extends View {
     if (acc.expiringSoon) hints.push("Use before reset");
     if (typeof acc.surplusPts === "number") hints.push(`${acc.surplusPts} vs pace`);
     const status = acc.stale || (acc.unavailable ? "Unavailable" : "");
+    const age = formatRelativeAge(acc.fetchedAt) || "age unknown";
     const hasStandard = acc.fiveHour != null || acc.weekly != null;
     return v_flex()
       .w_full()
@@ -1982,6 +1360,15 @@ export default class OrkestMod extends View {
             el.child(div().text_size(11).text_color(t.accent).child(status)),
           ),
       )
+      .when(!status, (el) =>
+        el.child(
+          div()
+            .pl(21)
+            .text_size(11)
+            .text_color(t.dim)
+            .child("Monitor · " + age),
+        ),
+      )
       .when(hasStandard && Boolean(status), (el) =>
         el.child(div().pl(21).text_size(11).text_color(t.accent).child(status)),
       )
@@ -1998,24 +1385,40 @@ export default class OrkestMod extends View {
       );
   }
 
+  walletReading(id) {
+    const local = parseJsonSafe(localStorage.getItem(`orkest.balance.${id}`));
+    const reading = latestBalance(local, this.externalBalances.get(id));
+    return reading?.amount == null ? null : reading;
+  }
+
+  async refreshBalances() {
+    for (const { id } of API_WALLETS) {
+      let raw;
+      try {
+        raw = await readTextFile(`${appHome()}/data/orkest/balance-${id}.json`);
+      } catch {
+        continue;
+      }
+      const previous = this.walletReading(id);
+      this.externalBalances.set(id, parseJsonSafe(raw));
+      const current = this.walletReading(id);
+      if (previous?.at !== current?.at || previous?.amount !== current?.amount) {
+        this.quotaFetchedAtMs = 0;
+      }
+    }
+  }
+
   saveBalance(cx) {
     if (!this.editingWallet) return;
     const value = this.balanceInput.value().trim();
-    const amount = parseBalanceReading(value);
+    const amount = parseBalanceReading(value, this.balanceCurrency);
     if (value && !amount) {
-      this.setBanner("Enter an amount such as USD 25.00, or leave blank to clear.", "blocked");
+      this.setBanner("Enter 25.00 in the selected currency, or leave blank to clear.", "blocked");
       cx.notify();
       return;
     }
-    if (amount) {
-      const at = new Date().toISOString();
-      localStorage.setItem(
-        this.editingWallet,
-        JSON.stringify({ amount, at, date: at.slice(0, 10) }),
-      );
-    } else {
-      localStorage.removeItem(this.editingWallet);
-    }
+    const at = new Date().toISOString();
+    localStorage.setItem(this.editingWallet, JSON.stringify({ amount, at, date: at.slice(0, 10) }));
     this.editingWallet = null;
     this.quotaFetchedAtMs = 0;
     this.bannerText = "";
@@ -2024,7 +1427,7 @@ export default class OrkestMod extends View {
 
   renderApiWallet(wallet, t) {
     const key = `orkest.balance.${wallet.id}`;
-    const reading = parseJsonSafe(localStorage.getItem(key));
+    const reading = this.walletReading(wallet.id);
     const balance = walletBalance(
       reading,
       this.apiSpending.find((item) => item.label === wallet.label),
@@ -2064,9 +1467,7 @@ export default class OrkestMod extends View {
                   div()
                     .text_size(10.5)
                     .text_color(t.muted)
-                    .tooltip(
-                      "API keys cannot read prepaid credit. Open billing to check your balance.",
-                    )
+                    .tooltip("API keys cannot read your balance. Open billing to check it.")
                     .child("Manual"),
                 ),
               )
@@ -2080,7 +1481,9 @@ export default class OrkestMod extends View {
                   t,
                   (_ev, cx) => {
                     this.editingWallet = isEditing ? null : key;
-                    this.balanceInput.set_value(reading?.amount || "");
+                    const editor = balanceEditor(reading);
+                    this.balanceCurrency = editor.currency;
+                    this.balanceInput.set_value(editor.amount);
                     if (!isEditing) this.balanceInput.focus();
                     cx.notify();
                   },
@@ -2088,12 +1491,30 @@ export default class OrkestMod extends View {
               ),
           ),
       )
+      .when(wallet.id === "gemini", (row) =>
+        row.child(div().text_size(11).text_color(t.muted).child("Prepaid + eligible credits")),
+      )
       .when(isEditing, (row) =>
         row.child(
           h_flex()
             .w_full()
             .gap(6)
             .items_center()
+            .children(
+              [...new Set(["USD", "CAD", this.balanceCurrency])].map((currency) =>
+                this.renderQuietButton(
+                  `currency-${wallet.id}-${currency}`,
+                  currency,
+                  t,
+                  (_event, cx) => {
+                    this.balanceCurrency = currency;
+                    this.balanceInput.focus();
+                    cx.notify();
+                  },
+                  { primary: this.balanceCurrency === currency },
+                ),
+              ),
+            )
             .child(
               Input.new(this.balanceInput)
                 .flex_1()
@@ -2125,8 +1546,8 @@ export default class OrkestMod extends View {
   renderQuota(t) {
     const mono = this.monoFontFamily();
     const balances = this.quotaAccounts.filter((acc) => acc.isCredits);
-    const credits = balances.filter((acc) => !acc.isPrepaidApi);
-    const prepaid = balances.filter((acc) => acc.isPrepaidApi);
+    const credits = balances.filter((acc) => !acc.isApiWallet);
+    const apiBalances = balances.filter((acc) => acc.isApiWallet);
     const renderBalance = (acc) =>
       this.renderAmount(
         acc,
@@ -2147,45 +1568,37 @@ export default class OrkestMod extends View {
         .bg(t.canvas)
         .items_center()
         .justify_between()
-        .child(div().text_xs().font_semibold().text_color(t.foreground).child(title))
+        .child(div().text_size(14).font_semibold().text_color(t.foreground).child(title))
         .child(control);
-    const toggleStats = this.renderQuietButton(
-      "toggle-usage",
-      this.showUsageStats ? "Back to quota" : "Usage stats",
-      t,
-      (_event, cx) => {
-        this.showUsageStats = !this.showUsageStats;
-        cx.notify();
-      },
-    );
-    if (this.showUsageStats) {
-      return v_flex()
-        .flex_1()
-        .min_h(0)
-        .w_full()
-        .overflow_y_scrollbar()
-        .child(heading("API spending", toggleStats))
-        .when(usage.length === 0, (el) =>
-          el.child(div().p(14).text_xs().text_color(t.dim).child("No spending data available")),
-        )
-        .children(
-          usage.map((acc) => this.renderAmount(acc, acc.amount, t.working, t, mono, [acc.period])),
-        );
-    }
     return v_flex()
       .flex_1()
       .min_h(0)
       .w_full()
       .overflow_y_scrollbar()
+      .when(this.quotaFailed, (el) =>
+        el.child(
+          div()
+            .p(10)
+            .text_size(12)
+            .text_color(t.blocked)
+            .child("Refresh failed · readings may be stale"),
+        ),
+      )
       .when(windows.length > 0, (el) =>
         el.child(
           heading(
-            "Remaining",
+            "Quota left",
             h_flex()
               .gap(10)
               .children(
                 ["5 hours", "7 days"].map((label) =>
-                  div().w(76).text_right().text_xs().font_medium().text_color(t.muted).child(label),
+                  div()
+                    .w(76)
+                    .text_right()
+                    .text_size(12)
+                    .font_medium()
+                    .text_color(t.muted)
+                    .child(label),
                 ),
               ),
           ),
@@ -2195,12 +1608,25 @@ export default class OrkestMod extends View {
       .when(credits.length > 0, (el) =>
         el.child(heading("Credit balances", div())).children(credits.map(renderBalance)),
       )
-      .child(heading("Prepaid API balances", toggleStats))
-      .children(prepaid.map(renderBalance))
+      .child(heading("API balances", div()))
+      .children(apiBalances.map(renderBalance))
       .children(
         API_WALLETS.filter((wallet) => balances.every((acc) => acc.accountId !== wallet.id)).map(
           (wallet) => this.renderApiWallet(wallet, t),
         ),
+      )
+      .when(usage.length > 0, (el) =>
+        el
+          .child(heading("API spending", div()))
+          .children(
+            usage.map((acc) =>
+              this.renderAmount(acc, acc.amount, t.working, t, mono, [
+                [acc.source, formatRelativeAge(acc.fetchedAt), acc.period]
+                  .filter(Boolean)
+                  .join(" · "),
+              ]),
+            ),
+          ),
       );
   }
 
@@ -2265,7 +1691,12 @@ export default class OrkestMod extends View {
               ),
           )
           .when(acc.isCredits && !acc.stale, (el) =>
-            el.child(div().text_size(10.5).text_color(t.muted).child("Live")),
+            el.child(
+              div()
+                .text_size(10.5)
+                .text_color(t.muted)
+                .child("Provider · " + (formatRelativeAge(acc.fetchedAt) || "age unknown")),
+            ),
           )
           .child(
             div()
@@ -2297,34 +1728,9 @@ export default class OrkestMod extends View {
     this.wasWindowVisible = isWindowVisible;
 
     const t = theme();
-    if (this.mode !== "quota") this.showUsageStats = false;
-    const inbox = this.mode === "inbox" ? this.inbox() : null;
-    const rows = inbox ? [] : this.currentSwarmRows();
-    const counts = summarizeCounts(rows);
-
-    let body;
-    switch (this.mode) {
-      case "inbox": {
-        body = this.renderInbox(t, inbox);
-        break;
-      }
-      case "chief": {
-        body = this.renderChief(t);
-        break;
-      }
-      case "peers": {
-        body = this.renderPeers(t);
-        break;
-      }
-      case "quota": {
-        body = this.renderQuota(t);
-        break;
-      }
-      default: {
-        body = this.renderSwarm(t, rows, counts);
-      }
-    }
-
+    const inbox = this.mode === "agents" ? this.inbox() : null;
+    const counts = summarizeCounts(inbox?.rows || []);
+    const body = inbox ? this.renderInbox(t, inbox) : this.renderQuota(t);
     return v_flex()
       .id("orkest")
       .size_full()
