@@ -276,6 +276,12 @@ def main() -> int:
             raise mailbox.MailboxError("register this interactive session with the peer mailbox first")
         refuse_another_agents_session(base, peer)
         result = report(base, peer, goal=args.goal, task=args.task, stage=args.stage, role=args.role)
+        if peer.get("hcTerminalId"):
+            # A missing Desktop or expired binding must not invalidate a saved report.
+            with contextlib.suppress(Exception):
+                import agent_terminal
+
+                agent_terminal.refresh_hc_progress(base, peer)
         out = {key: result[key] for key in ("goal", "task", "stage", "updatedAt")}
         if "role" in result:
             out["role"] = result["role"]

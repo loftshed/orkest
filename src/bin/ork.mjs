@@ -86,6 +86,7 @@ ork progress --session ID --goal TEXT --task TEXT --stage working [--role ROLE]
 ork mention                         (agent name picker, opened by Ctrl+Alt+A)
 ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
 ork routes [--archetype <name>] [--json] [--width 120]
+ork balance set <openai|gemini> <currency> <amount>
 ork quota [--details|--line [--width N]|--json [--openai-since ISO] [--gemini-since ISO]] [--refresh]
 ork telemetry [--runs-dir <directory>] [--json] [--width 120]
 
@@ -671,6 +672,18 @@ export async function main(
   argv = process.argv.slice(2),
   { stdout = process.stdout, runTerminal = terminalCommand, runFast = fastHerdrStatus } = {},
 ) {
+  if (argv[0] === "balance") {
+    const { BALANCE_USAGE, setWalletBalance } = await import("../lib/monitor/wallet.mjs");
+    if (argv[1] === "--help" || argv[1] === "-h") {
+      stdout.write(
+        `${BALANCE_USAGE}\nGemini includes prepaid and eligible credits. No currency conversion.\n`,
+      );
+      return;
+    }
+    const reading = await setWalletBalance(argv.slice(1));
+    stdout.write(`${JSON.stringify(reading)}\n`);
+    return reading;
+  }
   if (argv[0] === "sync") {
     process.exitCode = await runTerminal("replication_cli.py", argv.slice(1));
     return;

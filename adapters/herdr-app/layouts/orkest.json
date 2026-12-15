@@ -266,8 +266,9 @@
                       "lone": true,
                       "header": {
                         "content": { "mod": "orkest-pane" },
+                        "position": "bottom",
                         "program_background": true,
-                        "height": 34
+                        "height": 60
                       }
                     }
                   }

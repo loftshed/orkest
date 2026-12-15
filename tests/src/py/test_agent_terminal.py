@@ -1362,6 +1362,13 @@ class HerdrCoreBindingTests(unittest.TestCase):
             orcaPaneKey="orca-9",
             terminalServer="orkest-label-0123456789ab",
         )
+        progress.report(
+            self.base,
+            mailbox.load(mailbox.peer_path(self.base, session)),
+            goal="Improve search",
+            task="Check filters",
+            stage="testing",
+        )
         os.environ["HC_TERMINAL_ID"] = "t7"
         os.environ["HC_TERMINAL_SOCKET"] = str(self.home / "core.sock")
         os.environ["HC_SESSION"] = "pytest"
@@ -1382,10 +1389,36 @@ class HerdrCoreBindingTests(unittest.TestCase):
         self.assertIn("label t7", lines[0])
         self.assertIn("orkest.agent=ziggy-codex", lines[0])
         self.assertIn("orkest.harness=codex", lines[0])
+        self.assertIn("orkest.goal=Improve search", lines[0])
+        self.assertIn("orkest.task=Check filters", lines[0])
 
         # Second identical bind should be throttled (no extra hc spawn).
         self.assertTrue(agent_terminal.bind(session, "codex", {"model": "gpt-5"}, base=self.base))
         self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_progress_only_refreshes_an_existing_matching_desktop_pane(self):
+        ctx = {"terminalId": "t3", "socket": str(self.home.resolve() / "core.sock"), "session": "unit"}
+        peer = {
+            "session": "fixture",
+            "harness": "codex",
+            "hcTerminalId": "t3",
+            "hcSocket": ctx["socket"],
+            "hcSession": "unit",
+        }
+        with (
+            mock.patch.object(agent_terminal, "hc_terminal_context", return_value=ctx),
+            mock.patch.object(agent_terminal, "_bind_hc") as bind,
+        ):
+            for mismatch in (
+                {"hcTerminalId": "t4"},
+                {"hcSocket": "/other"},
+                {"hcSession": "other"},
+                {"isSubagent": True},
+            ):
+                agent_terminal.refresh_hc_progress(self.base, {**peer, **mismatch})
+            bind.assert_not_called()
+            agent_terminal.refresh_hc_progress(self.base, peer)
+            bind.assert_called_once_with(self.base, "fixture", "codex", peer, {}, ctx)
 
     def test_ork_fast_mailbox_hook_binds_hc_and_clears_on_subagent(self):
         session = "hc-hook-session-1"

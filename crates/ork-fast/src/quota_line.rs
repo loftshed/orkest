@@ -600,16 +600,21 @@ fn start_background_refresh(cache: &Path) {
         .spawn();
 }
 
-fn footer_reading(
-    snapshot: &Value,
+// An unavailable snapshot can be refreshed. Ambiguous identities cannot.
+enum MissingReading {
+    Unavailable,
+    Ambiguous,
+}
+
+fn matched_account<'a>(
+    snapshot: &'a Value,
     config: Option<&Value>,
     provider: &str,
     home: Option<&str>,
-    model: &str,
     now: i64,
-) -> (Option<String>, bool) {
+) -> Result<(&'a Value, bool), MissingReading> {
     let Some(accounts) = snapshot["accounts"].as_object() else {
-        return (None, true);
+        return Err(MissingReading::Unavailable);
     };
     let configured = config.and_then(|c| c["accounts"].as_array());
     let mut matches = accounts.iter().filter(|(id, account)| {
@@ -621,13 +626,13 @@ fn footer_reading(
             })
     });
     let Some((id, account)) = matches.next() else {
-        return (None, true);
+        return Err(MissingReading::Unavailable);
     };
     if matches.next().is_some() {
-        return (None, false);
+        return Err(MissingReading::Ambiguous);
     }
     let Some(fetched) = account["fetchedAt"].as_i64() else {
-        return (None, true);
+        return Err(MissingReading::Unavailable);
     };
     let max_age = config
         .and_then(|c| c["maxAgeSeconds"].as_i64())
@@ -638,10 +643,25 @@ fn footer_reading(
         .unwrap_or(if provider == "antigravity" { 600 } else { 0 });
     let age = now - fetched;
     if !(0..=SHOWN_MAX_AGE_MS).contains(&age) {
-        return (None, true);
+        return Err(MissingReading::Unavailable);
     }
+    Ok((account, age > max_age.max(floor).saturating_mul(1000)))
+}
+
+fn footer_reading(
+    snapshot: &Value,
+    config: Option<&Value>,
+    provider: &str,
+    home: Option<&str>,
+    model: &str,
+    now: i64,
+) -> (Option<String>, bool) {
+    let (account, expired) = match matched_account(snapshot, config, provider, home, now) {
+        Ok(found) => found,
+        Err(reason) => return (None, matches!(reason, MissingReading::Unavailable)),
+    };
     let source_stale = account["ok"] == false;
-    let mut refresh = source_stale || age > max_age.max(floor).saturating_mul(1000);
+    let mut refresh = source_stale || expired;
     let mut mark_stale = source_stale;
     if matches!(provider, "kiro" | "openrouter") {
         let credit = credit_text(&account["credits"]).map(|text| {
@@ -651,6 +671,23 @@ fn footer_reading(
         });
         return (credit, refresh);
     }
+    let (pct, rollover) = remaining(account, provider, model, now, 10080.0);
+    mark_stale |= rollover;
+    refresh |= rollover;
+    let badge = pct.map(|pct| {
+        let mark = if mark_stale { "~" } else { "" };
+        format!("7d {mark}{}%", pct.clamp(0.0, 100.0).floor() as u32)
+    });
+    (badge, refresh)
+}
+
+fn remaining(
+    account: &Value,
+    provider: &str,
+    model: &str,
+    now: i64,
+    mins: f64,
+) -> (Option<f64>, bool) {
     let model = model.to_ascii_lowercase();
     let agy_family = if model.contains("orchestrator") || model.contains("gemini") {
         "gemini"
@@ -667,19 +704,19 @@ fn footer_reading(
     } else {
         ""
     };
-    let weekly = account["windows"]
+    let applicable = account["windows"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|window| {
-            number(window.get("windowMins")) == Some((WEEK_MS / 60_000) as f64)
+            number(window.get("windowMins")) == Some(mins)
                 && match provider {
                     "claude" => window["scope"].as_str().is_none_or(|scope| {
                         ["opus", "sonnet", "haiku"].iter().any(|family| {
                             scope.to_ascii_lowercase().contains(family) && model.contains(family)
                         })
                     }),
-                    "codex" => window["id"] == "weekly",
+                    "codex" => window["id"] == if mins == 300.0 { "5h" } else { "weekly" },
                     "antigravity" => {
                         account["pools"]
                             .as_array()
@@ -697,24 +734,19 @@ fn footer_reading(
                     _ => false,
                 }
         });
-    let pct = weekly
+    let mut rollover = false;
+    let pct = applicable
         .filter_map(|window| {
             if window["resetsAt"].as_i64().is_some_and(|at| at <= now) {
-                mark_stale = true;
-                refresh = true;
+                rollover = true;
             }
             number(window.get("remainingPct"))
         })
         .min_by(f64::total_cmp);
-    let badge = pct.map(|pct| {
-        let mark = if mark_stale { "~" } else { "" };
-        format!("7d {mark}{}%", pct.clamp(0.0, 100.0).floor() as u32)
-    });
-    (badge, refresh)
+    (pct, rollover)
 }
 
-/// The current account's seven-day allowance, or its credit balance if billed in credits.
-pub(crate) fn agent_badge(peer: &Value, model: &str) -> Option<String> {
+fn agent_account(peer: &Value) -> Option<(&str, Option<String>)> {
     let harness = peer["harness"].as_str()?;
     let provider = match harness {
         "claude" | "codex" | "kiro" => harness,
@@ -741,6 +773,54 @@ pub(crate) fn agent_badge(peer: &Value, model: &str) -> Option<String> {
     };
     let home =
         home.map(|home| fs::canonicalize(&home).map_or(home, |p| p.to_string_lossy().into_owned()));
+    Some((provider, home))
+}
+
+// A passive desktop read never schedules the turn hook's background refresh.
+pub(crate) fn desktop_usage(session: &str, terminal: &str, model: &str) -> Option<Value> {
+    let base = paths::cache_home(None, None).join("mailbox-v1");
+    let peer = crate::mailbox_records::read_peer(&base, session)?;
+    if terminal.is_empty() || peer["hcTerminalId"] != terminal || peer["session"] != session {
+        return None;
+    }
+    // Never assign the Desktop process's default profile to an unidentified peer.
+    if !matches!(peer["harness"].as_str(), Some("opencode" | "kiro"))
+        && peer["accountHome"].as_str().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    let (provider, home) = agent_account(&peer)?;
+    let snapshot = paths::read_json_file(&monitor_cache_dir().join("snapshot.json"))?;
+    let config = paths::read_json_file(&monitor_config_path());
+    let now = now_ms();
+    let (account, expired) =
+        matched_account(&snapshot, config.as_ref(), provider, home.as_deref(), now).ok()?;
+    Some(desktop_reading(account, provider, model, now, expired))
+}
+
+fn desktop_reading(account: &Value, provider: &str, model: &str, now: i64, expired: bool) -> Value {
+    let mut result =
+        serde_json::json!({"at":account["fetchedAt"],"stale":expired || account["ok"]==false});
+    if matches!(provider, "kiro" | "openrouter") {
+        if let Some(text) = credit_text(&account["credits"]) {
+            result["credit"] = Value::String(text.replace('$', "USD "));
+        }
+    } else {
+        for (key, mins) in [("5h", 300.0), ("7d", 10080.0)] {
+            let (pct, rollover) = remaining(account, provider, model, now, mins);
+            if rollover {
+                result["stale"] = Value::Bool(true);
+            } else if let Some(value) = pct {
+                result[key] = Value::from(value.clamp(0.0, 100.0).floor() as u32);
+            }
+        }
+    }
+    result
+}
+
+/// The current account's seven-day allowance, or its credit balance if billed in credits.
+pub(crate) fn agent_badge(peer: &Value, model: &str) -> Option<String> {
+    let (provider, home) = agent_account(peer)?;
     let cache = monitor_cache_dir();
     let config = paths::read_json_file(&monitor_config_path());
     let snapshot = paths::read_json_file(&cache.join("snapshot.json")).unwrap_or(Value::Null);
@@ -805,6 +885,24 @@ mod tests {
             "openrouter":{"provider":"openrouter","ok":true,"fetchedAt":100,
                 "credits":{"balance":56.701,"hasCredits":true,"unlimited":false,"unit":"USD"}}
         }});
+        let work = &snapshot["accounts"]["work"];
+        let bar = desktop_reading(work, "claude", "sonnet", 300, false);
+        assert_eq!(
+            bar,
+            serde_json::json!({"at":100,"stale":false,"5h":2,"7d":28})
+        );
+        let reset = desktop_reading(work, "claude", "opus", 300, false);
+        assert!(reset["7d"].is_null());
+        assert_eq!(reset["stale"], true);
+        let credit = desktop_reading(
+            &snapshot["accounts"]["openrouter"],
+            "openrouter",
+            "",
+            300,
+            true,
+        );
+        assert_eq!(credit["credit"], "USD 56.70");
+        assert_eq!(credit["stale"], true);
         let read =
             |provider, home, model| footer_reading(&snapshot, None, provider, home, model, 300);
         assert_eq!(

@@ -8,7 +8,7 @@ import { Plugin } from "@opencode/plugin/tui";
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 
 type Color = 31 | 32 | 33 | 34 | 35 | 36;
-type Identity = { label: string; details: string; color: Color };
+type Identity = { label: string; details: string; color: Color; desktopBar?: boolean };
 
 const colors: Record<Color, string> = {
   31: "#ed7777",
@@ -38,7 +38,12 @@ function parseIdentity(output: string): Identity | null {
       case 34:
       case 35:
       case 36:
-        return { label: value.label, details: value.details, color: value.color };
+        return {
+          label: value.label,
+          details: value.details,
+          color: value.color,
+          desktopBar: "desktopBar" in value && value.desktopBar === true,
+        };
       default:
         return null;
     }
@@ -104,7 +109,8 @@ function Label(props: {
   const [columns, setColumns] = createSignal(0);
   const privateTmux = hasTmuxFooter();
   const terminal = privateTmux || process.env.HERDR_ENV === "1";
-  const item = () => (privateTmux ? null : (registered() ?? props.nativeStatus));
+  const item = () =>
+    privateTmux || registered()?.desktopBar ? null : (registered() ?? props.nativeStatus);
 
   createEffect(() => {
     const session = props.sessionID;

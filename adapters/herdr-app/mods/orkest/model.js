@@ -2,12 +2,125 @@
 // No `gpui-kit` or `herdr` runtime imports so this module is directly unit-testable in Node.
 
 export const MODES = Object.freeze([
-  { id: "inbox", label: "Inbox", shortcut: "5" },
-  { id: "swarm", label: "Swarm", shortcut: "1" },
-  { id: "chief", label: "Chief", shortcut: "2" },
-  { id: "peers", label: "Peers", shortcut: "3" },
-  { id: "quota", label: "Quota", shortcut: "4" },
+  { id: "agents", label: "Agents", shortcut: "1" },
+  { id: "usage", label: "Usage", shortcut: "4" },
 ]);
+
+export function destination(command) {
+  return ["quota", "usage"].includes(command) ? "usage" : "agents";
+}
+
+// Live space and pane membership outrank a shared working directory.
+export function agentDirectory({
+  space,
+  allSpaces,
+  terminals,
+  panes,
+  agents,
+  rooms,
+  peers,
+  roomId,
+}) {
+  const live = new Map(agents.map((a) => [a.address, a]));
+  const tabs = new Set((space?.tabs || []).map((tab) => tab.id));
+  const byTerminal = new Map(terminals.map((term) => [term.address, term]));
+  const paneTabs = new Map(panes.map((pane) => [pane.terminal, pane.tab]));
+  const folder = space?.folder?.replace(/\/+$/u, "");
+  function inSpace(terminal, cwd) {
+    if (allSpaces || !space) return true;
+    const seen = new Set();
+    while (terminal && !seen.has(terminal)) {
+      seen.add(terminal);
+      const owner = live.get(terminal)?.space;
+      if (owner) return owner === space.id;
+      const tab = paneTabs.get(terminal);
+      if (tab) return tabs.has(tab);
+      const term = byTerminal.get(terminal);
+      const label = term?.labels?.["herdr.space"];
+      if (label) return label === space.id;
+      terminal = term?.parent;
+    }
+    return Boolean(folder && (cwd === folder || cwd?.startsWith(folder + "/")));
+  }
+  const peerByTerminal = new Map(
+    peers.filter((p) => p.hcTerminalId).map((p) => [p.hcTerminalId, p]),
+  );
+  const peerBySession = new Map(peers.map((p) => [p.session, p]));
+  const rows = [];
+  const addressBySession = new Map(
+    terminals
+      .filter((term) => term.labels?.["orkest.session"])
+      .map((term) => [term.labels["orkest.session"], term.address]),
+  );
+  const linked = new Set();
+  const sessions = new Set();
+  function add(row) {
+    const peer = peerBySession.get(row.session) || peerByTerminal.get(row.terminal);
+    const terminal = addressBySession.get(row.session) || row.terminal || peer?.hcTerminalId || "";
+    const session = row.session || peer?.session || "";
+    if (linked.has(terminal) || sessions.has(session)) return;
+    if (terminal) linked.add(terminal);
+    if (session) sessions.add(session);
+    const agent = live.get(terminal);
+    const cwd = row.cwd || peer?.cwd || byTerminal.get(terminal)?.cwd;
+    if (!inSpace(terminal, cwd)) return;
+    const id = JSON.stringify([terminal, session || row.fullName]);
+    rows.push({
+      ...row,
+      terminal,
+      session,
+      hasPane: paneTabs.has(terminal),
+      cwd,
+      id,
+      key: id,
+      space: agent?.space_name || "",
+      status: normalizeStatus(agent?.status || row.status),
+      since: agent?.since,
+      task: row.task || peer?.focus,
+      model: row.model || peer?.model,
+    });
+  }
+  const activeRooms = rooms.filter(
+    (room) =>
+      !["closed", "done", "complete", "completed", "cancelled", "failed"].includes(
+        room.status || room.stage,
+      ),
+  );
+  for (const room of activeRooms) {
+    const roomRows = buildSwarmRows({ room, peers, panes, terminals, roomOnly: true });
+    for (const row of roomRows) {
+      add({ ...row, cwd: row.cwd || room.cwd });
+    }
+  }
+  const extras = buildSwarmRows({ terminals, panes });
+  for (const row of extras) add(row);
+  for (const peer of peers) {
+    const icon = harnessIconSpec(peer.harness);
+    add({
+      session: peer.session,
+      terminal: peer.hcTerminalId,
+      hasPane: paneTabs.has(peer.hcTerminalId),
+      shortName: shortMartianName(peer.name),
+      fullName: peer.name,
+      icon: icon.icon,
+      iconTint: icon.tint,
+      harness: harnessLabel(peer.harness),
+      status: peer.status || peer.state,
+      cwd: peer.cwd,
+    });
+  }
+  const visibleRooms = activeRooms.filter(
+    (room) =>
+      rows.some((r) => r.roomId === room.id) || inSpace(room.hcCoordinatorTerminalId, room.cwd),
+  );
+  return {
+    rooms: visibleRooms,
+    rows:
+      roomId && visibleRooms.some((r) => r.id === roomId)
+        ? rows.filter((r) => r.roomId === roomId)
+        : rows,
+  };
+}
 
 const HARNESS_LABELS = Object.freeze({
   agy: "Agy",
@@ -22,7 +135,7 @@ const HARNESS_LABELS = Object.freeze({
 const HARNESS_ICONS = Object.freeze({
   agy: { icon: "icons/antigravity.svg", tint: false },
   antigravity: { icon: "icons/antigravity.svg", tint: false },
-  claude: { icon: "icons/claude.svg", tint: true },
+  claude: { icon: "icons/claude.svg", tint: false },
   codex: { icon: "icons/codex.svg", tint: false },
   gemini: { icon: "icons/antigravity.svg", tint: false },
   kiro: { icon: "icons/kiro.svg", tint: false },
@@ -130,6 +243,8 @@ export function parseAgentIdentity(fullName, rawModel = "", rawEffort = "") {
 }
 
 export function harnessIconSpec(harness, liveProgram = null) {
+  // The launcher tints Claude on an orange tile. Standalone icons use the SVG's own orange.
+  if (liveProgram?.icon === HARNESS_ICONS.claude.icon) return HARNESS_ICONS.claude;
   if (liveProgram?.icon) {
     return { icon: String(liveProgram.icon), tint: Boolean(liveProgram.tint) };
   }
@@ -282,6 +397,7 @@ function isWithinFolder(candidateCwd, folder) {
  */
 export function buildSwarmRows({
   room = null,
+  roomOnly = false,
   spaceId = "",
   spaceFolder = "",
   spaceTabIds = [],
@@ -315,11 +431,7 @@ export function buildSwarmRows({
   const pushRow = (row) => {
     if (row.terminal) seenTerminals.add(row.terminal);
     if (row.session) seenSessions.add(row.session);
-    const identity = parseAgentIdentity(
-      row.fullName,
-      row.model || row.task || "",
-      row.effort || "",
-    );
+    const identity = parseAgentIdentity(row.fullName, row.model || "", row.effort || "");
     const stage = effectiveStage(row.stage, row.status);
     const quota = quotaForHarness(row.rawHarness || row.harness, quotaAccounts);
     rows.push({
@@ -456,6 +568,7 @@ export function buildSwarmRows({
     }
   }
 
+  if (roomOnly) return rows;
   // Also include live Herdr Core terminals carrying Orkest labels or agent status that aren't already in the room.
   const scopeFolder = cleanText(room?.cwd || spaceFolder || "", 300);
   const inScopeTerminals = new Set(seenTerminals);
@@ -508,8 +621,6 @@ export function buildSwarmRows({
           Boolean(item.term?.parent && inScopeTerminals.has(item.term.parent)),
       )
     : candidateExtras;
-  const extrasToRender =
-    rows.length > 0 || scopedExtras.length > 0 ? scopedExtras : candidateExtras;
 
   for (const {
     term,
@@ -519,7 +630,7 @@ export function buildSwarmRows({
     roomLabel,
     effectiveCwd,
     effectiveBranch,
-  } of extrasToRender) {
+  } of scopedExtras) {
     const fullName = cleanText(
       labels["orkest.agent"] || term?.name || term?.program?.name || addr,
       120,
@@ -567,7 +678,6 @@ export function attentionInbox(rows, agents, snoozes, now = Date.now()) {
   const byAddress = new Map(agents.map((agent) => [agent.address, agent]));
   const inbox = { waiting: [], recent: [], snoozed: [] };
   for (const row of rows) {
-    if (!row.terminal) continue;
     const agent = byAddress.get(row.terminal);
     const status = normalizeStatus(agent?.status || row.status);
     const isWaiting =
@@ -583,7 +693,14 @@ export function attentionInbox(rows, agents, snoozes, now = Date.now()) {
       since,
       row.task,
     ]);
-    const item = { ...row, key, since, space: agent?.space_name || "", until: snoozes[key] };
+    const item = {
+      ...row,
+      status: isWaiting ? "blocked" : status,
+      key,
+      since,
+      space: agent?.space_name || "",
+      until: snoozes[key],
+    };
     if (item.until > now) inbox.snoozed.push(item);
     else if (isWaiting) inbox.waiting.push(item);
     else inbox.recent.push(item);
@@ -671,6 +788,7 @@ export function extractPeersFromChiefStatus(chiefData) {
       harness: cleanText(entry.engine || entry.harness || "", 32),
       model: cleanText(entry.model || "", 60),
       role: fallbackRole,
+      status: normalizeStatus(rawStatus),
       state: isBusy ? "busy" : "idle",
       focus: [repoName, entry.stage, taskText].filter(Boolean).join(" · ") || name,
       hcTerminalId: cleanText(entry.hcTerminalId || "", 128),
@@ -719,34 +837,64 @@ function shortPoolCode(accountId, pool, shortBase, tag) {
   return base;
 }
 
-function formatCompactCredits(credits) {
-  if (!credits || typeof credits !== "object") return "";
-  const rawText = cleanText(credits.text || "", 24);
-  const isUsd = credits.unit === "USD" || rawText.startsWith("$");
-  if (typeof credits.balance === "number" && Number.isFinite(credits.balance)) {
-    const val = credits.balance;
-    if (isUsd) {
-      if (val >= 1000) return `$${(val / 1000).toFixed(1).replace(/\.0$/u, "")}k`;
-      return rawText || `$${val.toFixed(2)}`;
-    }
-    if (val >= 1000) return `${(val / 1000).toFixed(1).replace(/\.0$/u, "")}k`;
-    return val >= 10 ? `${Math.round(val)}cr` : `${val.toFixed(1)}cr`;
+const CURRENCY_SYMBOLS = { $: "USD", "€": "EUR", "£": "GBP" };
+
+function creditLabels(credits) {
+  const raw = cleanText(credits?.text || "", 40);
+  const unit = String(credits?.unit || "").toUpperCase();
+  const symbol = raw.match(/[$€£]/u)?.[0];
+  const currency = /^[A-Z]{3}$/u.test(unit) ? unit : CURRENCY_SYMBOLS[symbol];
+  const value = credits?.balance;
+  if (currency) {
+    // Keep the provider's precision, sign, grouping and sub-cent threshold.
+    const digits = raw.replace(/^[A-Z]{3}\s+/u, "").replace(/[$€£]/u, "");
+    const text = digits ? `${currency} ${digits}` : "";
+    const compact =
+      value >= 1000 ? `${currency} ${(value / 1000).toFixed(1).replace(/\.0$/u, "")}k` : text;
+    return { text, compact };
   }
-  return cleanText(rawText, 12);
+  if (!Number.isFinite(value)) return { text: raw, compact: cleanText(raw, 12) };
+  if (value >= 1000)
+    return { text: raw, compact: `${(value / 1000).toFixed(1).replace(/\.0$/u, "")}k` };
+  const compact = value >= 10 ? `${Math.round(value)}cr` : `${value.toFixed(1)}cr`;
+  return { text: raw, compact };
 }
 
-export function parseBalanceReading(value) {
-  const match = /^(?:([A-Z]{3})\s+|([$€£]))?(-?\d{1,12}(?:\.\d{1,4})?)$/u.exec(
+export function parseBalanceReading(value, selectedCurrency = "USD") {
+  const match = /^(?:([A-Z]{3})\s+|([$€£]))?(-?\d{1,12}(?:\.\d{1,4})?)(?:\s+([A-Z]{3}))?$/u.exec(
     value.trim().toUpperCase(),
   );
   if (!match) return null;
-  const [, currency, symbol, amount] = match;
-  return `${symbol || `${currency || "USD"} `}${amount}`;
+  const [, prefix, symbol, amount, suffix] = match;
+  if ((prefix && suffix) || (symbol && symbol !== "$" && suffix)) return null;
+  const currency =
+    prefix ||
+    suffix ||
+    (symbol === "$" ? selectedCurrency : CURRENCY_SYMBOLS[symbol]) ||
+    selectedCurrency;
+  return `${currency} ${amount}`;
+}
+
+// Old desktop readings may only have a date. A later explicit clear must
+// also win over a command-line reading on the next poll.
+export function latestBalance(local, external) {
+  const externalTime = Date.parse(external?.at);
+  if (!Number.isFinite(externalTime) || !parseBalanceReading(String(external?.amount ?? ""))) {
+    return local;
+  }
+  const localTime = Date.parse(local?.at || local?.date);
+  return localTime >= externalTime ? local : external;
+}
+
+export function balanceEditor(reading) {
+  const normalized = parseBalanceReading(String(reading?.amount ?? ""));
+  const [currency, amount] = normalized?.split(" ") || ["USD", ""];
+  return { currency, amount };
 }
 
 // Recompute from the original reading on each poll. Never compound an estimate.
 export function walletBalance(reading, source) {
-  const amount = parseBalanceReading(String(reading?.amount || ""));
+  const amount = parseBalanceReading(String(reading?.amount ?? ""));
   if (!amount) return null;
   const manual = { amount, status: "Manual", detail: reading.date };
   if (!reading.at) return { ...manual, detail: `${reading.date} · Save again to estimate` };
@@ -755,10 +903,9 @@ export function walletBalance(reading, source) {
   if (!costs || costs.at !== reading.at || costs.unavailable || !Number.isFinite(costs.amount)) {
     return { ...manual, detail: `${reading.date} · Awaiting costs` };
   }
-  const symbols = { $: "USD", "€": "EUR", "£": "GBP" };
-  const unit = symbols[amount[0]] || amount.slice(0, 3);
+  const [unit, value] = amount.split(" ", 2);
   if (unit !== costs.unit) return { ...manual, detail: `${reading.date} · Currency mismatch` };
-  const confirmed = Number(amount.slice(amount.includes(" ") ? 4 : 1));
+  const confirmed = Number(value);
   const remaining = Math.round((confirmed - costs.amount) * 100) / 100;
   return {
     amount: `${unit} ${remaining.toFixed(2)}`,
@@ -778,9 +925,11 @@ export function normalizeApiUsage(payload) {
     .map((account) => ({
       label: cleanText(account.label || account.id, 56),
       provider: harnessLabel(account.provider || account.id),
-      amount: `$${account.apiUsage.amount.toFixed(2)}`,
+      amount: `${account.apiUsage.unit} ${account.apiUsage.amount.toFixed(2)}`,
       stale: account.ok === false ? "Stale" : "",
       period: "All time",
+      source: "Provider API",
+      fetchedAt: Date.parse(account.fetchedAt),
     }));
   if (!Array.isArray(payload?.apiSpending)) return usage;
   for (const item of payload.apiSpending) {
@@ -792,6 +941,8 @@ export function normalizeApiUsage(payload) {
       label: item.label,
       provider: item.label.split(" ", 1)[0],
       amount: isAvailable ? `${item.unit} ${item.amount.toFixed(2)}` : "Unavailable",
+      source: item.label.startsWith("Gemini") ? "Cloud export" : "Costs API",
+      fetchedAt: Date.parse(item.end),
       period,
     });
   }
@@ -917,7 +1068,7 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
     // A wallet can coexist with subscription windows and still matters at zero.
     for (const acc of accountsList) {
       if (!acc?.id) continue;
-      const creditsText = cleanText(acc.credits?.text || "", 40);
+      const { text: creditsText, compact: creditsCompact } = creditLabels(acc.credits);
       if (!creditsText && orderedRows.some((row) => row.accountId === acc.id)) continue;
       const details = [];
       if (acc.credits?.resetDate) details.push(`Plan resets ${acc.credits.resetDate}`);
@@ -926,7 +1077,7 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
       }
       orderedRows.push({
         id: `${acc.id}:credits`,
-        isPrepaidApi: ["openrouter", "openai", "gemini"].includes(acc.provider || acc.id),
+        isApiWallet: ["openrouter", "openai", "gemini"].includes(acc.provider || acc.id),
         unavailable: !creditsText,
         details,
         depleted: acc.credits?.level === "out",
@@ -947,12 +1098,13 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
         isRemaining: true,
         isCredits: Boolean(creditsText),
         creditsText,
-        creditsCompact: formatCompactCredits(acc.credits),
+        creditsCompact,
       });
     }
 
     for (const row of orderedRows) {
       const account = accountMeta.get(row.accountId);
+      row.fetchedAt = Date.parse(account?.fetchedAt);
       if (row.stale) {
         row.unavailable =
           row.fiveHour == null && row.weekly == null && row.otherWindows.length === 0;
@@ -1233,4 +1385,23 @@ export function formatTerminalRows(snapshot, maxLines = 28) {
   );
   while (lines.length > 0 && !lines.at(-1)) lines.pop();
   return lines.slice(-maxLines);
+}
+
+// Keep keyboard traversal in the same order as the expanded sidebar sections.
+export function groupInbox(rows, inbox, idleExpanded, selectedKey) {
+  const promoted = [...inbox.waiting, ...inbox.recent];
+  const handled = new Set([...promoted, ...inbox.snoozed].map((item) => item.id));
+  const others = rows.filter((row) => !handled.has(row.id));
+  const idle = others.filter((row) => row.status === "idle");
+  const active = others.filter((row) => row.status !== "idle");
+  const expanded =
+    idle.some((row) => row.key === selectedKey) ||
+    (idleExpanded ?? (idle.length <= 3 || promoted.length + active.length === 0));
+  return {
+    ...inbox,
+    active,
+    idle,
+    expanded,
+    visible: [...promoted, ...active, ...(expanded ? idle : [])],
+  };
 }

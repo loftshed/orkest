@@ -260,7 +260,16 @@ pub(crate) fn render_tree(base: &Path, state: &Value) -> Value {
         };
     }
     let peer = identity::session_peer(base, thread_id, Some("codex"), None, true);
-    if tmux_footer_draws(peer.as_ref()) {
+    // Shared Codex servers can serve both desktop and non-desktop threads.
+    let desktop = peer.as_ref().is_some_and(|p| {
+        p["hcTerminalId"].as_str().is_some_and(|id| !id.is_empty())
+            && p["herdrPaneId"].as_str().is_none()
+    });
+    if tmux_footer_draws(peer.as_ref())
+        || (desktop
+            && env::var("HERDR_ENV").as_deref() != Ok("1")
+            && statusline::desktop_bar_draws())
+    {
         return Value::Null;
     }
     let Some(peer) = peer else {
@@ -369,6 +378,11 @@ impl Renderer {
     }
 
     fn render(&self, state: Value) -> Value {
+        // The Desktop launcher uses --no-daemon. Its provider inherits the pane
+        // immediately, before registration, including on a timeout or cache hit.
+        if terminal::hc_terminal_id_env().is_some() && statusline::desktop_bar_draws() {
+            return Value::Null;
+        }
         let key = cache_key(&state);
         let cached = self
             .lock()
@@ -523,11 +537,44 @@ mod tests {
     }
 
     #[test]
+    fn desktop_launch_suppresses_even_unregistered_threads_and_cached_fallbacks() {
+        let _lock = lock_test_env();
+        let dir = crate::mailbox_lifecycle::tests::TestDir::new("bar");
+        let mut guard = crate::mailbox_lifecycle::tests::EnvGuard::new();
+        guard.set("HERDR_APP_HOME", &dir.path);
+        guard.set("ORCHESTRATE_HOME", &dir.path);
+        guard.set("HC_TERMINAL_ID", "t6");
+        guard.remove("HERDR_ENV");
+        guard.remove("ORKEST_TERMINAL_SERVER");
+        std::fs::create_dir_all(dir.path.join("layouts")).unwrap();
+        std::fs::create_dir_all(dir.path.join("mods/orkest-pane")).unwrap();
+        std::fs::write(dir.path.join("mods/orkest-pane/main.js"), "").unwrap();
+        std::fs::write(
+            dir.path.join("layouts/orkest.json"),
+            include_str!("../../../adapters/herdr-app/layouts/orkest.json"),
+        )
+        .unwrap();
+        std::fs::write(dir.path.join("shared.json"), r#"{"layout":"orkest"}"#).unwrap();
+        let r = renderer();
+        assert!(!r.render(json!({})).is_null());
+        let _socket =
+            std::os::unix::net::UnixListener::bind(dir.path.join("herdr-app.sock")).unwrap();
+        assert!(r.render(json!({})).is_null());
+        assert!(r.render(state("new-thread")).is_null());
+        guard.set("HERDR_ENV", "1");
+        assert!(!r.render(json!({})).is_null());
+        guard.remove("HERDR_ENV");
+        guard.remove("HC_TERMINAL_ID");
+        assert!(!r.render(json!({})).is_null());
+    }
+
+    #[test]
     fn known_threads_answer_from_the_cache_and_refresh_behind_it() {
         let _lock = lock_test_env();
         let dir = crate::mailbox_lifecycle::tests::TestDir::new("ork-statusline-mcp-cache");
         let mut env_guard = crate::mailbox_lifecycle::tests::EnvGuard::new();
         env_guard.set("ORCHESTRATE_HOME", &dir.path);
+        env_guard.remove("HC_TERMINAL_ID");
         let r = renderer();
         let first = state("019a5da8-1234-5678-9abc-123456789012");
         let key = cache_key(&first);

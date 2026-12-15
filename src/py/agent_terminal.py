@@ -480,6 +480,20 @@ def orca_terminal_context(harness: str | None) -> dict[str, str] | None:
     return context
 
 
+def refresh_hc_progress(base: Path, peer: dict[str, Any]) -> None:
+    """Refresh only the reporting session's existing local Desktop binding."""
+    if not peer.get("hcTerminalId") or peer.get("isSubagent") or peer.get("delegatedRun"):
+        return
+    ctx = hc_terminal_context(peer.get("harness"))
+    if (
+        ctx
+        and ctx["terminalId"] == peer["hcTerminalId"]
+        and ctx["socket"] == herdr_core_context.canonical_socket(peer.get("hcSocket"))
+        and ctx["session"] == peer.get("hcSession")
+    ):
+        _bind_hc(base, peer["session"], peer.get("harness"), peer, {}, ctx)
+
+
 def _bind_hc(
     base: Path,
     session: str,
@@ -500,16 +514,39 @@ def _bind_hc(
     progress = agent_progress.read(base, peer_data) or {}
     agent_name = bounded(str(peer_data.get("name") or peer_data.get("person") or ""), 64)
     harness_str = (harness or str(peer_data.get("harness") or "")).strip()
-    model_str, _, _ = _extract_model_and_effort(peer_data, payload)
+    model_str, effort_str, _ = _extract_model_and_effort(peer_data, payload)
+    selection = peer_data.get("agySelection") if harness_str == "gemini" else None
+    selection = selection if isinstance(selection, dict) else {}
+    model_str = _clean_text(selection.get("model")) or model_str
+    effort_str = bounded(_clean_text(selection.get("effort")) or effort_str, 24)
+    planner = _clean_text(selection.get("planner"))
+    executor = _clean_text(selection.get("executor"))
+    goal_str = bounded(str(progress.get("goal") or ""), 160)
     stage_str = bounded(str(progress.get("stage") or ""), 40)
-    task_str = bounded(str(progress.get("task") or ""), 80)
+    task_str = bounded(str(progress.get("task") or ""), 160)
     role_str = bounded(structural_role, 32)
     tid = ctx["terminalId"]
     sock = ctx["socket"]
     hc_session = ctx["session"]
     binary = herdr_core_context.resolve_hc_cli()
 
-    sync_key = "|".join([tid, sock, agent_name, harness_str, model_str, role_str, stage_str, task_str, matched_room_id])
+    sync_key = "|".join(
+        [
+            tid,
+            sock,
+            agent_name,
+            harness_str,
+            model_str,
+            role_str,
+            stage_str,
+            task_str,
+            matched_room_id,
+            goal_str,
+            effort_str,
+            planner,
+            executor,
+        ]
+    )
     synced_at = peer_data.get("hcSyncedAt")
     expired = (
         not isinstance(synced_at, int | float)
@@ -540,6 +577,10 @@ def _bind_hc(
                 "orkest.agent": agent_name,
                 "orkest.harness": harness_str,
                 "orkest.model": model_str,
+                "orkest.goal": goal_str,
+                "orkest.effort": effort_str,
+                "orkest.planner": planner,
+                "orkest.executor": executor,
                 "orkest.role": role_str,
                 "orkest.stage": stage_str,
                 "orkest.task": task_str,
