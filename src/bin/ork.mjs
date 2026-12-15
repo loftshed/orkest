@@ -85,6 +85,7 @@ ork label [--lines 1|2] -- codex|claude|agy|opencode|kiro [arguments]   (tmux fo
 ork progress --session ID --goal TEXT --task TEXT --stage working [--role ROLE]
 ork mention                         (agent name picker, opened by Ctrl+Alt+A)
 ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
+ork api routes|call|usage [--help]   (explicit direct APIs and usage reports)
 ork routes [--archetype <name>] [--json] [--width 120]
 ork balance set <openai|gemini> <currency> <amount>
 ork quota [--details|--line [--width N]|--json [--openai-since ISO] [--gemini-since ISO]] [--refresh]
@@ -687,6 +688,10 @@ export async function main(
   if (argv[0] === "sync") {
     process.exitCode = await runTerminal("replication_cli.py", argv.slice(1));
     return;
+  }
+  if (argv[0] === "api") {
+    const { apiCommand } = await import("../lib/api-routing.mjs");
+    return apiCommand(argv.slice(1), { stdout });
   }
   const engineShortcut = COORDINATORS.has(argv[0]) ? argv[0] : undefined;
   const resume = engineShortcut && resumeArguments(engineShortcut, argv.slice(1));
