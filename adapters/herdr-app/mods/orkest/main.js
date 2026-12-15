@@ -350,7 +350,7 @@ export default class OrkestMod extends View {
         setBadge(nextBadge);
       }
 
-      if (this.mode === "agents" && this.showScreen) {
+      if (this.showScreen) {
         await this.refreshSelectedScreen(cx);
       }
     } finally {
@@ -602,7 +602,6 @@ export default class OrkestMod extends View {
       }
       return;
     }
-    if (this.mode !== "agents") return;
     const rows = this.inbox().visible;
     if (rows.length === 0) return;
     const currentIdx = rows.findIndex((r) => r.key === this.inboxKey);
@@ -711,7 +710,7 @@ export default class OrkestMod extends View {
           .font_semibold()
           .child(`${counts.total} ${counts.total === 1 ? "agent" : "agents"}`),
       )
-      .when(counts.blocked > 0 && this.mode === "usage", (el) =>
+      .when(counts.blocked > 0, (el) =>
         el.child(
           div()
             .text_size(12)
@@ -720,7 +719,7 @@ export default class OrkestMod extends View {
             .child(`· ${counts.blocked} waiting`),
         ),
       )
-      .when(counts.working > 0 && this.mode === "agents", (el) =>
+      .when(counts.working > 0 && counts.blocked === 0, (el) =>
         el.child(div().text_size(12).text_color(t.working).child(`· ${counts.working} active`)),
       )
       .child(div().flex_1())
@@ -1084,7 +1083,7 @@ export default class OrkestMod extends View {
             .child(item.task),
         ),
       )
-      .when(Boolean(context || age), (el) =>
+      .when(Boolean(context || age || isEvent), (el) =>
         el.child(
           h_flex()
             .items_center()
@@ -1101,27 +1100,7 @@ export default class OrkestMod extends View {
             )
             .when(Boolean(age), (row) =>
               row.child(div().flex_none().text_size(12).text_color(t.dim).child(age)),
-            ),
-        ),
-      )
-      .when(isEvent, (actions) =>
-        actions.child(
-          h_flex()
-            .items_center()
-            .gap(5)
-            .pt(2)
-            .when(Boolean(item.terminal), (el) =>
-              el.child(
-                this.renderQuietButton(
-                  `open-${item.id}`,
-                  "Open",
-                  t,
-                  () => this.focusSession(item.terminal),
-                  { primary: true },
-                ),
-              ),
             )
-            .child(div().flex_1())
             .when(isEvent, (el) =>
               el.child(
                 this.renderQuietButton(
@@ -1166,6 +1145,9 @@ export default class OrkestMod extends View {
     return v_flex()
       .w_full()
       .bg(this.isBare ? t.surface : t.chrome)
+      .when(this.mode === "usage" && this.deckHeight < 400, (el) =>
+        el.max_h(88).overflow_y_scrollbar(),
+      )
       .border_t_1()
       .border_color(t.border)
       .p("10px")
@@ -1243,7 +1225,9 @@ export default class OrkestMod extends View {
         this.showScreen && this.screenTerminal === row.terminal
           ? v_flex()
               .w_full()
-              .max_h(160)
+              .max_h(
+                this.mode === "usage" ? Math.min(100, Math.floor(this.deckHeight * 0.12)) : 160,
+              )
               .p("8px")
               .rounded(6)
               .bg(t.background)
@@ -1820,6 +1804,7 @@ export default class OrkestMod extends View {
     const t = theme();
     const inbox = this.inbox();
     const counts = summarizeCounts(inbox.rows);
+    const drawerFraction = this.inboxSelection(inbox) ? 0.5 : 0.6;
     return (
       v_flex()
         .id("orkest")
@@ -1872,20 +1857,16 @@ export default class OrkestMod extends View {
               this.deckWidth = Math.floor(width / zoom);
               sizeCx.notify();
             })
-            .child(
-              v_flex()
-                .flex_1()
-                .min_h(0)
-                .overflow_hidden()
-                .when(this.mode === "agents", (el) => el.child(this.renderInbox(t, inbox))),
-            )
+            .child(v_flex().flex_1().min_h(0).overflow_hidden().child(this.renderInbox(t, inbox)))
             .child(
               v_flex()
                 .id("usage-drawer")
                 .w_full()
                 .flex_none()
                 .overflow_hidden()
-                .h(this.mode === "usage" ? this.deckHeight : 0)
+                .h(this.mode === "usage" ? Math.round(this.deckHeight * drawerFraction) : 0)
+                .bg(t.surface)
+                .when(this.mode === "usage", (el) => el.border_t(2).border_color(t.border))
                 .transition("height", { duration: 170, easing: "ease-in-out" })
                 .when(this.mode === "usage", (el) => el.child(this.renderQuota(t))),
             ),
