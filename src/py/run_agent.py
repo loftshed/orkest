@@ -1760,7 +1760,7 @@ def finish_run(
             extra=extra_event_fields,
         )
     with contextlib.suppress(Exception):
-        (result_path.parent / ".hc-mirror-stop").write_text("done\n", encoding="utf-8")
+        write_private_text(result_path.parent / ".hc-mirror-stop", "done\n")
     print_summary(result, result_path)
     return int(result["exit_code"])
 

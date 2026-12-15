@@ -35,6 +35,7 @@ import {
   wrapText,
 } from "../lib/horde-view.mjs";
 import { triggerBackgroundModelCatalogSync } from "../lib/model-catalog-sync.mjs";
+import { apiSpending } from "../lib/monitor/api-spending.mjs";
 import {
   jsonView,
   renderCompactReport,
@@ -42,7 +43,7 @@ import {
   renderReport,
   shouldUseColor,
 } from "../lib/monitor/render.mjs";
-import { getAccounts } from "../lib/monitor/store.mjs";
+import { getAccounts, loadConfig } from "../lib/monitor/store.mjs";
 import { coordinatorBrief, newRoom, observeRoom, writeCoordinatorBrief } from "../lib/rooms.mjs";
 import { cacheHome, configPath, orkFastBin, runtimeReference } from "../lib/runtime-paths.mjs";
 import { cachedQuota, loadChiefModule, readLiveChief, runHordeTui } from "./horde-tui.mjs";
@@ -85,7 +86,7 @@ ork progress --session ID --goal TEXT --task TEXT --stage working [--role ROLE]
 ork mention                         (agent name picker, opened by Ctrl+Alt+A)
 ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
 ork routes [--archetype <name>] [--json] [--width 120]
-ork quota [--details|--line [--width N]|--json] [--refresh]
+ork quota [--details|--line [--width N]|--json [--openai-since ISO] [--gemini-since ISO]] [--refresh]
 ork telemetry [--runs-dir <directory>] [--json] [--width 120]
 
 Interactive Horde opens a coordinator conversation alongside its swarm tree (default: Codex).
@@ -369,6 +370,8 @@ async function summaryCommand(argv, stdout) {
     command === "quota"
       ? {
           ...common,
+          "openai-since": { type: "string" },
+          "gemini-since": { type: "string" },
           details: { type: "boolean" },
           line: { type: "boolean" },
           refresh: { type: "boolean" },
@@ -394,11 +397,23 @@ async function summaryCommand(argv, stdout) {
     const lineWidth = values.width === undefined ? undefined : Number(values.width);
     if (lineWidth !== undefined && (!Number.isSafeInteger(lineWidth) || lineWidth < 20))
       throw new Error("--width must be a whole number of columns, at least 20");
-    const accounts = await getAccounts({ force: values.refresh === true });
+    const since = { openai: values["openai-since"], gemini: values["gemini-since"] };
+    for (const timestamp of Object.values(since)) {
+      if (timestamp === undefined) continue;
+      if (!values.json || !Number.isFinite(Date.parse(timestamp))) {
+        throw new Error("Spending windows require --json and an ISO timestamp");
+      }
+    }
+    const config = loadConfig();
+    const accounts = await getAccounts({ force: values.refresh === true, config });
     triggerBackgroundModelCatalogSync();
     let output;
-    if (values.json) output = JSON.stringify(jsonView(accounts), null, 2);
-    else if (values.line) output = renderLine(accounts, Date.now(), { width: lineWidth });
+    if (values.json) {
+      const snapshot = jsonView(accounts);
+      if (config.apiSpending)
+        snapshot.apiSpending = await apiSpending(config.apiSpending, { since });
+      output = JSON.stringify(snapshot, null, 2);
+    } else if (values.line) output = renderLine(accounts, Date.now(), { width: lineWidth });
     else {
       const render = values.details ? renderReport : renderCompactReport;
       output = render(accounts, { color: shouldUseColor(stdout), width: stdout.columns });

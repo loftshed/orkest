@@ -360,6 +360,7 @@ export function jsonView(accounts, now = Date.now()) {
       }),
       ...(a.accountEnv && typeof a.accountEnv === "object" && { accountEnv: a.accountEnv }),
       credits: creditBalance(a),
+      ...(a.apiUsage && { apiUsage: a.apiUsage }),
       ok: a.ok !== false,
       error: a.ok === false ? a.error : null,
       ...(a.probeHealth && {

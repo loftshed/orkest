@@ -434,7 +434,7 @@ class TaskArchetypeRouteTests(unittest.TestCase):
         candidates[0]["model"] = "changed"
         self.assertEqual(routes["debug-invariants"]["model"], "gpt:sol")
 
-    def test_default_routes_add_six_archetypes_without_changing_existing_roles(self) -> None:
+    def test_default_archetype_candidates_preserve_existing_roles(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "absent-config.json"
             with mock.patch.dict(os.environ, {"AGENT_EXECUTOR_CONFIG": str(config)}):
@@ -453,10 +453,17 @@ class TaskArchetypeRouteTests(unittest.TestCase):
         self.assertTrue(existing.issubset(routes))
         self.assertTrue(archetypes.issubset(routes))
         families = FAMILIES.load_families()
+        neon_fallbacks = {
+            "debug-invariants": "gemini:neon-xhigh",
+            "structural-refactor": "gemini:neon-high",
+            "independent-review": "gemini:neon-xhigh",
+        }
         for role in archetypes:
             with self.subTest(role=role):
                 candidates = ROUTES.route_candidates(role, routes)
-                self.assertEqual(len(candidates), 3)
+                self.assertEqual(len(candidates), 4 if role in neon_fallbacks else 3)
+                if role in neon_fallbacks:
+                    self.assertEqual(candidates[-1]["model"], neon_fallbacks[role])
                 for candidate in candidates:
                     self.assertTrue(candidate.get("engine") and candidate.get("model"))
                     self.assertIsNotNone(FAMILIES.parse_selector(candidate["model"], families))

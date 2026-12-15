@@ -205,7 +205,7 @@ ork progress --session ID --goal TEXT --task TEXT --stage working [--role ROLE]
 ork mention                         (agent name picker, opened by Ctrl+Alt+A)
 ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
 ork routes [--archetype <name>] [--json] [--width 120]
-ork quota [--details|--line [--width N]|--json] [--refresh]
+ork quota [--details|--line [--width N]|--json [--openai-since ISO] [--gemini-since ISO]] [--refresh]
 ork telemetry [--runs-dir <directory>] [--json] [--width 120]
 ```
 

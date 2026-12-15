@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  attentionInbox,
   buildSwarmRows,
   buildTelemetrySnapshot,
   cleanTerminalTaskTitle,
@@ -13,14 +14,164 @@ import {
   harnessLabel,
   isRedundantHarnessBadge,
   martianColorKey,
+  normalizeApiUsage,
   normalizeQuotaAccounts,
   normalizeStatus,
   parseAgentIdentity,
+  parseBalanceReading,
   shortMartianName,
   summarizeCounts,
+  walletBalance,
 } from "../../../adapters/herdr-app/mods/orkest/model.js";
 
 describe("Orkest Herdr Desktop GPUI mod view-model", () => {
+  it("ranks actionable sessions across spaces and scopes snoozes to one event", () => {
+    const now = 10_000_000;
+    const agents = [
+      { address: "t1", status: "done", since: now - 5000, space_name: "First" },
+      { address: "t2", status: "blocked", since: now - 3000, space_name: "Second", pinned: true },
+      { address: "t3", status: "idle", since: now - 2000 },
+      { address: "t4", status: "done", since: now - 3_600_000 },
+      { address: "t5", status: "done", since: now - 1000 },
+      { address: "t6", status: "done", since: now - 8000 },
+    ];
+    const rows = agents.map((agent) => ({
+      terminal: agent.address,
+      stage: agent.address === "t6" ? "waiting" : "",
+    }));
+    const first = attentionInbox(rows, agents, {}, now);
+    expect(first.waiting.map((item) => item.terminal)).toEqual(["t6", "t2"]);
+    expect(first.recent.map((item) => item.terminal)).toEqual(["t5", "t1"]);
+    const snoozes = { [first.waiting[1].key]: now + 900_000 };
+    expect(attentionInbox(rows, agents, snoozes, now).snoozed).toMatchObject([
+      { terminal: "t2", space: "Second" },
+    ]);
+    expect(attentionInbox(rows, agents, snoozes, now + 900_000).snoozed).toEqual([]);
+    agents[1].since = now;
+    expect(attentionInbox(rows, agents, snoozes, now).snoozed).toEqual([]);
+    expect(agents[1].pinned).toBe(true);
+  });
+
+  it("keeps month-to-date spend out of quota and credit rows", () => {
+    const payload = {
+      sections: [],
+      accounts: [],
+      apiSpending: [
+        { label: "OpenAI API", start: "2026-12-01T00:00:00Z", unit: "USD", amount: 0 },
+        { label: "Gemini API", start: "2026-12-01T00:00:00Z", unavailable: true },
+      ],
+    };
+    expect(normalizeApiUsage(payload)).toMatchObject([
+      { amount: "USD 0.00" },
+      { amount: "Unavailable" },
+    ]);
+    expect(normalizeQuotaAccounts(payload)).toEqual([]);
+  });
+
+  it("preserves manual balance currencies and distinguishes zero from missing data", () => {
+    expect(parseBalanceReading("0")).toBe("USD 0");
+    expect(parseBalanceReading("cad 12.40")).toBe("CAD 12.40");
+    expect(parseBalanceReading("$1.25")).toBe("$1.25");
+    expect(parseBalanceReading("")).toBeNull();
+    expect(parseBalanceReading("25%")).toBeNull();
+  });
+
+  it("recomputes estimates from confirmed credit and rejects stale or mismatched costs", () => {
+    const reading = { amount: "$25", date: "2026-11-30", at: "2026-11-30T14:32:00Z" };
+    const costs = { at: reading.at, amount: 3.51, unit: "USD" };
+    const source = { amount: 90, sinceReading: costs };
+    const estimate = walletBalance(reading, source);
+    expect(estimate).toMatchObject({ status: "Estimated", amount: "USD 21.49" });
+    expect(walletBalance(reading, source)).toEqual(estimate);
+    expect(walletBalance({ ...reading, amount: "USD 3.51" }, source).amount).toBe("USD 0.00");
+    expect(walletBalance(null, source)).toBeNull();
+    for (const input of [
+      null,
+      {},
+      { sinceReading: { ...costs, unit: "CAD" } },
+      { sinceReading: { ...costs, unavailable: true } },
+    ]) {
+      expect(walletBalance(reading, input)).toMatchObject({ status: "Manual", amount: "$25" });
+    }
+    expect(walletBalance({ ...reading, at: undefined }, source).status).toBe("Manual");
+    expect(walletBalance({ ...reading, at: "2026-12-01T10:00:00Z" }, source).status).toBe("Manual");
+  });
+
+  it("drops expired measurements until refresh, preserving independent windows and credit", () => {
+    const account = {
+      id: "personal",
+      ok: false,
+      credits: { text: "2 cr" },
+      windows: [
+        { windowMins: 300, resetAwaitingRefresh: true },
+        { windowMins: 10_080, resetAwaitingRefresh: false },
+      ],
+    };
+    const snapshot = {
+      accounts: [account],
+      sections: [
+        { label: "5h", entries: [{ accountId: "personal", pct: 93 }] },
+        { label: "wk", entries: [{ accountId: "personal", pct: 11 }] },
+      ],
+    };
+    expect(normalizeQuotaAccounts(snapshot)[0]).toMatchObject({
+      fiveHour: null,
+      weekly: 11,
+      stale: "Reset awaiting refresh",
+    });
+    account.windows[1].resetAwaitingRefresh = true;
+    const rows = normalizeQuotaAccounts(snapshot);
+    expect(rows[0]).toMatchObject({ unavailable: true, weekly: null });
+    expect(buildTelemetrySnapshot({}, rows).fuelStrip.map((item) => item.fullCredits)).toEqual([
+      "2 cr",
+    ]);
+  });
+
+  it("keeps spend, zero balances, and quotas distinct beyond five pools", () => {
+    const snapshot = {
+      accounts: [
+        { id: "codex", credits: { text: "85 cr", balance: 85 } },
+        {
+          id: "openrouter",
+          apiUsage: { unit: "USD", amount: 25 },
+          credits: { text: "$0.00", balance: 0, hasCredits: false },
+        },
+        {
+          id: "kiro",
+          credits: { text: "10 cr", resetDate: "2027-01-01" },
+          notes: ["Bonus: 10 cr left"],
+        },
+        { id: "offline", ok: false },
+        { id: "old", ok: false },
+      ],
+      sections: [
+        {
+          label: "wk",
+          entries: ["codex", "old", "a", "b", "c"].map((accountId) => ({ accountId, pct: 50 })),
+        },
+        { label: "1d", entries: [{ accountId: "a", pct: 60 }] },
+      ],
+      exhausted: [{ accountId: "spent", window: "wk" }],
+    };
+    const rows = normalizeQuotaAccounts(snapshot);
+    expect(normalizeApiUsage(snapshot)).toMatchObject([{ label: "openrouter", amount: "$25.00" }]);
+    expect(rows.filter((row) => row.isCredits).map((row) => row.creditsText)).toEqual([
+      "85 cr",
+      "$0.00",
+      "10 cr",
+    ]);
+    expect(rows.filter((row) => row.isPrepaidApi).map((row) => row.accountId)).toEqual([
+      "openrouter",
+    ]);
+    expect(rows.find((row) => row.accountId === "a").otherWindows).toMatchObject([
+      { windowLabel: "1d", percent: 60 },
+    ]);
+    expect(rows.find((row) => row.accountId === "spent").weekly).toBe(0);
+    expect(rows.find((row) => row.accountId === "old").stale).toBe("Stale");
+    expect(rows.find((row) => row.accountId === "offline").unavailable).toBe(true);
+    expect(buildTelemetrySnapshot({}, rows).fuelStrip).toHaveLength(9);
+  });
+
   it("merges room conductor, agents, and labeled live hc terminals cleanly", () => {
     const room = {
       id: "room-1",
@@ -317,7 +468,7 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       shortCode: "OR",
       isCredits: true,
       creditsText: "$49.79",
-      creditsCompact: "$50",
+      creditsCompact: "$49.79",
     });
 
     const peers = extractPeersFromChiefStatus({
@@ -391,7 +542,7 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     expect(telemetry.quotaByHarness.opencode).toMatchObject({
       short: "OR",
       isCredits: true,
-      creditsCompact: "$50",
+      creditsCompact: "$49.79",
     });
     expect(telemetry.quotaByHarness.kiro).toMatchObject({
       short: "KI",
@@ -401,7 +552,7 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     expect(telemetry.fuelStrip[3]).toMatchObject({
       short: "OR",
       isCredits: true,
-      creditsText: "$50",
+      creditsText: "$49.79",
     });
     expect(telemetry.fuelStrip[4]).toMatchObject({
       short: "KI",
