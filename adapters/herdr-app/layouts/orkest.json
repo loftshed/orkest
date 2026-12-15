@@ -246,8 +246,10 @@
                 "outside": "chrome"
               },
               "divider": {
-                "width": 1,
-                "color": "border"
+                "width": 2,
+                "color": "border",
+                "hover": "accent",
+                "active": "accent"
               },
               "children": [
                 {

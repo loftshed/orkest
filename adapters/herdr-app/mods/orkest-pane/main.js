@@ -2,21 +2,26 @@
 // Two rows keep the current task visible as pane width changes.
 /* eslint-disable unicorn/max-nested-calls -- GPUI fluent element trees compose nested .child(...) calls. */
 
-import { h_flex, v_flex } from "gpui-base";
+import { Button, h_flex, v_flex } from "gpui-base";
 import { div, image, svg, View } from "gpui-kit";
-import {
-  checking,
-  exec,
-  window as herdrWindow,
-  home,
-  panes,
-  props,
-  run,
-  settings,
-  shared,
-  terminals,
-  theme,
-} from "herdr";
+import { home, panes, props, run, settings, shared, terminals, theme } from "herdr";
+
+// Only existing HTTPS destinations from agent progress. Never infer a host from a ticket number.
+export function taskLinks(task, goal) {
+  const links = [];
+  for (const match of [task, goal]
+    .join(" ")
+    .matchAll(
+      /https:\/\/[\w.-]+(?::\d+)?\/(?:[\w.~-]+\/)*(pull|merge_requests|browse)\/(\d+|[A-Z][A-Z0-9_]*-\d+)(?=$|[\s),.;!?#/\]])/gu,
+    )) {
+    const [url, kind, id] = match;
+    const isTicket = kind === "browse";
+    if (isTicket !== id.includes("-") || links.some((link) => link.url === url)) continue;
+    const prefix = { pull: "PR #", merge_requests: "MR !", browse: "" }[kind];
+    links.push({ url, label: prefix + id });
+  }
+  return links;
+}
 
 const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
 
@@ -167,10 +172,6 @@ function programInk(baseTheme, background) {
 
 export default class OrkestPane extends View {
   init() {
-    this.usageKey = "";
-    this.usage = null;
-    this.usageTimer = null;
-
     this.isHovered = false;
     this.isCopied = false;
     this.barWidth = 720;
@@ -178,116 +179,8 @@ export default class OrkestPane extends View {
   }
 
   close() {
-    this.usageKey = "";
-    this.usageTimer?.cancel?.();
     this.copyTimer?.cancel?.();
     this.copyTimer = null;
-  }
-
-  watchUsage(cx, session, terminal, model) {
-    if (checking()) return;
-    const key = session && terminal ? JSON.stringify([session, terminal, model]) : "";
-    if (key === this.usageKey) return;
-    this.usageTimer?.cancel?.();
-    this.usageKey = key;
-    this.usage = null;
-    if (!key) return;
-    const read = (timerCx) => {
-      if (herdrWindow()?.visible === false || key !== this.usageKey) return;
-      timerCx.spawn(async (asyncCx) => {
-        let reading = null;
-        try {
-          const result = await exec(
-            home() + "/.cache/orchestrate/bin/ork-fast",
-            ["desktop-usage", session, terminal, model],
-            { timeout: 2000 },
-          );
-          if (result.code === 0) reading = JSON.parse(result.stdout);
-        } catch {
-          /* Keep other pane controls available without a local cache. */
-        }
-        if (key !== this.usageKey) return;
-        this.usage = reading;
-        asyncCx.notify();
-      });
-    };
-    read(cx);
-    this.usageTimer = cx.timer.every(45_000, read);
-  }
-
-  renderUsage(t, width) {
-    const reading = this.usage;
-    const age = reading?.at ? Math.max(0, Math.floor((Date.now() - reading.at) / 60_000)) : null;
-    const isExpired = age !== null && age >= 60;
-    const stale = reading?.stale || isExpired;
-    const windows = ["5h", "7d"].filter((key) => !isExpired && Number.isFinite(reading?.[key]));
-    const credit = !isExpired && reading?.credit;
-    const isEmpty = !credit && windows.length === 0;
-    const values = windows.map((key) => key + " " + reading[key] + "%");
-    const detail = isEmpty
-      ? "No matching recent reading · Refresh in Usage"
-      : [
-          credit || values.join(" · "),
-          "remaining",
-          stale && "stale",
-          age === 0 ? "just now" : age + "m ago",
-        ]
-          .filter(Boolean)
-          .join(" · ");
-    const isCompact = width < 520;
-    const shown = isCompact ? windows.slice(-1) : windows;
-    return h_flex()
-      .flex_none()
-      .gap(7)
-      .items_center()
-      .px(8)
-      .h(23)
-      .rounded(6)
-      .bg(t.background)
-      .tooltip(detail)
-      .when(isEmpty, (el) => el.child(div().text_size(12).text_color(t.dim).child("Usage —")))
-      .when(!isEmpty && stale, (el) =>
-        el.child(div().text_size(12).text_color(t.accent).child("Stale")),
-      )
-      .when(Boolean(credit), (el) =>
-        el.child(div().font_semibold().text_size(13).text_color(t.foreground).child(credit)),
-      )
-      .children(
-        shown.map((key) => {
-          const pct = reading[key];
-          const color = pct <= 15 ? t.blocked : t.done;
-          return h_flex()
-            .items_center()
-            .gap(5)
-            .child(div().text_size(12).text_color(t.muted).child(key))
-            .when(width >= 740, (inner) =>
-              inner.child(
-                div()
-                  .w(32)
-                  .h(5)
-                  .rounded(3)
-                  .bg(t.raised)
-                  .when(pct > 0, (track) =>
-                    track.child(
-                      div()
-                        .h(5)
-                        .w(Math.max(2, Math.round(pct * 0.32)))
-                        .rounded(3)
-                        .bg(color),
-                    ),
-                  ),
-              ),
-            )
-            .child(
-              div()
-                .font_semibold()
-                .text_size(13)
-                .text_color(pct <= 15 ? t.blocked : t.foreground)
-                .child(pct + "%"),
-            );
-        }),
-      )
-      .when(!isEmpty, (el) => el.child(div().text_size(12).text_color(t.muted).child("left")));
   }
 
   renderActionButton(t, id, iconName, label, command, args) {
@@ -440,12 +333,11 @@ export default class OrkestPane extends View {
       .when(this.isHovered, (el) => this.appendHoverControls(el, paneId, paneInfo, t));
   }
 
-  render(cx) {
+  render() {
     const paneId = props()?.pane;
     const allPanes = panes();
     const paneInfo = allPanes.find((item) => item.pane === paneId);
     if (!paneInfo) {
-      this.watchUsage(cx, "");
       return div();
     }
 
@@ -465,7 +357,6 @@ export default class OrkestPane extends View {
     );
 
     if (!isAgentPane) {
-      this.watchUsage(cx, "");
       return this.renderPlainShellHeader(
         paneId,
         paneInfo,
@@ -526,7 +417,6 @@ export default class OrkestPane extends View {
     const width = this.barWidth / (Number(settings().zoom) || 1);
     const available = width - (this.isHovered ? 94 : 0) - (paneInfo.zoomed ? 88 : 0);
     const model = planner && executor ? planner + " → " + executor : identity.modelShort;
-    this.watchUsage(cx, sessionKey, paneInfo.terminal, rawModel || model);
     const effort = identity.effortLabel || rawEffort;
     const st = paneInfo.status;
     const state =
@@ -544,7 +434,8 @@ export default class OrkestPane extends View {
     ]
       .filter(Boolean)
       .join("\n");
-    const showGoal = width >= 790 && goal && goal !== task;
+    const links = taskLinks(rawTask, goal).slice(0, width >= 700 ? 2 : Number(width >= 360));
+    const showGoal = width >= 790 && goal && goal !== task && links.length === 0;
     const showStage =
       width >= 465 && stage && !["working", "complete", "done", "idle", "blocked"].includes(stage);
     const progIcon = renderProgramIcon(paneInfo.program, 16, t.muted);
@@ -629,8 +520,8 @@ export default class OrkestPane extends View {
                       .truncate()
                       .max_w(available * 0.34)
                       .font_medium()
-                      .text_size(14)
-                      .text_color(t.foreground)
+                      .text_size(13)
+                      .text_color(t.dim)
                       .child(model),
                   ),
                 )
@@ -647,7 +538,7 @@ export default class OrkestPane extends View {
                 .flex_1()
                 .min_w(0)
                 .truncate()
-                .text_size(14)
+                .text_size(13)
                 .text_color(t.dim)
                 .tooltip(paneInfo.cwd)
                 .child("·  " + repo),
@@ -707,11 +598,42 @@ export default class OrkestPane extends View {
               .flex_1()
               .truncate()
               .text_size(15)
-              .font_medium()
+              .font_semibold()
               .text_color(t.foreground)
               .child(task),
           )
-          .when(width >= 280, (el) => el.child(this.renderUsage(t, width))),
+          .children(
+            links.map(({ url, label }) =>
+              Button.new("task-link-" + paneId + "-" + url)
+                .tab_stop(true)
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(23)
+                .max_w(125)
+                .px(6)
+                .rounded(5)
+                .bg(t.background)
+                .text_size(12.5)
+                .font_semibold()
+                .text_color(t.working)
+                .cursor_pointer()
+                .accessibility_label("Open " + label)
+                .tooltip(url)
+                .hover((style) => style.text_color(t.accent))
+                .focus((style) => style.border_2().border_color(t.accent))
+                .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+                .on_click((_ev, cx) => {
+                  cx.stop_propagation();
+                  cx.open_url(url);
+                })
+                .child(
+                  div()
+                    .truncate()
+                    .child(label + " ↗"),
+                ),
+            ),
+          ),
       );
   }
 }
