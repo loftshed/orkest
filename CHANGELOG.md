@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.107.0
+
+- feat(herdr): add a pinned partial-height Usage drawer and linked agent tasks (#306)
+
 ## 0.106.0
 
 - feat(api): add explicit provider routing and read-only usage reports (#305)
