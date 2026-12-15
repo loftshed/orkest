@@ -89,7 +89,7 @@ class TestMailboxDaemonInstall(unittest.TestCase):
         with mock.patch.object(
             installer.shutil,
             "which",
-            side_effect=lambda name: (
+            side_effect=lambda name, *, path=None: (
                 "/synthetic/bin/" + name if name in {"claude", "codex", "agy", "opencode"} else None
             ),
         ):
@@ -390,7 +390,7 @@ class TestMailboxDaemonInstall(unittest.TestCase):
             mock.patch.object(
                 installer.shutil,
                 "which",
-                side_effect=lambda name: (
+                side_effect=lambda name, *, path=None: (
                     "/synthetic/bin/" + name if name in {"claude", "codex", "agy", "opencode"} else None
                 ),
             ),
@@ -414,7 +414,7 @@ class TestMailboxDaemonInstall(unittest.TestCase):
             mock.patch.object(
                 installer.shutil,
                 "which",
-                side_effect=lambda name: (
+                side_effect=lambda name, *, path=None: (
                     "/synthetic/bin/" + name if name in {"claude", "codex", "agy", "opencode"} else None
                 ),
             ),
