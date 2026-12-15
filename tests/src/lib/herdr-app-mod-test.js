@@ -18,20 +18,20 @@ import {
   harnessLabel,
   isRedundantHarnessBadge,
   martianColorKey,
-  MODES,
   normalizeApiUsage,
   normalizeQuotaAccounts,
   normalizeStatus,
   parseAgentIdentity,
   parseBalanceReading,
+  quotaWindow,
   shortMartianName,
   summarizeCounts,
+  usageSummary,
   walletBalance,
 } from "../../../adapters/herdr-app/mods/orkest/model.js";
 
 describe("Orkest Herdr Desktop GPUI mod view-model", () => {
   it("routes legacy views to Agents and Usage", () => {
-    expect(MODES.map((m) => m.label)).toEqual(["Agents", "Usage"]);
     expect(["swarm", "peers", "chief", "inbox", "quota", "usage"].map(destination)).toEqual([
       "agents",
       "agents",
@@ -40,6 +40,35 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       "usage",
       "usage",
     ]);
+  });
+
+  it("summarizes the lowest remaining window without counting cash or missing values", () => {
+    const now = 1_000_000;
+    const state = {
+      quotaAccounts: [
+        { label: "A", fiveHour: null, weekly: 63 },
+        { label: "B", fiveHour: 8, weekly: 42 },
+        { isCredits: true, weekly: 0 },
+      ],
+      quotaUpdatedAt: "12:00",
+      quotaFetchedAtMs: now,
+      apiUsage: [],
+    };
+    expect(usageSummary(state, now)).toMatchObject({
+      label: "Low · 5h 8%",
+      detail: "B",
+      warning: true,
+    });
+    state.quotaAccounts[1].weekly = 0;
+    expect(usageSummary(state, now).label).toBe("Out · 7d 0%");
+    expect(usageSummary(state, now + 300_000).label).toBe("Cached · 5m ago");
+    state.quotaAccounts[1].weekResetAt = now;
+    expect(usageSummary(state, now).label).toBe("Reset pending");
+    state.quotaAccounts[0].stale = "Stale";
+    expect(usageSummary(state, now).label).toBe("Stale readings");
+    expect(usageSummary({ ...state, quotaFailed: true }, now).label).toBe("Refresh failed");
+    expect(usageSummary({ ...state, quotaAccounts: [] }, now).label).toBe("No quota data");
+    expect(usageSummary({ ...state, quotaUpdatedAt: "" }, now).label).toBe("Quotas & balances");
   });
 
   it("keeps current space strict even when folders overlap or no agents match", () => {
@@ -126,6 +155,55 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     agents[1].since = now;
     expect(attentionInbox(rows, agents, snoozes, now).snoozed).toEqual([]);
     expect(agents[1].pinned).toBe(true);
+  });
+
+  it("distinguishes missing, exhausted, low and expired quota windows", () => {
+    const now = Date.parse("2026-01-01T12:00:00Z");
+    const at = now + 3_600_000;
+    expect(quotaWindow(null, true)).toMatchObject({ value: null, status: "No data" });
+    expect(quotaWindow(0, true)).toMatchObject({ value: 0, status: "Out", reset: "Reset unknown" });
+    expect(quotaWindow(85, false, "", at, now)).toEqual({
+      value: 15,
+      status: "Low",
+      reset: "Resets in 1h",
+    });
+    expect(quotaWindow(16, true, "", at, now)).toMatchObject({ status: "" });
+    expect(quotaWindow(10, true, "1h", at, at)).toMatchObject({
+      value: null,
+      status: "Awaiting refresh",
+    });
+    const [row] = normalizeQuotaAccounts(
+      {
+        sections: [
+          {
+            label: "7d",
+            entries: [{ accountId: "a", pct: 0, resetsAt: new Date(at).toISOString() }],
+          },
+        ],
+      },
+      now,
+    );
+    expect(row.weekly).toBe(0);
+    expect(row.weekResetAt).toBe(new Date(at).toISOString());
+  });
+
+  it("keeps zero Canadian cash and spend visible when formatted text is absent", () => {
+    const payload = {
+      sections: [],
+      accounts: [
+        {
+          id: "account",
+          credits: { balance: 0, unit: "CAD" },
+          apiUsage: { unit: "CAD", amount: 0 },
+        },
+      ],
+    };
+    expect(normalizeQuotaAccounts(payload)[0].creditsText).toBe("CAD 0.00");
+    expect(normalizeApiUsage(payload)[0]).toMatchObject({
+      amount: "CAD 0.00",
+      label: "account",
+      period: "All time",
+    });
   });
 
   it("keeps month-to-date spend out of quota and credit rows", () => {

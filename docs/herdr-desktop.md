@@ -37,7 +37,9 @@ herdr-app check ~/.config/herdr-app/mods/orkest-pane
 
 - **Switch to the Orkest layout**: Open **Settings → Look** (or run `herdr-app do layout.switch '{"name":"orkest"}'`) and choose **orkest**.
   - Click **Orkest** in the top-right tab strip (right next to **Files** and **Changes**) or press `Ctrl+Alt+S` to toggle the docked Orkest panel, remembered per Space.
-  - The Orkest layout uses HERDR’s per-pane header with `position: bottom`. The first row shows identity, model, effort, repository and state. The second shows stage, goal and current task. Narrow panes prioritize the task. Hover over the work row for the full details, including planner and executor models when reported. The usage badge shows remaining 5-hour and 7-day quota where available, or credit for credit-based accounts. Narrow panes prioritize the weekly window. Hover for the reading age and both available windows. The bar reads the local Monitor cache every 45 seconds while visible. It never triggers a provider refresh. A dash means no matching recent reading. Refresh in **Usage**. Hover over the bar to access pane controls. Plain shells retain folder and branch information.
+  - Drag the dock divider to adjust the panel from 300 to 900 pixels. The width is shared with Files and Changes.
+  - HERDR’s native pane header uses `position: bottom`. The bar shows the agent, state and task, with model, effort and workspace when space permits. Hover over the task for full details or over the bar for pane controls. Plain shells retain folder and branch information.
+  - Explicit HTTPS pull request, merge request and Jira issue URLs in the agent’s task or goal become clickable links. Hover to check the destination. The bar shows one link at 360 pixels and two at 700 pixels. Bare numbers and issue keys do not trigger lookups.
 - **Start Orkest agents from `+` New Tab**: Click `+` (or press `Ctrl+Shift+T`) to launch `Orkest · Claude`, `Orkest · Codex`, `Orkest · Antigravity`, or `Orkest · OpenCode` directly in a native Herdr tab.
 - **Global shortcuts** (added only if unbound):
   - `Ctrl+Alt+S`: Toggle the Orkest dock on the `orkest` layout, or split the Orkest mod beside the active pane on other layouts (`main`, `terminals`).
@@ -57,14 +59,17 @@ Inside any Herdr Desktop terminal (`HC_TERMINAL_ID` set):
 ## Using the native Orkest GPUI mod
 
 - **Agents** starts in **This space**. Choose **All spaces** to include other spaces and unplaced mailbox peers. Blocked agents and unseen completions from the past hour appear first. **Snooze 15m** hides an event until it expires or you restore it. Select an active room to filter the directory and select it again to clear.
-- Click a linked agent to open the existing session. The row chevron opens Copy, Peek, Keep or Park, Screen and steering where available. Toggle **Steer** to **Mailbox** for a queued message. A busy terminal can fall back to its linked mailbox. **New mission** opens the Chief composer for the current workspace.
+- **Current** marks the focused terminal. Click a linked agent to open the existing session. The row chevron opens Copy, Peek, Keep or Park, Screen and steering where available. Toggle **Steer** to **Mailbox** for a queued message. A busy terminal can fall back to its linked mailbox. **New mission** opens the Chief composer for the current workspace.
 - HERDR’s agent rail retains navigation, pins, helper folding and grouping by space.
-- **Usage** shows quotas and reset periods, credit balances, API balances and spending together. The check time belongs to the view. Individual source ages and stale indicators describe the underlying readings. Quota polling runs while viewing Usage. Choose **Refresh** there to force a check.
+- **Usage** expands from the bottom of the dock. The toggle stays pinned below the drawer. Usage scrolls independently and takes 60% of the panel body, or half when agent details are open. The agent list stays usable above it. At 640 pixels or wider, API balances and spending sit side by side.
+- The closed bar summarizes the last reading without polling. It shows the tightest quota window or a warning. After five minutes it shows the snapshot age. Hover over the toggle for account details when available.
+- **Usage** shows quotas and reset periods, credit balances, API balances and spending together. The last successful refresh is local to this view. Each account has its own reading age. A failed refresh keeps the previous snapshot marked stale. **Low** means 15% or less remains, **Out** means zero, and **No data** means no reading for that window. Quota polling runs while viewing Usage. Choose **Refresh** there to force a check.
 - Expand Kiro for plan details. OpenAI and Gemini show **Manual** or **Estimated**. Choose the provider name with ↗ to open billing. **Set balance** or **Edit** accepts CAD or USD. For Gemini, enter the combined prepaid balance and eligible credits in the same currency. Blank clears the reading.
 
 ### Keyboard shortcuts inside the Orkest mod
 
-- `1` opens Agents and `4` opens Usage. Legacy shortcuts `2`, `3` and `5` open New mission, all-space Agents and current-space Agents respectively.
+- Use Tab to focus controls. Escape from a balance editor cancels the edit and focuses the drawer toggle. Escape from the open toggle collapses the drawer. Text fields keep their own keyboard input.
+- `1` opens Agents and `4` toggles Usage when the dock or drawer toggle has focus. Legacy shortcuts `2`, `3` and `5` open New mission, all-space Agents and current-space Agents respectively.
 - `↑` / `↓` or `j` / `k` select an agent. `Enter` focuses the session, `p` peeks and `s` toggles the screen preview.
 - `r` refreshes the current view. `Esc` dismisses the mission composer, preview or overlay.
 

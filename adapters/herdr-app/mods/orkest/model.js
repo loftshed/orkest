@@ -1,11 +1,6 @@
 // Pure view-model helpers for the Orkest Herdr Desktop GPUI mod.
 // No `gpui-kit` or `herdr` runtime imports so this module is directly unit-testable in Node.
 
-export const MODES = Object.freeze([
-  { id: "agents", label: "Agents", shortcut: "1" },
-  { id: "usage", label: "Usage", shortcut: "4" },
-]);
-
 export function destination(command) {
   return ["quota", "usage"].includes(command) ? "usage" : "agents";
 }
@@ -848,7 +843,8 @@ function creditLabels(credits) {
   if (currency) {
     // Keep the provider's precision, sign, grouping and sub-cent threshold.
     const digits = raw.replace(/^[A-Z]{3}\s+/u, "").replace(/[$€£]/u, "");
-    const text = digits ? `${currency} ${digits}` : "";
+    const display = digits || (Number.isFinite(value) ? value.toFixed(2) : "");
+    const text = display ? `${currency} ${display}` : "";
     const compact =
       value >= 1000 ? `${currency} ${(value / 1000).toFixed(1).replace(/\.0$/u, "")}k` : text;
     return { text, compact };
@@ -920,7 +916,8 @@ export function normalizeApiUsage(payload) {
   const accounts = Array.isArray(payload?.accounts) ? payload.accounts : [];
   const usage = accounts
     .filter(
-      (account) => account?.apiUsage?.unit === "USD" && Number.isFinite(account.apiUsage.amount),
+      (account) =>
+        /^[A-Z]{3}$/u.test(account?.apiUsage?.unit) && Number.isFinite(account.apiUsage.amount),
     )
     .map((account) => ({
       label: cleanText(account.label || account.id, 56),
@@ -933,10 +930,11 @@ export function normalizeApiUsage(payload) {
     }));
   if (!Array.isArray(payload?.apiSpending)) return usage;
   for (const item of payload.apiSpending) {
-    const isAvailable = Number.isFinite(item.amount);
+    const isAvailable = !item.unavailable && Number.isFinite(item.amount) && Boolean(item.unit);
+    const since = item.start ? `Since ${item.start.slice(0, 10)} UTC` : "Period unavailable";
     const period = item.latestUsage
       ? `Month to date · net · latest usage ${item.latestUsage.slice(0, 10)}`
-      : `Since ${item.start.slice(0, 10)} UTC`;
+      : since;
     usage.push({
       label: item.label,
       provider: item.label.split(" ", 1)[0],
@@ -981,7 +979,7 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
     for (const section of sections) {
       const windowMins = Number(section?.windowMins || 0);
       const isFiveHour = windowMins === 300 || section?.label === "5h";
-      const isWeekly = windowMins === 10_080 || section?.label === "wk";
+      const isWeekly = windowMins === 10_080 || ["wk", "7d"].includes(section?.label);
 
       const entries = Array.isArray(section?.entries) ? section.entries : [];
       for (const entry of entries) {
@@ -1027,7 +1025,7 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
         // Sections omit rollover flags. Only infer a reset when all pools of
         // this duration agree, keeping independent windows and wallets intact.
         const windows = accountMeta.get(entry.accountId)?.windows;
-        const duration = windowMins || { "5h": 300, wk: 10_080 }[section.label];
+        const duration = windowMins || { "5h": 300, wk: 10_080, "7d": 10_080 }[section.label];
         const matches =
           Array.isArray(windows) && duration
             ? windows.filter((w) => w.windowMins === duration)
@@ -1045,9 +1043,11 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
         if (isFiveHour) {
           row.fiveHour = pct;
           row.fiveReset = reset;
+          row.fiveResetAt = entry.resetsAt;
         } else if (isWeekly) {
           row.weekly = pct;
           row.weekReset = reset;
+          row.weekResetAt = entry.resetsAt;
           if (typeof entry.resetsAt === "string") {
             const remMs = Date.parse(entry.resetsAt) - nowMs;
             if (Number.isFinite(remMs) && remMs > 0) {
@@ -1059,7 +1059,12 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
           }
         }
         if (!isFiveHour && !isWeekly) {
-          row.otherWindows.push({ windowLabel: section.label || "Other", percent: pct, reset });
+          row.otherWindows.push({
+            windowLabel: section.label || "Other",
+            percent: pct,
+            reset,
+            resetAt: entry.resetsAt,
+          });
         }
         if (entry.expiring) row.expiringSoon = true;
       }
@@ -1178,6 +1183,8 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
       weekly,
       fiveReset,
       weekReset,
+      fiveResetAt: account.fiveHourResetsAt ?? account.five_hour?.resets_at ?? account.resetsAt5h,
+      weekResetAt: account.weeklyResetsAt ?? account.seven_day?.resets_at ?? account.resetsAt7d,
       pacePct: null,
       surplusPts: null,
       advice: "",
@@ -1396,7 +1403,10 @@ export function groupInbox(rows, inbox, idleExpanded, selectedKey) {
   const active = others.filter((row) => row.status !== "idle");
   const expanded =
     idle.some((row) => row.key === selectedKey) ||
-    (idleExpanded ?? (idle.length <= 3 || promoted.length + active.length === 0));
+    (idleExpanded ??
+      (idle.length <= 3 ||
+        idle.some((row) => row.current) ||
+        promoted.length + active.length === 0));
   return {
     ...inbox,
     active,
@@ -1404,4 +1414,64 @@ export function groupInbox(rows, inbox, idleExpanded, selectedKey) {
     expanded,
     visible: [...promoted, ...active, ...(expanded ? idle : [])],
   };
+}
+
+// Legacy account rows report utilization. Monitor sections already report remaining quota.
+export function quotaWindow(percent, remaining, reset, resetAt, now = Date.now()) {
+  const at = typeof resetAt === "number" ? resetAt : Date.parse(resetAt);
+  if (Number.isFinite(at) && at <= now)
+    return { value: null, status: "Awaiting refresh", reset: "" };
+  const amount = clampPercent(percent);
+  if (amount == null) return { value: null, status: "No data", reset: "" };
+  const value = remaining === false ? 100 - amount : amount;
+  let status = "";
+  if (value === 0) status = "Out";
+  else if (value <= 15) status = "Low";
+  const countdown = formatResetCountdown(at, now) || reset;
+  return { value, status, reset: countdown ? `Resets in ${countdown}` : "Reset unknown" };
+}
+
+// The closed drawer only summarizes the last snapshot. Never add provider polling here.
+export function usageSummary(
+  { quotaAccounts, quotaFailed, quotaUpdatedAt, quotaFetchedAtMs, isFetchingQuota, apiUsage },
+  now = Date.now(),
+) {
+  if (quotaFailed) return { label: "Refresh failed", warning: true };
+  if (isFetchingQuota) return { label: "Updating…" };
+  if (!quotaUpdatedAt) return { label: "Quotas & balances" };
+  if (quotaFetchedAtMs && now - quotaFetchedAtMs >= 300_000)
+    return {
+      label: "Cached · " + formatRelativeAge(quotaFetchedAtMs, now) + " ago",
+      warning: true,
+    };
+  let lowest;
+  let isMissing = false;
+  for (const row of quotaAccounts) {
+    if (row.stale) return { label: "Stale readings", warning: true };
+    if (row.unavailable) isMissing = true;
+    if (row.isCredits) continue;
+    const windows = [
+      ["5h", row.fiveHour, row.fiveResetAt],
+      ["7d", row.weekly, row.weekResetAt],
+      ...(row.otherWindows || []).map((item) => [item.windowLabel, item.percent, item.resetAt]),
+    ];
+    for (const [period, percent, resetAt] of windows) {
+      if (percent == null) continue;
+      const cell = quotaWindow(percent, row.isRemaining, "", resetAt, now);
+      if (cell.value == null) return { label: "Reset pending", warning: true };
+      if (!lowest || cell.value < lowest.value) lowest = { ...cell, period, account: row.label };
+    }
+  }
+  if (lowest?.status)
+    return {
+      label: `${lowest.status} · ${lowest.period} ${lowest.value}%`,
+      detail: lowest.account,
+      warning: true,
+    };
+  if (isMissing || apiUsage.some((row) => row.amount === "Unavailable" || row.stale))
+    return { label: "Missing readings", warning: true };
+  if (lowest)
+    return { label: `Min ${lowest.period} · ${lowest.value}% left`, detail: lowest.account };
+  if (quotaAccounts.length > 0) return { label: "Balances & spend" };
+  return { label: "No quota data", warning: true };
 }

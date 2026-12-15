@@ -2,7 +2,7 @@
 // Agents and Usage share a single dock or floating view.
 /* eslint-disable unicorn/max-nested-calls -- GPUI fluent element trees compose nested .child(...) calls. */
 
-import { Button, h_flex, Input, InputState, Tab, Tabs, v_flex } from "gpui-base";
+import { Button, h_flex, Input, InputState, ScrollHandle, Toggle, v_flex } from "gpui-base";
 import { div, image, svg, View } from "gpui-kit";
 import {
   agents,
@@ -10,6 +10,7 @@ import {
   checking,
   closeOverlay,
   exec,
+  focused,
   hc,
   window as herdrWindow,
   home,
@@ -44,12 +45,13 @@ import {
   groupInbox,
   harnessIconSpec,
   latestBalance,
-  MODES,
   normalizeApiUsage,
   normalizeQuotaAccounts,
   parseBalanceReading,
+  quotaWindow,
   statusLabel,
   summarizeCounts,
+  usageSummary,
   walletBalance,
 } from "./model.js";
 
@@ -104,6 +106,10 @@ export default class OrkestMod extends View {
         : `${home()}/.cache/orchestrate/mailbox-v1`;
 
     this.focusHandle = cx.focus_handle();
+    this.drawerFocus = cx.focus_handle();
+    this.agentScroll = ScrollHandle.new();
+    this.deckHeight = 0;
+    this.deckWidth = 0;
     this.missionInput = InputState.new({ placeholder: "New mission goal for Chief…" });
 
     this.externalBalances = new Map();
@@ -112,6 +118,16 @@ export default class OrkestMod extends View {
     this.balanceInput = InputState.new({ placeholder: "0.00" });
     this.balanceInput.on("submit", (_event, eventCx) => this.saveBalance(eventCx));
 
+    for (const input of [this.balanceInput, this.missionInput, this.inboxInput]) {
+      input.on("focus", (_event, eventCx) => {
+        this.focusedInput = input;
+        eventCx.notify();
+      });
+      input.on("blur", (_event, eventCx) => {
+        if (this.focusedInput === input) this.focusedInput = null;
+        eventCx.notify();
+      });
+    }
     this.rooms = [];
     this.lastSpaceId = "";
     this.chiefStatus = null;
@@ -121,6 +137,7 @@ export default class OrkestMod extends View {
     this.apiSpending = [];
     this.quotaFetchedAtMs = 0;
     this.quotaUpdatedAt = "";
+    this.quotaFailed = false;
     this.showScreen = false;
     this.screenLines = [];
     this.screenTerminal = "";
@@ -165,6 +182,8 @@ export default class OrkestMod extends View {
     this.missionInput?.release?.();
     this.balanceInput?.release?.();
     this.focusHandle?.release?.();
+    this.drawerFocus?.release?.();
+    this.agentScroll.release();
   }
 
   async applyCommand(command, asyncCx) {
@@ -275,19 +294,27 @@ export default class OrkestMod extends View {
             }
             if (forceQuota) args.push("--refresh");
             const quotaData = await this.runOrkJson(args, 45_000);
-            this.apiSpending = Array.isArray(quotaData?.apiSpending) ? quotaData.apiSpending : [];
-            this.quotaFailed = !quotaData;
-            if (!quotaData && !this.isDisposed) {
-              this.setBanner("Quota refresh failed. Check ork quota.", "blocked");
+            if (this.isDisposed) return;
+            if (
+              !Array.isArray(quotaData?.sections) &&
+              !Array.isArray(quotaData?.accounts) &&
+              !Array.isArray(quotaData)
+            ) {
+              this.quotaFailed = true;
+              return;
             }
-            if (quotaData && !this.isDisposed) {
-              this.quotaAccounts = normalizeQuotaAccounts(quotaData);
-              this.apiUsage = normalizeApiUsage(quotaData);
-              this.quotaFetchedAtMs = Date.now();
-              const stamp = new Date(this.quotaFetchedAtMs);
-              this.quotaUpdatedAt = `${String(stamp.getHours()).padStart(2, "0")}:${String(stamp.getMinutes()).padStart(2, "0")}`;
-              if (!checking()) this.publishTelemetry();
-            }
+            const accounts = normalizeQuotaAccounts(quotaData);
+            const usage = normalizeApiUsage(quotaData);
+            this.apiSpending = Array.isArray(quotaData.apiSpending) ? quotaData.apiSpending : [];
+            this.quotaAccounts = accounts;
+            this.apiUsage = usage;
+            this.quotaFailed = false;
+            this.quotaFetchedAtMs = Date.now();
+            const stamp = new Date(this.quotaFetchedAtMs);
+            this.quotaUpdatedAt = `${stamp.getMonth() + 1}/${stamp.getDate()} · ${String(stamp.getHours()).padStart(2, "0")}:${String(stamp.getMinutes()).padStart(2, "0")}`;
+            if (!checking()) this.publishTelemetry();
+          } catch {
+            this.quotaFailed = true;
           } finally {
             this.isFetchingQuota = false;
             if (!this.isDisposed) quotaCx.notify();
@@ -323,7 +350,7 @@ export default class OrkestMod extends View {
         setBadge(nextBadge);
       }
 
-      if (this.mode === "agents" && this.showScreen) {
+      if (this.showScreen) {
         await this.refreshSelectedScreen(cx);
       }
     } finally {
@@ -348,7 +375,10 @@ export default class OrkestMod extends View {
 
   navigate(command) {
     this.mode = destination(command);
-    this.showMission = command === "chief";
+    if (this.mode === "agents") {
+      this.editingWallet = null;
+      this.showMission = command === "chief";
+    }
     if (!["peers", "swarm", "inbox"].includes(command)) {
       return;
     }
@@ -506,15 +536,48 @@ export default class OrkestMod extends View {
     });
   }
 
+  toggleUsage(open, cx) {
+    this.mode = open ? "usage" : "agents";
+    if (!open) this.editingWallet = null;
+    this.drawerFocus.focus();
+    cx.notify();
+    if (
+      open &&
+      (!this.quotaFetchedAtMs ||
+        this.quotaFailed ||
+        Date.now() - this.quotaFetchedAtMs >= QUOTA_TTL_MS)
+    ) {
+      cx.spawn(async (asyncCx) => {
+        await this.refreshAll(asyncCx);
+      });
+    }
+  }
+
   handleKeyDown(event, cx) {
     const key = event?.key || "";
-    const shortcut = { 1: "agents", 2: "chief", 3: "peers", 4: "usage", 5: "inbox" }[key];
+    const atRoot = this.focusHandle.is_focused();
+    const atDrawer = this.drawerFocus?.is_focused();
+    if (key === "escape" && !atRoot && (!atDrawer || this.editingWallet)) {
+      cx.stop_propagation();
+      if (this.mode === "usage") {
+        this.editingWallet = null;
+        this.drawerFocus.focus();
+      } else this.focusHandle.focus();
+      cx.notify();
+      return;
+    }
+    if (!atRoot && !atDrawer) return;
+    if (key === "4" || (key === "escape" && this.mode === "usage" && !this.editingWallet)) {
+      cx.stop_propagation();
+      this.toggleUsage(this.mode !== "usage", cx);
+      return;
+    }
+    // Enter and Space on the native toggle belong to GPUI.
+    if (atDrawer && (key === "enter" || key === "space")) return;
+    const shortcut = { 1: "agents", 2: "chief", 3: "peers", 5: "inbox" }[key];
     if (shortcut) {
       this.navigate(shortcut);
-      if (shortcut === "usage")
-        cx.spawn(async (asyncCx) => {
-          await this.refreshAll(asyncCx);
-        });
+      this.focusHandle.focus();
       cx.notify();
       return;
     }
@@ -525,7 +588,10 @@ export default class OrkestMod extends View {
       return;
     }
     if (key === "escape") {
-      if (this.showMission) {
+      if (this.editingWallet) {
+        this.editingWallet = null;
+        cx.notify();
+      } else if (this.showMission) {
         this.showMission = false;
         cx.notify();
       } else if (this.showScreen) {
@@ -536,7 +602,6 @@ export default class OrkestMod extends View {
       }
       return;
     }
-    if (this.mode !== "agents") return;
     const rows = this.inbox().visible;
     if (rows.length === 0) return;
     const currentIdx = rows.findIndex((r) => r.key === this.inboxKey);
@@ -578,10 +643,6 @@ export default class OrkestMod extends View {
     }
   }
 
-  renderEmblem(t) {
-    return svg("mods/orkest/orkest.svg").size(15).flex_none().text_color(t.accent);
-  }
-
   renderHarnessIcon(iconPath, tint, size, color) {
     if (!iconPath) return div().size(size).flex_none();
     return tint
@@ -594,34 +655,34 @@ export default class OrkestMod extends View {
     return typeof raw === "string" && raw.trim() ? raw.trim() : "";
   }
 
-  quotaBarColor(pct, isRemaining, t, { quiet = true } = {}) {
-    if (isRemaining) {
-      if (pct <= 15) return t.blocked;
-      if (pct <= 30) return t.working;
-      return quiet ? `${t.foreground}62` : `${t.accent}cc`;
-    }
-    if (pct >= 85) return t.blocked;
-    if (pct >= 65) return t.working;
-    return quiet ? `${t.foreground}62` : `${t.accent}cc`;
+  control(id, t) {
+    return Button.new(id)
+      .tab_stop(true)
+      .cursor_pointer()
+      .focus((style) =>
+        style.bg(t.selected).text_color(t.foreground).border_2().border_color(t.accent),
+      );
   }
 
   renderQuietButton(id, childContent, t, onClick, { primary = false, disabled = false } = {}) {
-    return Button.new(id)
+    return this.control(id, t)
       .disabled(disabled)
+      .tab_stop(!disabled)
       .flex()
       .items_center()
       .justify_center()
       .gap("4px")
-      .px("8px")
-      .py("4px")
+      .px(7)
+      .h(29)
+      .flex_none()
       .rounded(6)
       .border_1()
       .border_color(primary ? t.accent : t.border)
-      .bg(primary ? t.selected : t.raised)
-      .text_color(t.foreground)
-      .text_xs()
+      .bg(primary ? t.accent : t.raised)
+      .text_color(primary ? t.background : t.foreground)
+      .text_size(12.5)
       .font_weight(primary ? 600 : 500)
-      .hover((el) => el.bg(t.hover))
+      .hover((el) => el.bg(t.selected).text_color(t.foreground))
       .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
       .on_click((ev, cx) => {
         cx.stop_propagation();
@@ -631,144 +692,114 @@ export default class OrkestMod extends View {
   }
 
   renderHeader(t, counts) {
-    const context =
-      counts.working > 0
-        ? `${counts.working} active`
-        : `${counts.total} agent${counts.total === 1 ? "" : "s"}`;
-    const fallback = this.isFetchingQuota || this.isRefreshing ? "Checking…" : "No reading";
-    const checked = this.quotaUpdatedAt ? `Checked ${this.quotaUpdatedAt}` : fallback;
-    const refreshChild =
-      this.isRefreshing || this.isFetchingQuota
-        ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.muted).spin(900)
-        : "Refresh";
-
-    return v_flex()
+    const refreshing = this.isFetchingQuota;
+    return h_flex()
       .w_full()
-      .bg(t.chrome)
+      .flex_none()
+      .h(44)
+      .px(10)
+      .gap(5)
+      .items_center()
       .border_b_1()
       .border_color(t.border)
       .child(
-        h_flex()
-          .w_full()
-          .h(this.isBare ? 32 : 38)
-          .px(this.isBare ? "14px" : "12px")
-          .items_center()
-          .justify_between()
-          .gap("8px")
-          .child(
-            h_flex()
-              .items_center()
-              .gap("7px")
-              .min_w(0)
-              .child(this.renderEmblem(t))
-              .child(
-                div()
-                  .text_size(this.isBare ? 15 : 16)
-                  .font_semibold()
-                  .text_color(t.foreground)
-                  .child("Orkest"),
-              )
-              .child(
-                counts.blocked > 0 && this.mode !== "usage"
-                  ? div()
-                      .flex_none()
-                      .px("6px")
-                      .h(18)
-                      .flex()
-                      .items_center()
-                      .rounded(5)
-                      .bg(`${t.blocked}26`)
-                      .text_size(10.5)
-                      .font_semibold()
-                      .text_color(t.blocked)
-                      .child(`${counts.blocked} waiting`)
-                  : div()
-                      .text_xs()
-                      .text_color(t.dim)
-                      .child(this.mode === "usage" ? checked : context),
-              ),
-          )
-          .child(
-            h_flex()
-              .items_center()
-              .gap("4px")
-              .child(
-                this.renderQuietButton("ork-refresh", refreshChild, t, (_e, cx) => {
-                  cx.spawn(async (asyncCx) => {
-                    await this.refreshAll(asyncCx, { forceQuota: this.mode === "usage" });
-                  });
-                }),
-              )
-              .child(
-                this.overlayId
-                  ? this.renderQuietButton("ork-close", "Close", t, () => {
-                      closeOverlay(this.overlayId);
-                    })
-                  : this.renderQuietButton("ork-float", "Pop out…", t, () => {
-                      this.openFloatingDesk();
-                    }),
-              ),
-          ),
+        div()
+          .min_w(0)
+          .truncate()
+          .text_size(15)
+          .font_semibold()
+          .child(`${counts.total} ${counts.total === 1 ? "agent" : "agents"}`),
+      )
+      .when(counts.blocked > 0, (el) =>
+        el.child(
+          div()
+            .text_size(12)
+            .font_semibold()
+            .text_color(t.blocked)
+            .child(`· ${counts.blocked} waiting`),
+        ),
+      )
+      .when(counts.working > 0 && counts.blocked === 0, (el) =>
+        el.child(div().text_size(12).text_color(t.working).child(`· ${counts.working} active`)),
+      )
+      .child(div().flex_1())
+      .child(
+        this.renderQuietButton(
+          "ork-refresh",
+          refreshing ? "Updating" : "Refresh",
+          t,
+          (_e, cx) => {
+            cx.spawn(async (asyncCx) => {
+              await this.refreshAll(asyncCx, { forceQuota: this.mode === "usage" });
+            });
+          },
+          { disabled: refreshing },
+        ).accessibility_label("Refresh"),
+      )
+      .child(
+        this.overlayId
+          ? this.renderQuietButton("ork-close", "Close", t, () => closeOverlay(this.overlayId))
+          : this.renderQuietButton("ork-float", "Pop out", t, () => this.openFloatingDesk()),
+      );
+  }
+
+  renderUsageToggle(t) {
+    const isOpen = this.mode === "usage";
+    const summary = usageSummary(this);
+    const action = isOpen ? "Collapse" : "Expand";
+    const summaryText =
+      this.deckWidth >= 380 && summary.detail
+        ? summary.label + " · " + summary.detail
+        : summary.label;
+    const hint = [action + " usage", summary.detail, summary.label, this.quotaUpdatedAt]
+      .filter(Boolean)
+      .join(" · ");
+    const toggle = Toggle.new("usage-toggle")
+      .pressed(isOpen)
+      .track_focus(this.drawerFocus)
+      .tab_stop(true)
+      .accessibility_label(hint)
+      .cursor_pointer()
+      .flex()
+      .items_center()
+      .w_full()
+      .h(42)
+      .flex_none()
+      .gap(8)
+      .px(12)
+      .bg(t.raised)
+      .text_color(t.foreground)
+      .border_t_1()
+      .border_color(t.border)
+      .hover((style) => style.bg(t.selected))
+      .focus((style) => style.border_2().border_color(t.accent))
+      .on_change((next, cx) => this.toggleUsage(next, cx))
+      .child(div().text_size(15).font_semibold().child("Usage"))
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(12.5)
+          .text_color(summary.warning ? t.blocked : t.muted)
+          .child(isOpen ? "" : summaryText),
       )
       .child(
         div()
-          .w_full()
-          .px(this.isBare ? "10px" : "12px")
-          .pb(0)
-          .pt(this.isBare ? "2px" : "0px")
-          .child(
-            Tabs.new("orkest-modes")
-              .h_flex()
-              .w_full()
-              .gap(6)
-              .children(
-                MODES.map((mode) => {
-                  const isSelected = this.mode === mode.id;
-                  return Tab.new(`mode-${mode.id}`)
-                    .selected(isSelected)
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .py("5px")
-                    .px("1px")
-                    .border_b(2)
-                    .border_color(isSelected ? t.accent : t.chrome)
-                    .text_color(isSelected ? t.accent : t.muted)
-                    .text_size(14)
-                    .font_weight(isSelected ? 600 : 500)
-                    .hover((el) => (isSelected ? el : el.bg(t.hover).text_color(t.foreground)))
-                    .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-                    .on_click((_ev, cx) => {
-                      cx.stop_propagation();
-                      this.navigate(mode.id);
-                      cx.notify();
-                      if (
-                        mode.id === "usage" &&
-                        (this.quotaAccounts.length === 0 ||
-                          Date.now() - this.quotaFetchedAtMs >= QUOTA_TTL_MS)
-                      ) {
-                        cx.spawn(async (asyncCx) => {
-                          await this.refreshAll(asyncCx);
-                        });
-                      }
-                    })
-                    .child(
-                      mode.id === "usage" &&
-                        (this.quotaFailed ||
-                          this.quotaAccounts.some((acc) => acc.stale || acc.unavailable))
-                        ? "Usage · Check data"
-                        : mode.label,
-                    );
-                }),
-              ),
-          ),
+          .flex_none()
+          .text_size(13)
+          .font_semibold()
+          .text_color(t.accent)
+          .child(isOpen ? "Collapse ▾" : "Expand ▴"),
       );
+    return div().flex_none().w_full().h(42).tooltip(hint).child(toggle);
   }
 
   inbox() {
     const { rows, rooms } = this.directory();
     const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
+    const current = focused()?.agent;
+    for (const row of rows) row.current = Boolean(current && current === row.terminal);
     const inbox = attentionInbox(rows, agents(), snoozes);
     return { rows, rooms, ...groupInbox(rows, inbox, this.idleExpanded, this.inboxKey) };
   }
@@ -791,7 +822,7 @@ export default class OrkestMod extends View {
             .pb(3)
             .child(div().size(6).rounded_full().bg(color))
             .child(div().text_size(14).font_semibold().child(title))
-            .child(div().text_xs().text_color(t.dim).child(String(items.length))),
+            .child(div().text_size(12.5).text_color(t.dim).child(String(items.length))),
         )
         .children(items.map((item) => this.renderInboxItem(t, item, selected?.key === item.key)));
     return v_flex()
@@ -803,6 +834,7 @@ export default class OrkestMod extends View {
           .flex_1()
           .min_h(0)
           .overflow_y_scrollbar()
+          .track_scroll(this.agentScroll)
           .px(10)
           .gap(5)
           .child(
@@ -867,6 +899,9 @@ export default class OrkestMod extends View {
                   "room-" + room.id,
                   div()
                     .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .tooltip(room.title || room.task || room.id)
                     .child(
                       (this.requestedRoom === room.id ? "✓ " : "") +
                         (room.title || room.task || room.id),
@@ -888,8 +923,10 @@ export default class OrkestMod extends View {
           .when(inbox.idle.length > 0, (el) =>
             el
               .child(
-                h_flex()
-                  .id("idle-toggle")
+                this.control("idle-toggle", t)
+                  .flex()
+                  .justify_start()
+                  .w_full()
                   .items_center()
                   .gap(6)
                   .h(30)
@@ -966,6 +1003,7 @@ export default class OrkestMod extends View {
         el.border_l(3).border_color(isEvent ? t[item.status] : t.accent),
       )
       .id(`inbox-${item.id}`)
+      .tooltip(item.terminal ? "Open session" : "Show details")
       .cursor_pointer()
       .hover((el) => el.bg(t.hover))
       .on_click((_ev, cx) => {
@@ -989,39 +1027,31 @@ export default class OrkestMod extends View {
               .tooltip(item.fullName)
               .child(item.shortName),
           )
+          .child(div().flex_1())
+          .when(item.current, (el) =>
+            el.child(div().text_size(12).font_semibold().text_color(t.accent).child("Current")),
+          )
           .child(
             div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
+              .flex_none()
+              .font_semibold()
               .text_size(12)
-              .text_color(t.dim)
-              .tooltip(context)
-              .child(context),
+              .text_color(t[item.status] || t.dim)
+              .child(item.status === "blocked" ? "Waiting" : statusLabel(item.status)),
           )
-          .when(!isEvent && item.status !== "idle", (el) =>
-            el.child(
-              div()
-                .flex_none()
-                .font_semibold()
-                .text_size(12)
-                .text_color(t[item.status] || t.dim)
-                .child(statusLabel(item.status)),
-            ),
-          )
-          .when(Boolean(age), (el) =>
-            el.child(div().flex_none().text_size(12).text_color(t.dim).child(age)),
-          )
+
           .when(!isSnoozed, (el) =>
             el.child(
-              Button.new(`details-${item.id}`)
-                .size(24)
+              this.control(`details-${item.id}`, t)
+                .size(28)
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(5)
-                .accessibility_label(`Details for ${item.shortName}`)
+                .accessibility_label(
+                  `${isSelected ? "Hide" : "Show"} details for ${item.shortName}`,
+                )
                 .tooltip(isSelected ? "Hide details" : "Show details and mailbox")
                 .bg(isSelected ? t.chrome : t.raised)
                 .hover((style) => style.bg(t.selected))
@@ -1049,28 +1079,28 @@ export default class OrkestMod extends View {
             .text_size(13)
             .text_color(item.status === "idle" ? t.dim : t.foreground)
             .tooltip(item.task)
-            .when(!isSelected && !isEvent, (text) => text.truncate())
+            .when(!isSelected && !isEvent && !item.current, (text) => text.truncate())
             .child(item.task),
         ),
       )
-      .when(isEvent, (actions) =>
-        actions.child(
+      .when(Boolean(context || age || isEvent), (el) =>
+        el.child(
           h_flex()
             .items_center()
-            .gap(5)
-            .pt(2)
-            .when(Boolean(item.terminal), (el) =>
-              el.child(
-                this.renderQuietButton(
-                  `open-${item.id}`,
-                  "Open",
-                  t,
-                  () => this.focusSession(item.terminal),
-                  { primary: true },
-                ),
-              ),
+            .gap(6)
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(12)
+                .text_color(t.dim)
+                .tooltip(context)
+                .child(context),
             )
-            .child(div().flex_1())
+            .when(Boolean(age), (row) =>
+              row.child(div().flex_none().text_size(12).text_color(t.dim).child(age)),
+            )
             .when(isEvent, (el) =>
               el.child(
                 this.renderQuietButton(
@@ -1097,14 +1127,14 @@ export default class OrkestMod extends View {
 
   renderScreenChildren(t) {
     if (this.screenLoading) {
-      return [div().text_xs().text_color(t.muted).child("Reading terminal…")];
+      return [div().text_size(12.5).text_color(t.muted).child("Reading terminal…")];
     }
     if (this.screenLines.length === 0) {
-      return [div().text_xs().text_color(t.muted).child("No screen output yet")];
+      return [div().text_size(12.5).text_color(t.muted).child("No screen output yet")];
     }
     return this.screenLines.map((line) =>
       div()
-        .text_xs()
+        .text_size(12.5)
         .text_color(t.foreground)
         .child(line || " "),
     );
@@ -1115,6 +1145,9 @@ export default class OrkestMod extends View {
     return v_flex()
       .w_full()
       .bg(this.isBare ? t.surface : t.chrome)
+      .when(this.mode === "usage" && this.deckHeight < 400, (el) =>
+        el.max_h(88).overflow_y_scrollbar(),
+      )
       .border_t_1()
       .border_color(t.border)
       .p("10px")
@@ -1192,7 +1225,9 @@ export default class OrkestMod extends View {
         this.showScreen && this.screenTerminal === row.terminal
           ? v_flex()
               .w_full()
-              .max_h(160)
+              .max_h(
+                this.mode === "usage" ? Math.min(100, Math.floor(this.deckHeight * 0.12)) : 160,
+              )
               .p("8px")
               .rounded(6)
               .bg(t.background)
@@ -1221,19 +1256,7 @@ export default class OrkestMod extends View {
               ),
             ),
           )
-          .child(
-            Input.new(this.inboxInput)
-              .flex_1()
-              .min_w(0)
-              .px("8px")
-              .py("5px")
-              .rounded(6)
-              .bg(t.input)
-              .border_1()
-              .border_color(t.input)
-              .text_color(t.foreground)
-              .text_xs(),
-          )
+          .child(this.renderInput(this.inboxInput, t))
           .child(
             this.renderQuietButton(
               "act-send",
@@ -1253,23 +1276,25 @@ export default class OrkestMod extends View {
       );
   }
 
+  renderInput(input, t) {
+    return Input.new(input)
+      .flex_1()
+      .min_w(0)
+      .px(8)
+      .py(5)
+      .rounded(6)
+      .bg(t.input)
+      .border_1()
+      .border_color(this.focusedInput === input ? t.accent : t.border)
+      .text_color(t.foreground)
+      .text_size(13);
+  }
+
   renderMission(t) {
     return h_flex()
       .w_full()
       .gap(5)
-      .child(
-        Input.new(this.missionInput)
-          .flex_1()
-          .min_w(0)
-          .px("8px")
-          .py("5px")
-          .rounded(6)
-          .bg(t.input)
-          .border_1()
-          .border_color(t.input)
-          .text_color(t.foreground)
-          .text_xs(),
-      )
+      .child(this.renderInput(this.missionInput, t))
       .child(
         this.renderQuietButton(
           "chief-spawn",
@@ -1283,104 +1308,122 @@ export default class OrkestMod extends View {
       );
   }
 
-  renderQuotaCell(percent, reset, acc, mono, t) {
-    const cell = v_flex().w(76).flex_none().items_end().gap(2);
-    if (percent == null) return cell.child(div().text_xs().text_color(t.dim).child("—"));
-    const color = this.quotaBarColor(percent, acc.isRemaining, t, { quiet: false });
-    return cell
-      .tooltip(reset ? `Resets in ${reset}` : "Reset time unavailable")
+  renderQuotaCell(label, percent, reset, resetAt, acc, t) {
+    const cell = quotaWindow(percent, acc.isRemaining, reset, resetAt);
+    const isMissing = cell.value == null;
+    const color = cell.status ? t.blocked : t.working;
+    return v_flex()
+      .flex_1()
+      .min_w(0)
+      .gap(3)
       .child(
         h_flex()
           .w_full()
           .items_center()
+          .h(22)
           .gap(5)
-          .child(
-            div()
-              .flex_1()
-              .h(4)
-              .rounded(2)
-              .bg(`${t.foreground}20`)
-              .child(div().h_full().w(`${percent}%`).rounded(2).bg(color)),
+          .child(div().text_size(13).font_semibold().text_color(t.muted).child(label))
+          .child(div().flex_1())
+          .when(Boolean(cell.status), (el) =>
+            el.child(
+              div()
+                .text_size(12)
+                .font_semibold()
+                .text_color(isMissing ? t.dim : color)
+                .child(cell.status),
+            ),
           )
-          .child(
-            div()
-              .w(34)
-              .text_right()
-              .text_size(12)
-              .font_semibold()
-              .text_color(acc.stale ? t.muted : t.foreground)
-              .when(Boolean(mono), (el) => el.font_family(mono))
-              .child(`${percent}%`),
+          .when(!isMissing, (el) =>
+            el.child(
+              div()
+                .text_size(15)
+                .font_bold()
+                .text_color(cell.status ? color : t.foreground)
+                .child(cell.value + "%"),
+            ),
           ),
       )
-      .when(Boolean(reset), (el) =>
-        el.child(div().text_size(11).text_color(t.muted).child(`↻ ${reset}`)),
+      .child(
+        div()
+          .w_full()
+          .h(6)
+          .rounded(3)
+          .bg(t.input)
+          .when(cell.value > 0, (el) =>
+            el.child(
+              div()
+                .h_full()
+                .rounded(3)
+                .w(cell.value + "%")
+                .bg(color),
+            ),
+          ),
+      )
+      .when(Boolean(cell.reset), (el) =>
+        el.child(div().text_size(12).text_color(t.dim).child(cell.reset)),
       );
   }
 
-  renderQuotaPool(acc, mono, t) {
-    const [name, ...parts] = acc.label.split(" · ");
-    if (parts.length > 1 && parts.at(-1) === "all models") parts.pop();
-    const subtitle = parts.join(" · ");
-    const hints = [acc.label, acc.advice];
-    if (acc.expiringSoon) hints.push("Use before reset");
-    if (typeof acc.surplusPts === "number") hints.push(`${acc.surplusPts} vs pace`);
-    const status = acc.stale || (acc.unavailable ? "Unavailable" : "");
+  renderQuotaPool(acc, t) {
     const age = formatRelativeAge(acc.fetchedAt) || "age unknown";
-    const hasStandard = acc.fiveHour != null || acc.weekly != null;
+    const status = acc.stale?.split(" · ", 1)[0] || (acc.unavailable ? "Unavailable" : "");
+    const other = acc.otherWindows || [];
+    const isStandard = acc.fiveHour != null || acc.weekly != null || other.length === 0;
     return v_flex()
       .w_full()
       .flex_none()
       .px(12)
-      .py(6)
-      .gap(3)
+      .py(9)
+      .gap(5)
       .border_b_1()
       .border_color(t.border)
       .child(
         h_flex()
           .w_full()
-          .when(hasStandard, (row) => row.items_start())
-          .gap(10)
+          .gap(8)
+          .items_center()
           .child(
-            v_flex()
+            div()
               .min_w(0)
               .flex_1()
-              .tooltip(hints.filter(Boolean).join(" · "))
-              .child(this.renderQuotaLabel({ ...acc, label: name }, t))
-              .when(Boolean(subtitle), (el) =>
-                el.child(div().pl(21).truncate().text_size(11).text_color(t.muted).child(subtitle)),
-              ),
+              .tooltip([acc.label, acc.accountId, acc.advice].filter(Boolean).join(" · "))
+              .child(this.renderQuotaLabel(acc, t)),
           )
-          .when(hasStandard, (el) =>
-            el
-              .child(this.renderQuotaCell(acc.fiveHour, acc.fiveReset, acc, mono, t))
-              .child(this.renderQuotaCell(acc.weekly, acc.weekReset, acc, mono, t)),
-          )
-          .when(!hasStandard && Boolean(status), (el) =>
-            el.child(div().text_size(11).text_color(t.accent).child(status)),
+          .child(
+            div()
+              .flex_none()
+              .text_size(12)
+              .text_color(t.dim)
+              .child("Monitor · " + age),
           ),
       )
-      .when(!status, (el) =>
+      .when(Boolean(status), (el) =>
+        el.child(div().text_size(12).font_semibold().text_color(t.accent).child(status)),
+      )
+      .when(isStandard && !acc.unavailable, (el) =>
         el.child(
-          div()
-            .pl(21)
-            .text_size(11)
-            .text_color(t.dim)
-            .child("Monitor · " + age),
-        ),
-      )
-      .when(hasStandard && Boolean(status), (el) =>
-        el.child(div().pl(21).text_size(11).text_color(t.accent).child(status)),
-      )
-      .children(
-        (acc.otherWindows || []).map((item) =>
           h_flex()
             .w_full()
-            .items_center()
-            .justify_between()
-            .pl(21)
-            .child(div().text_xs().text_color(t.muted).child(item.windowLabel))
-            .child(this.renderQuotaCell(item.percent, item.reset, acc, mono, t)),
+            .items_start()
+            .gap(16)
+            .child(this.renderQuotaCell("5h", acc.fiveHour, acc.fiveReset, acc.fiveResetAt, acc, t))
+            .child(this.renderQuotaCell("7d", acc.weekly, acc.weekReset, acc.weekResetAt, acc, t)),
+        ),
+      )
+      .children(
+        other.map((item) =>
+          h_flex()
+            .w_full()
+            .child(
+              this.renderQuotaCell(
+                item.windowLabel,
+                item.percent,
+                item.reset,
+                item.resetAt,
+                acc,
+                t,
+              ),
+            ),
         ),
       );
   }
@@ -1420,6 +1463,7 @@ export default class OrkestMod extends View {
     const at = new Date().toISOString();
     localStorage.setItem(this.editingWallet, JSON.stringify({ amount, at, date: at.slice(0, 10) }));
     this.editingWallet = null;
+    this.focusHandle.focus();
     this.quotaFetchedAtMs = 0;
     this.bannerText = "";
     cx.notify();
@@ -1449,10 +1493,14 @@ export default class OrkestMod extends View {
           .justify_between()
           .gap(6)
           .child(
-            Button.new(`billing-${wallet.id}`)
+            this.control(`billing-${wallet.id}`, t)
+              .flex()
+              .items_center()
+              .h(29)
+              .accessibility_label("Open " + wallet.label + " billing dashboard")
               .text_size(12.5)
               .font_medium()
-              .text_color(t.foreground)
+              .text_color(t.working)
               .tooltip("Open billing dashboard")
               .hover((el) => el.text_color(t.accent))
               .on_click((_event, cx) => cx.open_url(wallet.url))
@@ -1465,10 +1513,10 @@ export default class OrkestMod extends View {
               .when(!isEditing && !balance, (el) =>
                 el.child(
                   div()
-                    .text_size(10.5)
+                    .text_size(12)
                     .text_color(t.muted)
                     .tooltip("API keys cannot read your balance. Open billing to check it.")
-                    .child("Manual"),
+                    .child("Not set"),
                 ),
               )
               .when(!isEditing && Boolean(balance), (el) =>
@@ -1492,7 +1540,7 @@ export default class OrkestMod extends View {
           ),
       )
       .when(wallet.id === "gemini", (row) =>
-        row.child(div().text_size(11).text_color(t.muted).child("Prepaid + eligible credits")),
+        row.child(div().text_size(12).text_color(t.muted).child("Prepaid + eligible credits")),
       )
       .when(isEditing, (row) =>
         row.child(
@@ -1515,16 +1563,7 @@ export default class OrkestMod extends View {
                 ),
               ),
             )
-            .child(
-              Input.new(this.balanceInput)
-                .flex_1()
-                .min_w(0)
-                .px(8)
-                .py(5)
-                .rounded(5)
-                .bg(t.input)
-                .text_xs(),
-            )
+            .child(this.renderInput(this.balanceInput, t))
             .child(
               this.renderQuietButton("save-balance", "Save", t, (_ev, cx) => this.saveBalance(cx)),
             ),
@@ -1533,11 +1572,11 @@ export default class OrkestMod extends View {
       .when(!isEditing && Boolean(balance), (row) =>
         row
           .child(
-            div().text_size(11).text_color(t.muted).child(`${balance.status} · ${balance.detail}`),
+            div().text_size(12).text_color(t.muted).child(`${balance.status} · ${balance.detail}`),
           )
           .when(Boolean(balance.latest), (el) =>
             el.child(
-              div().text_size(11).text_color(t.dim).child(`Latest usage · ${balance.latest}`),
+              div().text_size(12).text_color(t.dim).child(`Latest usage · ${balance.latest}`),
             ),
           ),
       );
@@ -1559,7 +1598,7 @@ export default class OrkestMod extends View {
       );
     const usage = this.apiUsage;
     const windows = this.quotaAccounts.filter((acc) => !acc.isCredits);
-    const heading = (title, control) =>
+    const heading = (title) =>
       h_flex()
         .w_full()
         .flex_none()
@@ -1568,65 +1607,95 @@ export default class OrkestMod extends View {
         .bg(t.canvas)
         .items_center()
         .justify_between()
-        .child(div().text_size(14).font_semibold().text_color(t.foreground).child(title))
-        .child(control);
-    return v_flex()
-      .flex_1()
-      .min_h(0)
-      .w_full()
-      .overflow_y_scrollbar()
-      .when(this.quotaFailed, (el) =>
-        el.child(
-          div()
-            .p(10)
-            .text_size(12)
-            .text_color(t.blocked)
-            .child("Refresh failed · readings may be stale"),
-        ),
-      )
-      .when(windows.length > 0, (el) =>
-        el.child(
-          heading(
-            "Quota left",
-            h_flex()
-              .gap(10)
-              .children(
-                ["5 hours", "7 days"].map((label) =>
-                  div()
-                    .w(76)
-                    .text_right()
-                    .text_size(12)
-                    .font_medium()
-                    .text_color(t.muted)
-                    .child(label),
-                ),
-              ),
-          ),
-        ),
-      )
-      .children(windows.map((acc) => this.renderQuotaPool(acc, mono, t)))
-      .when(credits.length > 0, (el) =>
-        el.child(heading("Credit balances", div())).children(credits.map(renderBalance)),
-      )
-      .child(heading("API balances", div()))
+        .child(div().text_size(14).font_semibold().text_color(t.foreground).child(title));
+    const isWide = this.deckWidth >= 640;
+    const column = () =>
+      v_flex()
+        .min_w(0)
+        .when(isWide, (el) => el.flex_1())
+        .when(!isWide, (el) => el.w_full().flex_none());
+    const wallets = column()
+      .child(heading("API balances"))
       .children(apiBalances.map(renderBalance))
       .children(
         API_WALLETS.filter((wallet) => balances.every((acc) => acc.accountId !== wallet.id)).map(
           (wallet) => this.renderApiWallet(wallet, t),
         ),
+      );
+    const spending = column()
+      .child(heading("API spending"))
+      .when(usage.length === 0, (el) =>
+        el.child(div().p(12).text_size(13).text_color(t.muted).child("No spending reports")),
       )
-      .when(usage.length > 0, (el) =>
-        el
-          .child(heading("API spending", div()))
-          .children(
-            usage.map((acc) =>
-              this.renderAmount(acc, acc.amount, t.working, t, mono, [
-                [acc.source, formatRelativeAge(acc.fetchedAt), acc.period]
-                  .filter(Boolean)
-                  .join(" · "),
-              ]),
-            ),
+      .children(
+        usage.map((acc) =>
+          this.renderAmount(acc, acc.amount, t.working, t, mono, [
+            [acc.source, formatRelativeAge(acc.fetchedAt), acc.period].filter(Boolean).join(" · "),
+          ]),
+        ),
+      );
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .overflow_y_scrollbar()
+      .child(
+        h_flex()
+          .w_full()
+          .flex_none()
+          .px(12)
+          .py(7)
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .text_size(12)
+              .text_color(t.muted)
+              .child(
+                this.quotaUpdatedAt
+                  ? "Last successful refresh · " + this.quotaUpdatedAt
+                  : "No successful refresh yet",
+              ),
+          )
+          .when(this.isFetchingQuota, (el) =>
+            el.child(div().text_size(12).text_color(t.working).child("Updating…")),
           ),
+      )
+      .when(this.quotaFailed, (el) =>
+        el.child(
+          div()
+            .px(12)
+            .pb(8)
+            .text_size(13)
+            .font_semibold()
+            .text_color(t.blocked)
+            .child(
+              this.quotaUpdatedAt
+                ? "Refresh failed · showing stale data"
+                : "Refresh failed · try again",
+            ),
+        ),
+      )
+      .child(heading("Quota remaining"))
+      .when(windows.length === 0, (el) =>
+        el.child(
+          div()
+            .p(12)
+            .text_size(13)
+            .text_color(t.dim)
+            .child(this.isFetchingQuota ? "Loading quotas…" : "No quota readings"),
+        ),
+      )
+      .children(windows.map((acc) => this.renderQuotaPool(acc, t)))
+      .when(credits.length > 0, (el) =>
+        el.child(heading("Credit balances")).children(credits.map(renderBalance)),
+      )
+      .child(
+        (isWide ? h_flex().items_start().gap(12) : v_flex())
+          .w_full()
+          .flex_none()
+          .child(wallets)
+          .child(spending),
       );
   }
 
@@ -1641,9 +1710,10 @@ export default class OrkestMod extends View {
         div()
           .min_w(0)
           .truncate()
-          .text_size(12.5)
-          .font_medium()
+          .text_size(14)
+          .font_semibold()
           .text_color(t.foreground)
+          .tooltip(acc.label)
           .child(acc.label),
       );
   }
@@ -1652,7 +1722,9 @@ export default class OrkestMod extends View {
     const canExpand = Boolean(acc.isCredits) && details.length > 0;
     const isExpanded = canExpand && this.expandedCredit === acc.id;
     const row = canExpand
-      ? Button.new(`credit-${acc.id}`)
+      ? this.control(`credit-${acc.id}`, t)
+          .items_start()
+          .accessibility_label((isExpanded ? "Hide " : "Show ") + acc.label + " details")
           .flex()
           .flex_col()
           .hover((el) => el.bg(t.hover))
@@ -1686,17 +1758,10 @@ export default class OrkestMod extends View {
                 el.child(
                   div()
                     .text_color(t.muted)
-                    .child(isExpanded ? "⌃" : "⌄"),
+                    .text_size(12)
+                    .child(isExpanded ? "Hide ▴" : "Details ▾"),
                 ),
               ),
-          )
-          .when(acc.isCredits && !acc.stale, (el) =>
-            el.child(
-              div()
-                .text_size(10.5)
-                .text_color(t.muted)
-                .child("Provider · " + (formatRelativeAge(acc.fetchedAt) || "age unknown")),
-            ),
           )
           .child(
             div()
@@ -1708,12 +1773,21 @@ export default class OrkestMod extends View {
               .child(amount),
           ),
       )
+      .when(acc.isCredits, (el) =>
+        el.child(
+          div()
+            .pl(21)
+            .text_size(12)
+            .text_color(t.dim)
+            .child("Provider · " + (formatRelativeAge(acc.fetchedAt) || "age unknown")),
+        ),
+      )
       .when(Boolean(acc.stale), (row) =>
-        row.child(div().text_xs().text_color(t.accent).child(acc.stale)),
+        row.child(div().text_size(12.5).text_color(t.accent).child(acc.stale)),
       )
       .when(!canExpand || isExpanded, (el) =>
         el.children(
-          details.map((line) => div().pl(21).text_size(11).text_color(t.muted).child(line)),
+          details.map((line) => div().pl(21).text_size(12).text_color(t.muted).child(line)),
         ),
       );
   }
@@ -1728,47 +1802,77 @@ export default class OrkestMod extends View {
     this.wasWindowVisible = isWindowVisible;
 
     const t = theme();
-    const inbox = this.mode === "agents" ? this.inbox() : null;
-    const counts = summarizeCounts(inbox?.rows || []);
-    const body = inbox ? this.renderInbox(t, inbox) : this.renderQuota(t);
-    return v_flex()
-      .id("orkest")
-      .size_full()
-      .min_h(0)
-      .overflow_hidden()
-      .bg(this.isBare ? t.chrome : t.surface)
-      .text_color(t.foreground)
-      .track_focus(this.focusHandle)
-      .on_key_down((ev, keyCx) => {
-        this.handleKeyDown(ev, keyCx);
-      })
-      .child(this.renderHeader(t, counts))
-      .child(
-        this.bannerText
-          ? h_flex()
-              .w_full()
-              .items_center()
-              .justify_between()
-              .px("12px")
-              .py("5px")
-              .bg(t.raised)
-              .border_b_1()
-              .border_color(t.border)
-              .child(
-                div()
-                  .text_xs()
-                  .text_color(this.bannerLevel === "blocked" ? t.blocked : t.muted)
-                  .truncate()
-                  .child(this.bannerText),
-              )
-              .child(
-                this.renderQuietButton("banner-dismiss", "×", t, (_e, dismissCx) => {
-                  this.bannerText = "";
-                  dismissCx.notify();
-                }),
-              )
-          : div(),
-      )
-      .child(body);
+    const inbox = this.inbox();
+    const counts = summarizeCounts(inbox.rows);
+    const drawerFraction = this.inboxSelection(inbox) ? 0.5 : 0.6;
+    return (
+      v_flex()
+        .id("orkest")
+        .size_full()
+        .min_h(0)
+        .overflow_hidden()
+        .bg(this.isBare ? t.chrome : t.surface)
+        .text_color(t.foreground)
+        .track_focus(this.focusHandle)
+        .tab_stop(true)
+        .focus((style) => style.border_1().border_color(t.accent))
+        .on_key_down((ev, keyCx) => this.handleKeyDown(ev, keyCx))
+        .child(this.renderHeader(t, counts))
+        .child(
+          this.bannerText
+            ? h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .px("12px")
+                .py("5px")
+                .bg(t.raised)
+                .border_b_1()
+                .border_color(t.border)
+                .child(
+                  div()
+                    .text_size(12.5)
+                    .text_color(this.bannerLevel === "blocked" ? t.blocked : t.muted)
+                    .truncate()
+                    .child(this.bannerText),
+                )
+                .child(
+                  this.renderQuietButton("banner-dismiss", "×", t, (_e, dismissCx) => {
+                    this.bannerText = "";
+                    dismissCx.notify();
+                  }),
+                )
+            : div(),
+        )
+        .child(
+          v_flex()
+            .id("desk-body")
+            .w_full()
+            .flex_1()
+            .min_h(0)
+            .overflow_hidden()
+            .on_size_change(({ height, width }, sizeCx) => {
+              const zoom = Number(settings().zoom) || 1;
+              this.deckHeight = Math.floor(height / zoom);
+              this.deckWidth = Math.floor(width / zoom);
+              sizeCx.notify();
+            })
+            .child(v_flex().flex_1().min_h(0).overflow_hidden().child(this.renderInbox(t, inbox)))
+            .child(
+              v_flex()
+                .id("usage-drawer")
+                .w_full()
+                .flex_none()
+                .overflow_hidden()
+                .h(this.mode === "usage" ? Math.round(this.deckHeight * drawerFraction) : 0)
+                .bg(t.surface)
+                .when(this.mode === "usage", (el) => el.border_t(2).border_color(t.border))
+                .transition("height", { duration: 170, easing: "ease-in-out" })
+                .when(this.mode === "usage", (el) => el.child(this.renderQuota(t))),
+            ),
+        )
+        // Keep the hit target outside the animated area so repeated clicks land in place.
+        .child(this.renderUsageToggle(t))
+    );
   }
 }
