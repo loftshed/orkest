@@ -137,6 +137,9 @@ spend next:
 The same data feeds the Swarm View meters, a macOS menu bar app, a KDE Plasma widget, and an MCP
 server (`get_usage`, `recommend`) that coordinators consult before routing work.
 
+For an explicit metered request or a provider usage report, see [Direct API routing](docs/direct-api.md).
+`ork api routes` lists endpoints offline. Existing swarm routes keep their current billing context.
+
 ### Keep agents inside the lines
 
 ```sh
@@ -204,6 +207,7 @@ ork label [--lines 1|2] -- codex|claude|agy|opencode|kiro [arguments]   (tmux fo
 ork progress --session ID --goal TEXT --task TEXT --stage working [--role ROLE]
 ork mention                         (agent name picker, opened by Ctrl+Alt+A)
 ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
+ork api routes|call|usage [--help]   (explicit direct APIs and usage reports)
 ork routes [--archetype <name>] [--json] [--width 120]
 ork quota [--details|--line [--width N]|--json [--openai-since ISO] [--gemini-since ISO]] [--refresh]
 ork telemetry [--runs-dir <directory>] [--json] [--width 120]
