@@ -41,6 +41,7 @@ const accounts = [
 
 test("shows credit balances in each Monitor view without inventing quota windows or routes", async () => {
   const snapshot = jsonView(accounts);
+  expect(snapshot.accounts[1].apiUsage).toEqual({ amount: 53.765, unit: "USD" });
   expect(snapshot.accounts.map((a) => a.headline.text)).toEqual(["101.75 cr", "$51.24"]);
   expect(snapshot.accounts.map((a) => a.windows)).toEqual([[], []]);
   expect(snapshot.accounts.map((a) => a.pills[0].credits.text)).toEqual(["101.75 cr", "$51.24"]);

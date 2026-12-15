@@ -2,6 +2,7 @@
 // No `gpui-kit` or `herdr` runtime imports so this module is directly unit-testable in Node.
 
 export const MODES = Object.freeze([
+  { id: "inbox", label: "Inbox", shortcut: "5" },
   { id: "swarm", label: "Swarm", shortcut: "1" },
   { id: "chief", label: "Chief", shortcut: "2" },
   { id: "peers", label: "Peers", shortcut: "3" },
@@ -22,9 +23,10 @@ const HARNESS_ICONS = Object.freeze({
   agy: { icon: "icons/antigravity.svg", tint: false },
   antigravity: { icon: "icons/antigravity.svg", tint: false },
   claude: { icon: "icons/claude.svg", tint: true },
-  codex: { icon: "icons/codex.svg", tint: true },
+  codex: { icon: "icons/codex.svg", tint: false },
   gemini: { icon: "icons/antigravity.svg", tint: false },
   kiro: { icon: "icons/kiro.svg", tint: false },
+  openrouter: { icon: "icons/opencode.svg", tint: true },
   opencode: { icon: "icons/opencode.svg", tint: true },
 });
 
@@ -560,6 +562,37 @@ export function buildSwarmRows({
   return rows;
 }
 
+// Herdr owns seen state. Never infer a completion just because a terminal is idle.
+export function attentionInbox(rows, agents, snoozes, now = Date.now()) {
+  const byAddress = new Map(agents.map((agent) => [agent.address, agent]));
+  const inbox = { waiting: [], recent: [], snoozed: [] };
+  for (const row of rows) {
+    if (!row.terminal) continue;
+    const agent = byAddress.get(row.terminal);
+    const status = normalizeStatus(agent?.status || row.status);
+    const isWaiting =
+      status === "blocked" || (status !== "working" && normalizeStatus(row.stage) === "blocked");
+    const since = agent?.since;
+    const isRecent =
+      status === "done" && Number.isFinite(since) && since <= now && now - since < 60 * 60_000;
+    if (!isWaiting && !isRecent) continue;
+    const key = JSON.stringify([
+      row.terminal,
+      row.session || row.fullName,
+      status,
+      since,
+      row.task,
+    ]);
+    const item = { ...row, key, since, space: agent?.space_name || "", until: snoozes[key] };
+    if (item.until > now) inbox.snoozed.push(item);
+    else if (isWaiting) inbox.waiting.push(item);
+    else inbox.recent.push(item);
+  }
+  inbox.waiting.sort((a, b) => (a.since || Infinity) - (b.since || Infinity));
+  inbox.recent.sort((a, b) => b.since - a.since);
+  return inbox;
+}
+
 export function summarizeCounts(rows) {
   const counts = { total: 0, working: 0, blocked: 0, done: 0, idle: 0 };
   const list = Array.isArray(rows) ? rows : [];
@@ -694,12 +727,75 @@ function formatCompactCredits(credits) {
     const val = credits.balance;
     if (isUsd) {
       if (val >= 1000) return `$${(val / 1000).toFixed(1).replace(/\.0$/u, "")}k`;
-      return val >= 10 ? `$${Math.round(val)}` : `$${val.toFixed(2)}`;
+      return rawText || `$${val.toFixed(2)}`;
     }
     if (val >= 1000) return `${(val / 1000).toFixed(1).replace(/\.0$/u, "")}k`;
     return val >= 10 ? `${Math.round(val)}cr` : `${val.toFixed(1)}cr`;
   }
   return cleanText(rawText, 12);
+}
+
+export function parseBalanceReading(value) {
+  const match = /^(?:([A-Z]{3})\s+|([$€£]))?(-?\d{1,12}(?:\.\d{1,4})?)$/u.exec(
+    value.trim().toUpperCase(),
+  );
+  if (!match) return null;
+  const [, currency, symbol, amount] = match;
+  return `${symbol || `${currency || "USD"} `}${amount}`;
+}
+
+// Recompute from the original reading on each poll. Never compound an estimate.
+export function walletBalance(reading, source) {
+  const amount = parseBalanceReading(String(reading?.amount || ""));
+  if (!amount) return null;
+  const manual = { amount, status: "Manual", detail: reading.date };
+  if (!reading.at) return { ...manual, detail: `${reading.date} · Save again to estimate` };
+  if (!source) return { ...manual, detail: `${reading.date} · Spending not configured` };
+  const costs = source.sinceReading;
+  if (!costs || costs.at !== reading.at || costs.unavailable || !Number.isFinite(costs.amount)) {
+    return { ...manual, detail: `${reading.date} · Awaiting costs` };
+  }
+  const symbols = { $: "USD", "€": "EUR", "£": "GBP" };
+  const unit = symbols[amount[0]] || amount.slice(0, 3);
+  if (unit !== costs.unit) return { ...manual, detail: `${reading.date} · Currency mismatch` };
+  const confirmed = Number(amount.slice(amount.includes(" ") ? 4 : 1));
+  const remaining = Math.round((confirmed - costs.amount) * 100) / 100;
+  return {
+    amount: `${unit} ${remaining.toFixed(2)}`,
+    status: "Estimated",
+    detail: `Confirmed ${amount} · ${reading.date}`,
+    latest: costs.latestUsage?.slice(0, 10),
+  };
+}
+
+// Spend is cumulative and belongs to the account, independently of its wallet and limits.
+export function normalizeApiUsage(payload) {
+  const accounts = Array.isArray(payload?.accounts) ? payload.accounts : [];
+  const usage = accounts
+    .filter(
+      (account) => account?.apiUsage?.unit === "USD" && Number.isFinite(account.apiUsage.amount),
+    )
+    .map((account) => ({
+      label: cleanText(account.label || account.id, 56),
+      provider: harnessLabel(account.provider || account.id),
+      amount: `$${account.apiUsage.amount.toFixed(2)}`,
+      stale: account.ok === false ? "Stale" : "",
+      period: "All time",
+    }));
+  if (!Array.isArray(payload?.apiSpending)) return usage;
+  for (const item of payload.apiSpending) {
+    const isAvailable = Number.isFinite(item.amount);
+    const period = item.latestUsage
+      ? `Month to date · net · latest usage ${item.latestUsage.slice(0, 10)}`
+      : `Since ${item.start.slice(0, 10)} UTC`;
+    usage.push({
+      label: item.label,
+      provider: item.label.split(" ", 1)[0],
+      amount: isAvailable ? `${item.unit} ${item.amount.toFixed(2)}` : "Unavailable",
+      period,
+    });
+  }
+  return usage;
 }
 
 /**
@@ -723,11 +819,19 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
 
     const byPoolKey = new Map();
     const orderedRows = [];
-    for (const section of payload.sections) {
+    const exhausted = Array.isArray(payload.exhausted) ? payload.exhausted : [];
+    const sections = [
+      ...payload.sections,
+      ...exhausted.map((entry) => ({
+        label: entry.window,
+        entries: [{ ...entry, pct: 0 }],
+      })),
+    ];
+    for (const section of sections) {
       const windowMins = Number(section?.windowMins || 0);
       const isFiveHour = windowMins === 300 || section?.label === "5h";
       const isWeekly = windowMins === 10_080 || section?.label === "wk";
-      if (!isFiveHour && !isWeekly) continue;
+
       const entries = Array.isArray(section?.entries) ? section.entries : [];
       for (const entry of entries) {
         if (!entry?.accountId) continue;
@@ -745,6 +849,7 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
           );
           const newRow = {
             id: key,
+            otherWindows: [],
             accountId: entry.accountId,
             pool,
             shortCode: shortPoolCode(entry.accountId, pool, meta.short || entry.label, entry.tag),
@@ -768,6 +873,22 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
           orderedRows.push(newRow);
         }
         const row = byPoolKey.get(key);
+        // Sections omit rollover flags. Only infer a reset when all pools of
+        // this duration agree, keeping independent windows and wallets intact.
+        const windows = accountMeta.get(entry.accountId)?.windows;
+        const duration = windowMins || { "5h": 300, wk: 10_080 }[section.label];
+        const matches =
+          Array.isArray(windows) && duration
+            ? windows.filter((w) => w.windowMins === duration)
+            : [];
+        if (
+          entry.resetAwaitingRefresh ||
+          Date.parse(entry.resetsAt) <= nowMs ||
+          (matches.length > 0 && matches.every((w) => w.resetAwaitingRefresh))
+        ) {
+          row.stale = "Reset awaiting refresh";
+          continue;
+        }
         const pct = clampPercent(entry.pct);
         const reset = formatResetCountdown(entry.resetsAt, nowMs);
         if (isFiveHour) {
@@ -786,19 +907,29 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
             row.surplusPts = row.weekly - row.pacePct;
           }
         }
+        if (!isFiveHour && !isWeekly) {
+          row.otherWindows.push({ windowLabel: section.label || "Other", percent: pct, reset });
+        }
         if (entry.expiring) row.expiringSoon = true;
       }
     }
 
-    // Include credit-backed accounts (e.g. OpenCode · OpenRouter) that have no 5h/7d percentage sections.
+    // A wallet can coexist with subscription windows and still matters at zero.
     for (const acc of accountsList) {
-      if (!acc?.id || !acc?.credits?.hasCredits) continue;
-      const isAlreadyListed = orderedRows.some((r) => r.accountId === acc.id);
-      if (isAlreadyListed) continue;
-      const creditsText = cleanText(acc.credits.text || "", 24);
-      if (!creditsText) continue;
+      if (!acc?.id) continue;
+      const creditsText = cleanText(acc.credits?.text || "", 40);
+      if (!creditsText && orderedRows.some((row) => row.accountId === acc.id)) continue;
+      const details = [];
+      if (acc.credits?.resetDate) details.push(`Plan resets ${acc.credits.resetDate}`);
+      if (acc.provider === "kiro" && Array.isArray(acc.notes)) {
+        details.push(...acc.notes.map((note) => cleanText(note, 140)));
+      }
       orderedRows.push({
         id: `${acc.id}:credits`,
+        isPrepaidApi: ["openrouter", "openai", "gemini"].includes(acc.provider || acc.id),
+        unavailable: !creditsText,
+        details,
+        depleted: acc.credits?.level === "out",
         accountId: acc.id,
         pool: "credits",
         shortCode: cleanText(acc.short || acc.id.slice(0, 2), 6).toUpperCase(),
@@ -814,12 +945,23 @@ export function normalizeQuotaAccounts(payload, nowMs = Date.now()) {
         expiringSoon: false,
         active: false,
         isRemaining: true,
-        isCredits: true,
+        isCredits: Boolean(creditsText),
         creditsText,
         creditsCompact: formatCompactCredits(acc.credits),
       });
     }
 
+    for (const row of orderedRows) {
+      const account = accountMeta.get(row.accountId);
+      if (row.stale) {
+        row.unavailable =
+          row.fiveHour == null && row.weekly == null && row.otherWindows.length === 0;
+        continue;
+      }
+      if (account?.ok !== false || row.unavailable) continue;
+      const age = formatRelativeAge(Date.parse(account.fetchedAt), nowMs);
+      row.stale = age ? `Stale · ${age}` : "Stale";
+    }
     return orderedRows;
   }
 
@@ -945,7 +1087,7 @@ export function quotaForHarness(rawHarness, quotaAccounts = []) {
       break;
     }
   }
-  if (!match) return null;
+  if (!match || match.stale) return null;
   if (match.isCredits) {
     return {
       short: match.shortCode || "OR",
@@ -1030,7 +1172,7 @@ export function buildTelemetrySnapshot(chiefData, quotaAccounts = []) {
 
   const fuelStrip = [];
   for (const acc of [...pctPools, ...priorityCredits, ...secondaryCredits]) {
-    if (fuelStrip.length >= 5) break;
+    if (acc.unavailable) continue;
     if (acc.isCredits) {
       fuelStrip.push({
         id: acc.id,
@@ -1039,20 +1181,27 @@ export function buildTelemetrySnapshot(chiefData, quotaAccounts = []) {
         isCredits: true,
         creditsText: acc.creditsCompact || acc.creditsText,
         fullCredits: acc.creditsText,
+        stale: acc.stale,
       });
       continue;
     }
-    const pct = acc.weekly ?? acc.fiveHour;
+    const other = acc.otherWindows?.[0];
+    const pct = acc.weekly ?? acc.fiveHour ?? other?.percent;
     if (pct === null || pct === undefined) continue;
+    let windowLabel = other?.windowLabel;
+    if (acc.weekly != null) windowLabel = "7d";
+    else if (acc.fiveHour != null) windowLabel = "5h";
     fuelStrip.push({
       id: acc.id,
       short: acc.shortCode || acc.label.slice(0, 2).toUpperCase(),
       label: acc.label,
       pct,
+      stale: acc.stale,
+      windowLabel,
       fiveHour: acc.fiveHour,
       pacePct: acc.pacePct ?? null,
       surplusPts: acc.surplusPts ?? null,
-      reset: acc.weekReset || acc.fiveReset || "",
+      reset: acc.weekReset || acc.fiveReset || other?.reset || "",
       expiring: Boolean(acc.expiringSoon),
       isCredits: false,
     });

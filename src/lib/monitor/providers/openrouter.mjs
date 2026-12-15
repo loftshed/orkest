@@ -32,7 +32,10 @@ export function parseOpenRouterCredits(body) {
     throw new Error("OpenRouter did not report an account credit balance");
   }
   const balance = purchased - spent;
-  return { credits: { balance, hasCredits: balance > 0, unlimited: false, unit: "USD" } };
+  return {
+    apiUsage: { amount: spent, unit: "USD" },
+    credits: { balance, hasCredits: balance > 0, unlimited: false, unit: "USD" },
+  };
 }
 
 export async function fetchOpenRouter({ timeoutMs }, { openRouterApiKey }) {

@@ -56,12 +56,19 @@ export function parseKiroUsage(result) {
 }
 
 // Query the same account endpoint as /usage, without creating a chat or sending a prompt.
-function readUsage(bin, env, cwd, timeoutMs) {
+function readUsage(bin, env, cwd, timeoutMs, shouldUseTrustFlag = true) {
+  const started = Date.now();
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, ["acp", "--agent-engine=v3", "--workspace-trust=untrusted"], {
+    const args = ["acp", "--agent-engine=v3"];
+    if (shouldUseTrustFlag) args.push("--workspace-trust=untrusted");
+    const child = spawn(bin, args, {
       cwd,
       env,
-      stdio: ["pipe", "pipe", "ignore"],
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let diagnostic = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      if (diagnostic.length < 512) diagnostic += chunk.slice(0, 512);
     });
     const lines = createInterface({ input: child.stdout });
     let isSettled = false;
@@ -83,7 +90,21 @@ function readUsage(bin, env, cwd, timeoutMs) {
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     }
     child.on("error", () => finish(reject, new Error("Could not start Kiro ACP")));
-    child.on("close", () => finish(reject, new Error("Kiro ACP closed before reporting usage")));
+    child.on("close", (code) => {
+      if (isSettled) return;
+      const remainingMs = timeoutMs - (Date.now() - started);
+      // Kiro 3.8 rejects this flag before ACP starts. Keep the same empty workspace.
+      if (
+        shouldUseTrustFlag &&
+        code === 2 &&
+        remainingMs > 0 &&
+        diagnostic.includes("unexpected argument '--workspace-trust'")
+      ) {
+        finish(resolve, readUsage(bin, env, cwd, remainingMs, false));
+        return;
+      }
+      finish(reject, new Error("Kiro ACP closed before reporting usage"));
+    });
     child.stdin.on("error", () => {});
     lines.on("line", (line) => {
       let msg;

@@ -9,7 +9,7 @@ Legacy Herdr TUI (`herdr 0.9.5`) continues to work unchanged; see [Herdr integra
 Run `./install.sh` (or `python3 src/py/install_mailbox.py`) from your Orkest checkout. When `herdr-app` or `herdr-core` is present on `PATH`, the installer non-destructively sets up:
 
 ```text
-~/.config/herdr-app/mods/orkest/        # Swarm | Chief | Peers | Quota GPUI mod
+~/.config/herdr-app/mods/orkest/        # Inbox | Swarm | Chief | Peers | Quota GPUI mod
 ~/.config/herdr-app/mods/orkest-tabs/   # Tab bar with Orkest dock button beside Files & Changes
 ~/.config/herdr-app/mods/orkest-pane/   # 32px pane headers showing Martian short name, role & live stage · task
 ~/.config/herdr-app/layouts/orkest.json # Dedicated Orkest workspace layout (cloned from Herdr's main layout)
@@ -55,21 +55,50 @@ Inside any Herdr Desktop terminal (`HC_TERMINAL_ID` set):
 
 ## Using the native Orkest GPUI mod
 
-- **Swarm**: Active room header, live hierarchical agent list (syncing `setAgentOrder` so `Alt+Up` / `Alt+Down` follow Swarm order), native program icons, zero-redraw GPU spinners, `"Needs you"` pills, one-click **Focus**, **Peek**, **Keep / Park**, in-memory **Screen** preview (`terminalRows`), and inline **Steer / Send**.
+- **Inbox** opens by default in the dock. **Needs you** lists blocked and waiting agents across spaces, followed by unseen completions from the last hour. **Open** or a row click jumps to the existing session. **Snooze 15m** hides one event locally. Choose **Show snoozed** to restore it early. **Details** exposes Peek, Screen and steering. The quota strip opens Quota.
+- Herdr's **Agents** rail owns navigation, pins, helper folding and grouping by space. Use its grouping control for a workspace-first list.
+- **Swarm** shows the active room header, live hierarchical agent list, native program icons, zero-redraw GPU spinners, `"Needs you"` pills, one-click **Focus**, **Peek**, **Keep / Park**, in-memory **Screen** preview (`terminalRows`), and inline **Steer / Send**.
 - **Chief**: Cross-machine room overview with attention counts, click-to-drill into Swarm mode, and inline **Spawn** mission launcher.
 - **Peers**: Live peer roster across harnesses with one-click **Copy** (full Martian routing name), **Focus**, and direct mailbox messaging.
-- **Quota**: Native GPUI progress bars for 5h and 7d account windows with reset countdowns.
+- **Quota** shows 5-hour and weekly limits side by side with reset countdowns. Hover over an account for pace details. Expand Kiro for the plan and bonus breakdown under **Credit balances**. **Prepaid API balances** groups OpenRouter, OpenAI and Gemini. Choose **Usage stats** for API spending by provider and period. **Back to quota** or Escape returns to balances. Provider balances show **Live** when available. OpenAI and Gemini show **Manual** or **Estimated**. Choose the provider name with ↗ to open billing, then **Set balance** or **Edit** to record an amount such as `CAD 12.50`. Blank clears it. Refresh queries the providers and preserves manual readings.
 - **Command palette**: `Orkest: Open Swarm Split`, `Orkest: Open Chief Split`, `Orkest: Open Peers Split`, `Orkest: Open Quota Split`, `Orkest: Toggle Floating Desk`, and `Orkest: Toggle Dock Panel`.
 
 ### Keyboard shortcuts inside the Orkest mod
 
-- `1`–`4`: Switch between Swarm, Chief, Peers, and Quota
+- `1`–`4` switch between Swarm, Chief, Peers and Quota. `5` opens Inbox.
 - `↑` / `↓` (or `j` / `k`): Move selection in Swarm mode
 - `Enter`: Focus selected agent's terminal
 - `p`: Peek selected agent
 - `s`: Toggle inline terminal screen preview
 - `r`: Refresh immediately
 - `Esc`: Close screen preview or floating overlay
+
+## Optional read-only API spending
+
+The dock reads `ork quota --json`. To include month-to-date costs, add the relevant entries to the top level of your existing Monitor config (`~/.config/monitor/config.json` or `MONITOR_CONFIG`). Omit sources you do not use.
+
+```json
+{
+  "apiSpending": {
+    "openai": true,
+    "gemini": {
+      "file": "~/billing/usage-history.jsonl",
+      "projectId": "your-project-id",
+      "serviceId": "your-gemini-service-id"
+    }
+  }
+}
+```
+
+- **OpenAI** uses the [organization Costs API](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/usage/methods/costs) with an existing `OPENAI_ADMIN_KEY` in the environment of the process running `ork`. A desktop launch may have a different environment from your shell. The total covers the organization from the start of the UTC month.
+- **Gemini** reads a local, uncompressed newline-delimited JSON export of the [standard Cloud Billing table](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/standard-usage). Supply a complete month of rows for the project and service, including nested `project.id`, `service.id`, `usage_start_time`, `currency`, numeric `cost` and any `credits[].amount`. Orkest rereads the file, filters by UTC usage month, and sums costs plus applied credits. Refresh the export upstream. The latest matching usage date indicates how recent the reported charges are.
+- A missing source, failed read or unmatched export shows **Unavailable**. Neither source supplies a remaining prepaid balance. Check [OpenAI Billing](https://platform.openai.com/settings/organization/billing/overview) or [AI Studio Billing](https://aistudio.google.com/billing) for that amount.
+
+### Estimated credit
+
+Save a current balance in **Set balance** after a top-up, refund, expiry or account change. Each refresh subtracts matching reported costs since that confirmation from the original amount. The dock sends only the confirmation timestamps to `ork quota --json` via `--openai-since` and `--gemini-since`. The amount stays in local storage. Older date-only readings require a new confirmation. Use an explicit currency code for non-USD dollars.
+
+Estimates can lag or differ from provider balances. OpenAI costs cover the entire organization. Gemini covers the configured project and service, so other projects sharing a wallet are omitted. Keep a continuous export covering the current month and the time since the reading, including a matching row at or before the reading when crossing months. Rows are counted by usage start time. Missing history, failed queries, no matching Gemini charges or a currency mismatch leave the confirmed reading marked **Manual**. A new reading replaces the previous reference point.
 
 ## Doctor check
 

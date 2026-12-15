@@ -1,10 +1,11 @@
 // Orkest native GPUI mod for Herdr Desktop (`herdr-app`).
-// Modes: Swarm | Chief | Peers | Quota. Uses 100% semantic `theme()` tokens and native GPUI components.
+// Modes: Inbox | Swarm | Chief | Peers | Quota. Uses 100% semantic `theme()` tokens and native GPUI components.
 /* eslint-disable unicorn/max-nested-calls -- GPUI fluent element trees compose nested .child(...) calls. */
 
 import { Button, h_flex, Input, InputState, Tab, Tabs, v_flex } from "gpui-base";
 import { div, image, svg, View } from "gpui-kit";
 import {
+  agents,
   checking,
   closeOverlay,
   exec,
@@ -17,7 +18,6 @@ import {
   panes,
   props,
   run,
-  setAgentOrder,
   setBadge,
   setShared,
   settings,
@@ -28,23 +28,38 @@ import {
 } from "herdr";
 
 import {
+  attentionInbox,
   botIconForStatus,
   buildSwarmRows,
   buildTelemetrySnapshot,
   cleanText,
   detectNotificationTransitions,
   extractPeersFromChiefStatus,
+  formatRelativeAge,
+  formatResetCountdown,
   formatTerminalRows,
   harnessIconSpec,
   isRedundantHarnessBadge,
   martianColorKey,
   MODES,
+  normalizeApiUsage,
   normalizeQuotaAccounts,
   parseAgentIdentity,
+  parseBalanceReading,
   shortMartianName,
   statusLabel,
   summarizeCounts,
+  walletBalance,
 } from "./model.js";
+
+const API_WALLETS = [
+  {
+    id: "openai",
+    label: "OpenAI API",
+    url: "https://platform.openai.com/settings/organization/billing/overview",
+  },
+  { id: "gemini", label: "Gemini API", url: "https://aistudio.google.com/billing" },
+];
 
 const POLL_MS = 5000;
 const QUOTA_TTL_MS = 45_000;
@@ -69,7 +84,12 @@ export default class OrkestMod extends View {
   init(initialProps, cx) {
     const startProps = initialProps || props() || {};
     this.isBare = startProps.bare === true;
-    this.mode = MODES.some((m) => m.id === startProps.mode) ? startProps.mode : "swarm";
+    this.mode = startProps.room ? "swarm" : "inbox";
+    if (MODES.some((m) => m.id === startProps.mode)) this.mode = startProps.mode;
+    this.inboxKey = "";
+    this.showSnoozed = false;
+    this.inboxInput = InputState.new({ placeholder: "Steer this agent…" });
+    this.inboxInput.on("submit", (_event, eventCx) => this.sendSteerMessage(eventCx));
     this.requestedRoom = typeof startProps.room === "string" ? startProps.room.trim() : "";
     this.overlayId = typeof startProps.overlay === "string" ? startProps.overlay : "";
     this.mailboxRoot =
@@ -82,6 +102,10 @@ export default class OrkestMod extends View {
     this.missionInput = InputState.new({ placeholder: "New mission goal for Chief…" });
     this.peerInput = InputState.new({ placeholder: "Send mailbox message to selected peer…" });
 
+    this.editingWallet = null;
+    this.balanceInput = InputState.new({ placeholder: "USD 25.00" });
+    this.balanceInput.on("submit", (_event, eventCx) => this.saveBalance(eventCx));
+
     this.rooms = [];
     this.activeRoomId = this.requestedRoom;
     this.isRoomManuallyPinned = Boolean(this.requestedRoom);
@@ -89,12 +113,16 @@ export default class OrkestMod extends View {
     this.chiefStatus = null;
     this.peers = [];
     this.quotaAccounts = [];
+    this.apiUsage = [];
+    this.apiSpending = [];
+    this.showUsageStats = false;
     this.quotaFetchedAtMs = 0;
     this.quotaUpdatedAt = "";
     this.selectedId = "";
     this.selectedPeerSession = "";
     this.showScreen = false;
     this.screenLines = [];
+    this.screenTerminal = "";
     this.screenLoading = false;
     this.bannerText = "";
     this.bannerLevel = "info";
@@ -103,7 +131,6 @@ export default class OrkestMod extends View {
     this.isSending = false;
     this.lastStatusMap = new Map();
     this.lastBadge = null;
-    this.lastAgentOrderKey = "";
     this.lastTelemetryJson = "";
     this.fuelStrip = [];
     this.wasWindowVisible = herdrWindow()?.visible !== false;
@@ -140,9 +167,11 @@ export default class OrkestMod extends View {
     this.isDisposed = true;
     this.pollTimer?.cancel?.();
     this.pollTimer = null;
+    this.inboxInput?.release?.();
     this.steerInput?.release?.();
     this.missionInput?.release?.();
     this.peerInput?.release?.();
+    this.balanceInput?.release?.();
     this.focusHandle?.release?.();
   }
 
@@ -152,11 +181,14 @@ export default class OrkestMod extends View {
         this.focusHandle?.focus?.();
         return;
       }
+      case "inbox":
       case "swarm":
       case "chief":
       case "peers":
+      case "usage":
       case "quota": {
-        this.mode = command;
+        this.showUsageStats = command === "usage";
+        this.mode = this.showUsageStats ? "quota" : command;
         this.focusHandle?.focus?.();
         asyncCx.notify();
         await this.refreshAll(asyncCx);
@@ -187,15 +219,6 @@ export default class OrkestMod extends View {
     });
   }
 
-  syncAgentOrder(rows) {
-    if (checking()) return;
-    const addresses = [...new Set(rows.map((r) => r.terminal).filter(Boolean))];
-    const orderKey = addresses.join("|");
-    if (orderKey === this.lastAgentOrderKey) return;
-    this.lastAgentOrderKey = orderKey;
-    setAgentOrder(addresses);
-  }
-
   async execOrk(args, timeout = 8000) {
     const candidates = [`${home()}/.local/bin/ork`, "ork"];
     for (const bin of candidates) {
@@ -208,8 +231,8 @@ export default class OrkestMod extends View {
     return { code: 1, stdout: "", stderr: "ork CLI not found" };
   }
 
-  async runOrkJson(args) {
-    const result = await this.execOrk(args, 7000);
+  async runOrkJson(args, timeout = 7000) {
+    const result = await this.execOrk(args, timeout);
     if (result.code !== 0) return null;
     return parseJsonSafe(result.stdout);
   }
@@ -255,26 +278,45 @@ export default class OrkestMod extends View {
         this.isFetchingQuota = true;
         cx.spawn(async (quotaCx) => {
           try {
-            const quotaData = await this.runOrkJson(["quota", "--json"]);
+            const args = ["quota", "--json"];
+            for (const wallet of API_WALLETS) {
+              const reading = parseJsonSafe(localStorage.getItem(`orkest.balance.${wallet.id}`));
+              if (Number.isFinite(Date.parse(reading?.at))) {
+                args.push(`--${wallet.id}-since`, reading.at);
+              }
+            }
+            if (forceQuota) args.push("--refresh");
+            const quotaData = await this.runOrkJson(args, 45_000);
+            this.apiSpending = Array.isArray(quotaData?.apiSpending) ? quotaData.apiSpending : [];
+            if (!quotaData && !this.isDisposed) {
+              this.setBanner("Quota refresh failed. Check ork quota.", "blocked");
+            }
             if (quotaData && !this.isDisposed) {
               this.quotaAccounts = normalizeQuotaAccounts(quotaData);
+              this.apiUsage = normalizeApiUsage(quotaData);
               this.quotaFetchedAtMs = Date.now();
               const stamp = new Date(this.quotaFetchedAtMs);
               this.quotaUpdatedAt = `${String(stamp.getHours()).padStart(2, "0")}:${String(stamp.getMinutes()).padStart(2, "0")}`;
               if (!checking()) this.publishTelemetry();
-              quotaCx.notify();
             }
           } finally {
             this.isFetchingQuota = false;
+            if (!this.isDisposed) quotaCx.notify();
           }
         });
       }
 
       const rows = this.currentSwarmRows();
-      this.syncAgentOrder(rows);
       const { nextMap, notifications } = detectNotificationTransitions(this.lastStatusMap, rows);
       this.lastStatusMap = nextMap;
+      // Herdr already posts lifecycle notifications for native agents.
+      const nativeAgents = new Set(
+        terminals()
+          .filter((term) => term.status)
+          .map((term) => term.address),
+      );
       for (const note of notifications) {
+        if (nativeAgents.has(note.terminal)) continue;
         notify({
           title: note.title,
           body: note.body,
@@ -357,6 +399,20 @@ export default class OrkestMod extends View {
     return rows.find((row) => row.id === this.selectedId) || rows[0];
   }
 
+  focusSession(terminal) {
+    if (!terminal) {
+      this.setBanner("This agent has no linked Herdr terminal.");
+      return;
+    }
+    this.bannerText = "";
+    const pane = panes().find((candidate) => candidate.terminal === terminal);
+    if (pane) {
+      run("pane.focus", { pane: pane.pane });
+    } else {
+      run("agent.focus", { terminal });
+    }
+  }
+
   setBanner(text, level = "info") {
     this.bannerText = cleanText(text, 120);
     this.bannerLevel = level;
@@ -379,12 +435,15 @@ export default class OrkestMod extends View {
   }
 
   async refreshSelectedScreen(cx) {
-    const rows = this.currentSwarmRows();
-    const row = this.selectedRow(rows);
+    const row =
+      this.mode === "inbox"
+        ? this.inboxSelection(this.inbox())
+        : this.selectedRow(this.currentSwarmRows());
     if (!row?.terminal) {
       this.screenLines = [];
       return;
     }
+    this.screenTerminal = row.terminal;
     const direct = terminalRows(row.terminal, 0, 128);
     if (direct) {
       this.screenLines = formatTerminalRows(direct, 24);
@@ -394,6 +453,7 @@ export default class OrkestMod extends View {
     cx.notify();
     try {
       const res = await hc(["read", "--lines", "40", row.terminal]);
+      if (this.screenTerminal !== row.terminal) return;
       this.screenLines = res.code === 0 ? res.stdout.split("\n").slice(-24) : [];
     } catch {
       this.screenLines = [];
@@ -404,13 +464,16 @@ export default class OrkestMod extends View {
   }
 
   sendSteerMessage(cx) {
-    const text = cleanText(this.steerInput.value(), 2000);
+    const isInbox = this.mode === "inbox";
+    const input = isInbox ? this.inboxInput : this.steerInput;
+    const text = cleanText(input.value(), 2000);
     if (!text || this.isSending) return;
-    const rows = this.currentSwarmRows();
-    const row = this.selectedRow(rows);
+    const row = isInbox
+      ? this.inboxSelection(this.inbox())
+      : this.selectedRow(this.currentSwarmRows());
     if (!row) return;
     this.isSending = true;
-    this.steerInput.set_value("");
+    if (!isInbox) input.set_value("");
     cx.notify();
     cx.spawn(async (asyncCx) => {
       try {
@@ -419,11 +482,17 @@ export default class OrkestMod extends View {
           if (res.code === 0) {
             this.setBanner(`Sent to ${row.shortName}`, "done");
           } else {
-            this.setBanner(`${row.shortName} is busy — queued via mailbox`, "info");
-            const target = row.session || row.fullName;
-            if (target) {
-              await this.execOrk(["chief", "send", "--to", target, text], 8000);
+            if (isInbox && !row.session) {
+              this.setBanner("Agent busy. Open the session to respond.", "blocked");
+              return;
             }
+            const target = row.session || row.fullName;
+            const delivery = await this.execOrk(["chief", "send", "--to", target, text], 8000);
+            if (delivery.code !== 0) throw new Error("Mailbox delivery failed");
+            this.setBanner(`Queued for ${row.shortName}`, "info");
+          }
+          if (isInbox && this.inboxKey === row.key && cleanText(input.value(), 2000) === text) {
+            input.set_value("");
           }
         } else if (row.session || row.fullName) {
           const target = row.session || row.fullName;
@@ -500,6 +569,11 @@ export default class OrkestMod extends View {
 
   handleKeyDown(event, cx) {
     const key = event?.key || "";
+    if (key === "5") {
+      this.mode = "inbox";
+      cx.notify();
+      return;
+    }
     if (key === "1") {
       this.mode = "swarm";
       cx.notify();
@@ -516,18 +590,22 @@ export default class OrkestMod extends View {
       return;
     }
     if (key === "4") {
+      this.showUsageStats = false;
       this.mode = "quota";
       cx.notify();
       return;
     }
     if (key === "r") {
       cx.spawn(async (asyncCx) => {
-        await this.refreshAll(asyncCx);
+        await this.refreshAll(asyncCx, { forceQuota: this.mode === "quota" });
       });
       return;
     }
     if (key === "escape") {
-      if (this.showScreen) {
+      if (this.showUsageStats) {
+        this.showUsageStats = false;
+        cx.notify();
+      } else if (this.showScreen) {
         this.showScreen = false;
         cx.notify();
       } else if (this.overlayId) {
@@ -557,7 +635,7 @@ export default class OrkestMod extends View {
       }
       case "enter": {
         const row = rows[currentIdx];
-        if (row?.terminal) run("agent.focus", { terminal: row.terminal });
+        if (row?.terminal) this.focusSession(row.terminal);
         break;
       }
       case "p": {
@@ -715,6 +793,7 @@ export default class OrkestMod extends View {
       .pt("1px")
       .gap("4px")
       .items_stretch()
+      .flex_wrap()
       .children(
         this.fuelStrip.map((fuel) => {
           const isLow = !fuel.isCredits && typeof fuel.pct === "number" && fuel.pct <= 15;
@@ -729,10 +808,15 @@ export default class OrkestMod extends View {
           else if (isMid) valueColor = t.working;
 
           const tipParts = [fuel.label || fuel.short];
+          if (fuel.stale) {
+            tipParts.push(fuel.stale);
+            valueText = "Stale";
+            valueColor = t.accent;
+          }
           if (fuel.isCredits) {
             tipParts.push(`${fuel.fullCredits || fuel.creditsText} credit balance`);
           } else if (typeof fuel.pct === "number") {
-            tipParts.push(`7d: ${fuel.pct}% left`);
+            tipParts.push(`${fuel.windowLabel} · ${fuel.pct}% left`);
             if (typeof fuel.surplusPts === "number") {
               const sign = fuel.surplusPts >= 0 ? "+" : "";
               tipParts.push(`${sign}${fuel.surplusPts} vs pace`);
@@ -742,11 +826,12 @@ export default class OrkestMod extends View {
 
           const pct = typeof fuel.pct === "number" ? Math.max(0, Math.min(100, fuel.pct)) : 0;
           const barColor = this.quotaBarColor(pct, true, t, { quiet: true });
-          const hasPace = !fuel.isCredits && typeof fuel.pacePct === "number";
+          const hasPace = !fuel.stale && !fuel.isCredits && typeof fuel.pacePct === "number";
 
           return Button.new(`fuel-${fuel.id || fuel.short}`)
             .flex_1()
-            .min_w(0)
+            .flex_basis(80)
+            .min_w(72)
             .px("4px")
             .py("4px")
             .gap("4px")
@@ -786,7 +871,7 @@ export default class OrkestMod extends View {
                 ),
             )
             .child(
-              fuel.isCredits
+              fuel.isCredits || fuel.stale
                 ? h_flex()
                     .w_full()
                     .h(4)
@@ -848,14 +933,17 @@ export default class OrkestMod extends View {
   }
 
   renderHeader(t, counts) {
-    const rowBg = this.isBare ? t.background : t.chrome;
-    const refreshChild = this.isRefreshing
-      ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.muted).spin(900)
-      : "Refresh";
+    const activity = counts.working > 0 ? `${counts.working} active` : "Quiet";
+    const context = this.mode === "inbox" ? "All spaces" : activity;
+    const checked = this.quotaUpdatedAt ? `Checked ${this.quotaUpdatedAt}` : "Checking…";
+    const refreshChild =
+      this.isRefreshing || this.isFetchingQuota
+        ? svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.muted).spin(900)
+        : "Refresh";
 
     return v_flex()
       .w_full()
-      .bg(rowBg)
+      .bg(t.chrome)
       .border_b_1()
       .border_color(t.border)
       .child(
@@ -880,7 +968,7 @@ export default class OrkestMod extends View {
                   .child("Orkest"),
               )
               .child(
-                counts.blocked > 0
+                counts.blocked > 0 && this.mode !== "quota"
                   ? div()
                       .flex_none()
                       .px("6px")
@@ -896,7 +984,7 @@ export default class OrkestMod extends View {
                   : div()
                       .text_xs()
                       .text_color(t.dim)
-                      .child(counts.working > 0 ? `${counts.working} active` : "Quiet"),
+                      .child(this.mode === "quota" ? checked : context),
               ),
           )
           .child(
@@ -934,7 +1022,7 @@ export default class OrkestMod extends View {
               .gap("2px")
               .p("2px")
               .rounded(7)
-              .bg(t.canvas)
+              .bg(t.input)
               .border_1()
               .border_color(t.border)
               .children(
@@ -947,7 +1035,7 @@ export default class OrkestMod extends View {
                     .items_center()
                     .justify_center()
                     .py("4px")
-                    .px("8px")
+                    .px("3px")
                     .rounded(5)
                     .bg(isSelected ? t.selected : t.canvas)
                     .text_color(isSelected ? t.foreground : t.muted)
@@ -957,6 +1045,7 @@ export default class OrkestMod extends View {
                     .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                     .on_click((_ev, cx) => {
                       cx.stop_propagation();
+                      this.showUsageStats = false;
                       this.mode = mode.id;
                       cx.notify();
                       if (
@@ -965,7 +1054,7 @@ export default class OrkestMod extends View {
                           Date.now() - this.quotaFetchedAtMs >= QUOTA_TTL_MS)
                       ) {
                         cx.spawn(async (asyncCx) => {
-                          await this.refreshAll(asyncCx, { forceQuota: true });
+                          await this.refreshAll(asyncCx);
                         });
                       }
                     })
@@ -974,14 +1063,218 @@ export default class OrkestMod extends View {
               ),
           ),
       )
-      .child(this.renderFuelStrip(t));
+      .when(this.mode === "inbox", (el) => el.child(this.renderHealth(t)))
+      .when(this.mode !== "quota" && this.mode !== "inbox", (el) =>
+        el.child(this.renderFuelStrip(t)),
+      );
+  }
+
+  inbox() {
+    const rows = buildSwarmRows({ terminals: terminals(), panes: panes() });
+    const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
+    return attentionInbox(rows, agents(), snoozes);
+  }
+
+  inboxSelection(inbox) {
+    return [...inbox.waiting, ...inbox.recent].find((item) => item.key === this.inboxKey);
+  }
+
+  renderHealth(t) {
+    const pools = this.fuelStrip.filter((item) => !item.isCredits && !item.stale);
+    const low = pools.filter((item) => Math.min(item.pct, item.fiveHour ?? 100) <= 15);
+    const stale = this.quotaAccounts.filter((item) => item.stale || item.unavailable);
+    const labels = [this.quotaFetchedAtMs ? `${pools.length} pools` : "Checking…"];
+    if (low.length > 0) labels.push(`${low.length} low`);
+    if (stale.length > 0) labels.push(`${stale.length} stale or missing`);
+    return h_flex()
+      .id("inbox-health")
+      .w_full()
+      .px(14)
+      .py(7)
+      .gap(6)
+      .items_center()
+      .bg(t.canvas)
+      .hover((el) => el.bg(t.hover))
+      .cursor_pointer()
+      .on_click((_event, cx) => {
+        this.mode = "quota";
+        cx.notify();
+      })
+      .child(div().text_xs().font_medium().child("Quota"))
+      .child(div().flex_1().text_size(11).text_color(t.dim).child(labels.join(" · ")))
+      .children(
+        pools.slice(0, 8).map((item) =>
+          div()
+            .id(`health-${item.id}`)
+            .tooltip(`${item.label} · ${item.pct}% remaining`)
+            .w(6)
+            .h(12)
+            .rounded(2)
+            .bg(low.includes(item) ? t.blocked : t.done),
+        ),
+      );
+  }
+
+  renderInbox(t, inbox) {
+    const selected = this.inboxSelection(inbox);
+    const groups = [
+      ["Needs you", inbox.waiting, t.blocked],
+      ["Finished in the last hour", inbox.recent, t.done],
+    ];
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .child(
+        v_flex()
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scrollbar()
+          .px(10)
+          .gap(5)
+          .when(inbox.waiting.length === 0 && inbox.recent.length === 0, (el) =>
+            el.child(
+              div().py(14).text_sm().text_color(t.muted).child("Nothing needs your attention"),
+            ),
+          )
+          .children(
+            groups
+              .filter(([, items]) => items.length)
+              .map(([title, items, color]) =>
+                v_flex()
+                  .w_full()
+                  .gap(4)
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .gap(6)
+                      .pt(10)
+                      .pb(3)
+                      .child(div().size(6).rounded_full().bg(color))
+                      .child(div().text_xs().font_semibold().child(title))
+                      .child(div().text_xs().text_color(t.dim).child(String(items.length))),
+                  )
+                  .children(
+                    items.map((item) => this.renderInboxItem(t, item, selected?.key === item.key)),
+                  ),
+              ),
+          )
+          .when(inbox.snoozed.length > 0, (el) =>
+            el
+              .child(
+                this.renderQuietButton(
+                  "toggle-snoozed",
+                  `${this.showSnoozed ? "Hide" : "Show"} snoozed (${inbox.snoozed.length})`,
+                  t,
+                  (_ev, cx) => {
+                    this.showSnoozed = !this.showSnoozed;
+                    cx.notify();
+                  },
+                ),
+              )
+              .when(this.showSnoozed, (list) =>
+                list.children(inbox.snoozed.map((item) => this.renderInboxItem(t, item, false))),
+              ),
+          ),
+      )
+      .when(Boolean(selected), (el) => el.child(this.renderAgentInspector(t, selected)));
+  }
+
+  renderInboxItem(t, item, isSelected) {
+    const isSnoozed = item.until > Date.now();
+    const repo = repoBasename(item.cwd);
+    const context = [...new Set([item.space, repo, item.branch].filter(Boolean))].join(" · ");
+    const age = isSnoozed ? formatResetCountdown(item.until) : formatRelativeAge(item.since);
+    return v_flex()
+      .w_full()
+      .p(9)
+      .rounded(7)
+      .gap(5)
+      .bg(isSelected ? t.selected : t.surface)
+      .id(`inbox-${item.id}`)
+      .cursor_pointer()
+      .hover((el) => el.bg(t.hover))
+      .on_click(() => this.focusSession(item.terminal))
+      .child(
+        h_flex()
+          .items_center()
+          .gap(6)
+          .child(this.renderHarnessIcon(item.icon, item.iconTint, 14, t.muted))
+          .child(
+            div()
+              .min_w(0)
+              .flex_1()
+              .truncate()
+              .text_size(13)
+              .font_semibold()
+              .tooltip(item.fullName)
+              .child(item.shortName),
+          )
+          .child(div().text_size(11).text_color(t.dim).child(age)),
+      )
+      .when(Boolean(context), (el) =>
+        el.child(div().truncate().text_size(11).text_color(t.dim).child(context)),
+      )
+      .when(Boolean(item.task), (el) =>
+        el.child(div().text_xs().text_color(t.muted).child(item.task)),
+      )
+      .child(
+        h_flex()
+          .items_center()
+          .gap(5)
+          .pt(2)
+          .child(
+            this.renderQuietButton(
+              `open-${item.id}`,
+              "Open",
+              t,
+              () => this.focusSession(item.terminal),
+              { primary: true },
+            ),
+          )
+          .when(!isSnoozed, (el) =>
+            el.child(
+              this.renderQuietButton(
+                `details-${item.id}`,
+                isSelected ? "Hide" : "Details",
+                t,
+                (_ev, cx) => {
+                  if (this.inboxKey !== item.key) this.inboxInput.set_value("");
+                  this.inboxKey = isSelected ? "" : item.key;
+                  this.showScreen = false;
+                  this.screenLines = [];
+                  cx.notify();
+                },
+              ),
+            ),
+          )
+          .child(div().flex_1())
+          .child(
+            this.renderQuietButton(
+              `snooze-${item.id}`,
+              isSnoozed ? "Restore" : "Snooze 15m",
+              t,
+              (_ev, cx) => {
+                const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
+                const now = Date.now();
+                for (const key of Object.keys(snoozes)) {
+                  if (snoozes[key] <= now) delete snoozes[key];
+                }
+                if (isSnoozed) delete snoozes[item.key];
+                else snoozes[item.key] = now + 15 * 60_000;
+                localStorage.setItem("inbox.snoozes", JSON.stringify(snoozes));
+                cx.notify();
+              },
+            ),
+          ),
+      );
   }
 
   renderSwarm(t, rows, counts) {
     const room = this.activeRoom();
     const selected = this.selectedRow(rows);
     const space = this.activeSpace();
-    const rowBaseBg = this.isBare ? t.background : t.surface;
+    const rowBaseBg = this.isBare ? t.chrome : t.surface;
     const summaryTitle = room
       ? cleanText(room.title || room.id, 64)
       : cleanText(space?.name || "Active workspace", 48);
@@ -1092,6 +1385,7 @@ export default class OrkestMod extends View {
                     .on_click((_ev, cx) => {
                       cx.stop_propagation();
                       this.selectedId = row.id;
+                      this.focusSession(row.terminal);
                       cx.notify();
                       if (this.showScreen) {
                         cx.spawn(async (asyncCx) => {
@@ -1210,13 +1504,6 @@ export default class OrkestMod extends View {
               .gap("4px")
               .child(
                 row.terminal
-                  ? this.renderQuietButton("act-focus", "Focus", t, () => {
-                      run("agent.focus", { terminal: row.terminal });
-                    })
-                  : div(),
-              )
-              .child(
-                row.terminal
                   ? this.renderQuietButton("act-peek", "Peek", t, () => {
                       run("terminal.peek", { terminal: row.terminal });
                     })
@@ -1257,7 +1544,7 @@ export default class OrkestMod extends View {
           ),
       )
       .child(
-        this.showScreen
+        this.showScreen && this.screenTerminal === row.terminal
           ? v_flex()
               .w_full()
               .max_h(160)
@@ -1276,13 +1563,13 @@ export default class OrkestMod extends View {
           .items_center()
           .gap("6px")
           .child(
-            Input.new(this.steerInput)
+            Input.new(this.mode === "inbox" ? this.inboxInput : this.steerInput)
               .flex_1()
               .min_w(0)
               .px("8px")
               .py("5px")
               .rounded(6)
-              .bg(t.canvas)
+              .bg(t.input)
               .border_1()
               .border_color(t.input)
               .text_color(t.foreground)
@@ -1309,7 +1596,7 @@ export default class OrkestMod extends View {
 
   renderChief(t) {
     const rooms = this.rooms;
-    const rowBaseBg = this.isBare ? t.background : t.surface;
+    const rowBaseBg = this.isBare ? t.chrome : t.surface;
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -1440,7 +1727,7 @@ export default class OrkestMod extends View {
               .px("8px")
               .py("5px")
               .rounded(6)
-              .bg(t.canvas)
+              .bg(t.input)
               .border_1()
               .border_color(t.input)
               .text_color(t.foreground)
@@ -1496,7 +1783,7 @@ export default class OrkestMod extends View {
                   const botTint = isSelected || isBusy ? sigColor : t.muted;
                   const identity = parseAgentIdentity(fullName, peer.model || "", "");
                   const iconSpec = harnessIconSpec(peer.harness);
-                  const peerRowBg = this.isBare ? t.background : t.surface;
+                  const peerRowBg = this.isBare ? t.chrome : t.surface;
                   return Button.new(`peer-${peer.session}`)
                     .w_full()
                     .flex()
@@ -1512,6 +1799,7 @@ export default class OrkestMod extends View {
                     .on_click((_ev, cx) => {
                       cx.stop_propagation();
                       this.selectedPeerSession = peer.session;
+                      this.focusSession(peer.hcTerminalId);
                       cx.notify();
                     })
                     .child(
@@ -1566,18 +1854,6 @@ export default class OrkestMod extends View {
                                   cx.notify();
                                 },
                               ),
-                            )
-                            .child(
-                              peer.hcTerminalId
-                                ? this.renderQuietButton(
-                                    `focus-${peer.session}`,
-                                    "Focus",
-                                    t,
-                                    () => {
-                                      run("agent.focus", { terminal: peer.hcTerminalId });
-                                    },
-                                  )
-                                : div(),
                             ),
                         ),
                     )
@@ -1630,237 +1906,384 @@ export default class OrkestMod extends View {
       );
   }
 
-  renderInstrumentTrack(percent, { heightPx, fillColor, pacePct = null, t }) {
-    const pct = Math.max(0, Math.min(100, percent));
-    const hasPace = typeof pacePct === "number";
-    return div()
-      .relative()
-      .flex_1()
-      .min_w(0)
-      .h(heightPx)
-      .rounded(heightPx / 2)
-      .bg(`${t.foreground}14`)
+  renderQuotaCell(percent, reset, acc, mono, t) {
+    const cell = v_flex().w(76).flex_none().items_end().gap(2);
+    if (percent == null) return cell.child(div().text_xs().text_color(t.dim).child("—"));
+    const color = this.quotaBarColor(percent, acc.isRemaining, t, { quiet: false });
+    return cell
+      .tooltip(reset ? `Resets in ${reset}` : "Reset time unavailable")
       .child(
-        div()
-          .h_full()
-          .w(`${pct}%`)
-          .rounded(heightPx / 2)
-          .bg(fillColor),
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(5)
+          .child(
+            div()
+              .flex_1()
+              .h(4)
+              .rounded(2)
+              .bg(`${t.foreground}20`)
+              .child(div().h_full().w(`${percent}%`).rounded(2).bg(color)),
+          )
+          .child(
+            div()
+              .w(34)
+              .text_right()
+              .text_size(12)
+              .font_semibold()
+              .text_color(acc.stale ? t.muted : t.foreground)
+              .when(Boolean(mono), (el) => el.font_family(mono))
+              .child(`${percent}%`),
+          ),
       )
-      .child(div().absolute().top(0).left("25%").w(1).h_full().bg(`${t.background}66`))
-      .child(div().absolute().top(0).left("50%").w(1).h_full().bg(`${t.background}66`))
-      .child(div().absolute().top(0).left("75%").w(1).h_full().bg(`${t.background}66`))
-      .when(hasPace, (el) =>
-        el.child(
-          div()
-            .absolute()
-            .top(-2)
-            .left(`${Math.max(1, Math.min(99, pacePct))}%`)
-            .w(1.5)
-            .h(heightPx + 4)
-            .rounded(1)
-            .bg(`${t.foreground}b5`),
+      .when(Boolean(reset), (el) =>
+        el.child(div().text_size(11).text_color(t.muted).child(`↻ ${reset}`)),
+      );
+  }
+
+  renderQuotaPool(acc, mono, t) {
+    const [name, ...parts] = acc.label.split(" · ");
+    if (parts.length > 1 && parts.at(-1) === "all models") parts.pop();
+    const subtitle = parts.join(" · ");
+    const hints = [acc.label, acc.advice];
+    if (acc.expiringSoon) hints.push("Use before reset");
+    if (typeof acc.surplusPts === "number") hints.push(`${acc.surplusPts} vs pace`);
+    const status = acc.stale || (acc.unavailable ? "Unavailable" : "");
+    const hasStandard = acc.fiveHour != null || acc.weekly != null;
+    return v_flex()
+      .w_full()
+      .flex_none()
+      .px(12)
+      .py(6)
+      .gap(3)
+      .border_b_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .when(hasStandard, (row) => row.items_start())
+          .gap(10)
+          .child(
+            v_flex()
+              .min_w(0)
+              .flex_1()
+              .tooltip(hints.filter(Boolean).join(" · "))
+              .child(this.renderQuotaLabel({ ...acc, label: name }, t))
+              .when(Boolean(subtitle), (el) =>
+                el.child(div().pl(21).truncate().text_size(11).text_color(t.muted).child(subtitle)),
+              ),
+          )
+          .when(hasStandard, (el) =>
+            el
+              .child(this.renderQuotaCell(acc.fiveHour, acc.fiveReset, acc, mono, t))
+              .child(this.renderQuotaCell(acc.weekly, acc.weekReset, acc, mono, t)),
+          )
+          .when(!hasStandard && Boolean(status), (el) =>
+            el.child(div().text_size(11).text_color(t.accent).child(status)),
+          ),
+      )
+      .when(hasStandard && Boolean(status), (el) =>
+        el.child(div().pl(21).text_size(11).text_color(t.accent).child(status)),
+      )
+      .children(
+        (acc.otherWindows || []).map((item) =>
+          h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .pl(21)
+            .child(div().text_xs().text_color(t.muted).child(item.windowLabel))
+            .child(this.renderQuotaCell(item.percent, item.reset, acc, mono, t)),
         ),
       );
   }
 
-  renderQuotaWindowRow({ windowLabel, percent, reset, isRemaining, isPrimary, pacePct, mono, t }) {
-    if (percent === null || percent === undefined) return div();
-    const fillColor = this.quotaBarColor(percent, isRemaining, t, { quiet: !isPrimary });
-    const isCritical = isRemaining ? percent <= 15 : percent >= 85;
-    let pctColor = t.dim;
-    if (isCritical) pctColor = t.blocked;
-    else if (isPrimary) pctColor = t.foreground;
+  saveBalance(cx) {
+    if (!this.editingWallet) return;
+    const value = this.balanceInput.value().trim();
+    const amount = parseBalanceReading(value);
+    if (value && !amount) {
+      this.setBanner("Enter an amount such as USD 25.00, or leave blank to clear.", "blocked");
+      cx.notify();
+      return;
+    }
+    if (amount) {
+      const at = new Date().toISOString();
+      localStorage.setItem(
+        this.editingWallet,
+        JSON.stringify({ amount, at, date: at.slice(0, 10) }),
+      );
+    } else {
+      localStorage.removeItem(this.editingWallet);
+    }
+    this.editingWallet = null;
+    this.quotaFetchedAtMs = 0;
+    this.bannerText = "";
+    cx.notify();
+  }
 
-    const readout = reset ? `${percent}% · ${reset}` : `${percent}%`;
-    return h_flex()
+  renderApiWallet(wallet, t) {
+    const key = `orkest.balance.${wallet.id}`;
+    const reading = parseJsonSafe(localStorage.getItem(key));
+    const balance = walletBalance(
+      reading,
+      this.apiSpending.find((item) => item.label === wallet.label),
+    );
+    const isEditing = this.editingWallet === key;
+    const action = balance ? "Edit" : "Set balance";
+    return v_flex()
       .w_full()
-      .items_center()
-      .gap("10px")
+      .flex_none()
+      .px(12)
+      .py(6)
+      .gap(4)
+      .border_b_1()
+      .border_color(t.border)
       .child(
-        div()
-          .w(20)
-          .flex_none()
-          .text_size(10.5)
-          .text_color(t.dim)
-          .when(Boolean(mono), (el) => el.font_family(mono))
-          .child(windowLabel),
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(6)
+          .child(
+            Button.new(`billing-${wallet.id}`)
+              .text_size(12.5)
+              .font_medium()
+              .text_color(t.foreground)
+              .tooltip("Open billing dashboard")
+              .hover((el) => el.text_color(t.accent))
+              .on_click((_event, cx) => cx.open_url(wallet.url))
+              .child(`${wallet.label} ↗`),
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .when(!isEditing && !balance, (el) =>
+                el.child(
+                  div()
+                    .text_size(10.5)
+                    .text_color(t.muted)
+                    .tooltip(
+                      "API keys cannot read prepaid credit. Open billing to check your balance.",
+                    )
+                    .child("Manual"),
+                ),
+              )
+              .when(!isEditing && Boolean(balance), (el) =>
+                el.child(div().text_size(13).font_semibold().child(balance.amount)),
+              )
+              .child(
+                this.renderQuietButton(
+                  `edit-${wallet.id}`,
+                  isEditing ? "Cancel" : action,
+                  t,
+                  (_ev, cx) => {
+                    this.editingWallet = isEditing ? null : key;
+                    this.balanceInput.set_value(reading?.amount || "");
+                    if (!isEditing) this.balanceInput.focus();
+                    cx.notify();
+                  },
+                ),
+              ),
+          ),
       )
-      .child(
-        this.renderInstrumentTrack(percent, {
-          heightPx: isPrimary ? 6 : 4,
-          fillColor,
-          pacePct: isPrimary ? pacePct : null,
-          t,
-        }),
+      .when(isEditing, (row) =>
+        row.child(
+          h_flex()
+            .w_full()
+            .gap(6)
+            .items_center()
+            .child(
+              Input.new(this.balanceInput)
+                .flex_1()
+                .min_w(0)
+                .px(8)
+                .py(5)
+                .rounded(5)
+                .bg(t.input)
+                .text_xs(),
+            )
+            .child(
+              this.renderQuietButton("save-balance", "Save", t, (_ev, cx) => this.saveBalance(cx)),
+            ),
+        ),
       )
-      .child(
-        div()
-          .w(98)
-          .flex_none()
-          .text_right()
-          .whitespace_nowrap()
-          .text_size(10.5)
-          .text_color(pctColor)
-          .when(Boolean(mono), (el) => el.font_family(mono))
-          .child(readout),
+      .when(!isEditing && Boolean(balance), (row) =>
+        row
+          .child(
+            div().text_size(11).text_color(t.muted).child(`${balance.status} · ${balance.detail}`),
+          )
+          .when(Boolean(balance.latest), (el) =>
+            el.child(
+              div().text_size(11).text_color(t.dim).child(`Latest usage · ${balance.latest}`),
+            ),
+          ),
       );
   }
 
-  renderQuotaPaceBadge(acc, mono, t) {
-    if (acc.expiringSoon) {
-      return div()
-        .px("6px")
-        .py("1px")
-        .rounded(4)
-        .bg(`${t.done}1c`)
-        .text_size(10)
-        .text_color(t.done)
-        .when(Boolean(mono), (el) => el.font_family(mono))
-        .child("use before reset");
-    }
-    if (typeof acc.surplusPts === "number") {
-      const sign = acc.surplusPts >= 0 ? "+" : "";
-      const isBehind = acc.surplusPts <= -25;
-      return div()
-        .text_size(10)
-        .text_color(isBehind ? t.working : t.dim)
-        .when(Boolean(mono), (el) => el.font_family(mono))
-        .child(`${sign}${acc.surplusPts} pace`);
-    }
-    return div();
-  }
-
   renderQuota(t) {
-    if (this.quotaAccounts.length === 0) {
+    const mono = this.monoFontFamily();
+    const balances = this.quotaAccounts.filter((acc) => acc.isCredits);
+    const credits = balances.filter((acc) => !acc.isPrepaidApi);
+    const prepaid = balances.filter((acc) => acc.isPrepaidApi);
+    const renderBalance = (acc) =>
+      this.renderAmount(
+        acc,
+        acc.creditsText,
+        acc.depleted ? t.blocked : t.done,
+        t,
+        mono,
+        acc.details,
+      );
+    const usage = this.apiUsage;
+    const windows = this.quotaAccounts.filter((acc) => !acc.isCredits);
+    const heading = (title, control) =>
+      h_flex()
+        .w_full()
+        .flex_none()
+        .px(12)
+        .py(6)
+        .bg(t.canvas)
+        .items_center()
+        .justify_between()
+        .child(div().text_xs().font_semibold().text_color(t.foreground).child(title))
+        .child(control);
+    const toggleStats = this.renderQuietButton(
+      "toggle-usage",
+      this.showUsageStats ? "Back to quota" : "Usage stats",
+      t,
+      (_event, cx) => {
+        this.showUsageStats = !this.showUsageStats;
+        cx.notify();
+      },
+    );
+    if (this.showUsageStats) {
       return v_flex()
         .flex_1()
-        .items_center()
-        .justify_center()
-        .p("24px")
-        .gap("6px")
-        .child(
-          div()
-            .text_sm()
-            .font_weight(600)
-            .text_color(t.foreground)
-            .child("No quota readings cached"),
+        .min_h(0)
+        .w_full()
+        .overflow_y_scrollbar()
+        .child(heading("API spending", toggleStats))
+        .when(usage.length === 0, (el) =>
+          el.child(div().p(14).text_xs().text_color(t.dim).child("No spending data available")),
         )
-        .child(div().text_xs().text_color(t.muted).child("Click Refresh to query `ork quota`."));
+        .children(
+          usage.map((acc) => this.renderAmount(acc, acc.amount, t.working, t, mono, [acc.period])),
+        );
     }
-
-    const mono = this.monoFontFamily();
     return v_flex()
       .flex_1()
       .min_h(0)
       .w_full()
       .overflow_y_scrollbar()
+      .when(windows.length > 0, (el) =>
+        el.child(
+          heading(
+            "Remaining",
+            h_flex()
+              .gap(10)
+              .children(
+                ["5 hours", "7 days"].map((label) =>
+                  div().w(76).text_right().text_xs().font_medium().text_color(t.muted).child(label),
+                ),
+              ),
+          ),
+        ),
+      )
+      .children(windows.map((acc) => this.renderQuotaPool(acc, mono, t)))
+      .when(credits.length > 0, (el) =>
+        el.child(heading("Credit balances", div())).children(credits.map(renderBalance)),
+      )
+      .child(heading("Prepaid API balances", toggleStats))
+      .children(prepaid.map(renderBalance))
+      .children(
+        API_WALLETS.filter((wallet) => balances.every((acc) => acc.accountId !== wallet.id)).map(
+          (wallet) => this.renderApiWallet(wallet, t),
+        ),
+      );
+  }
+
+  renderQuotaLabel(acc, t) {
+    const icon = harnessIconSpec(acc.provider);
+    return h_flex()
+      .min_w(0)
+      .gap(7)
+      .items_center()
+      .child(this.renderHarnessIcon(icon.icon, icon.tint, 14, t.muted))
+      .child(
+        div()
+          .min_w(0)
+          .truncate()
+          .text_size(12.5)
+          .font_medium()
+          .text_color(t.foreground)
+          .child(acc.label),
+      );
+  }
+
+  renderAmount(acc, amount, color, t, mono, details = []) {
+    const canExpand = Boolean(acc.isCredits) && details.length > 0;
+    const isExpanded = canExpand && this.expandedCredit === acc.id;
+    const row = canExpand
+      ? Button.new(`credit-${acc.id}`)
+          .flex()
+          .flex_col()
+          .hover((el) => el.bg(t.hover))
+          .on_click((_event, cx) => {
+            this.expandedCredit = isExpanded ? null : acc.id;
+            cx.notify();
+          })
+      : v_flex();
+    return row
+      .w_full()
+      .flex_none()
+      .px(12)
+      .py(7)
+      .gap(4)
+      .border_b_1()
+      .border_color(t.border)
       .child(
         h_flex()
           .w_full()
-          .px("14px")
-          .py("7px")
           .items_center()
           .justify_between()
-          .border_b_1()
-          .border_color(t.border)
-          .text_size(10.5)
-          .text_color(t.dim)
-          .child(div().child("Remaining · │ marks even 7d pace"))
-          .when(Boolean(this.quotaUpdatedAt), (el) =>
-            el.child(
-              div()
-                .when(Boolean(mono), (inner) => inner.font_family(mono))
-                .child(this.quotaUpdatedAt),
-            ),
+          .gap(8)
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .items_center()
+              .gap(4)
+              .child(this.renderQuotaLabel(acc, t))
+              .when(canExpand, (el) =>
+                el.child(
+                  div()
+                    .text_color(t.muted)
+                    .child(isExpanded ? "⌃" : "⌄"),
+                ),
+              ),
+          )
+          .when(acc.isCredits && !acc.stale, (el) =>
+            el.child(div().text_size(10.5).text_color(t.muted).child("Live")),
+          )
+          .child(
+            div()
+              .flex_none()
+              .text_size(13)
+              .font_semibold()
+              .text_color(acc.stale ? t.accent : color)
+              .when(Boolean(mono), (value) => value.font_family(mono))
+              .child(amount),
           ),
       )
-      .children(
-        this.quotaAccounts.map((acc) => {
-          if (acc.isCredits) {
-            return h_flex()
-              .w_full()
-              .px("14px")
-              .py("11px")
-              .items_center()
-              .justify_between()
-              .border_b_1()
-              .border_color(t.border)
-              .child(
-                v_flex()
-                  .gap("2px")
-                  .child(
-                    div().text_size(12.5).font_medium().text_color(t.foreground).child(acc.label),
-                  )
-                  .child(div().text_size(10.5).text_color(t.dim).child("Credit balance")),
-              )
-              .child(
-                div()
-                  .text_size(12.5)
-                  .font_medium()
-                  .text_color(t.foreground)
-                  .when(Boolean(mono), (el) => el.font_family(mono))
-                  .child(acc.creditsText),
-              );
-          }
-
-          return v_flex()
-            .w_full()
-            .px("14px")
-            .py("11px")
-            .gap("7px")
-            .border_b_1()
-            .border_color(t.border)
-            .child(
-              h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap("8px")
-                .child(
-                  h_flex()
-                    .items_center()
-                    .gap("6px")
-                    .min_w(0)
-                    .child(
-                      div()
-                        .text_size(12.5)
-                        .font_medium()
-                        .text_color(t.foreground)
-                        .truncate()
-                        .child(acc.label),
-                    )
-                    .when(!isRedundantHarnessBadge(acc.label, acc.provider), (el) =>
-                      el.child(div().text_xs().text_color(t.dim).child(acc.provider)),
-                    ),
-                )
-                .child(this.renderQuotaPaceBadge(acc, mono, t)),
-            )
-            .child(
-              this.renderQuotaWindowRow({
-                windowLabel: "7d",
-                percent: acc.weekly,
-                reset: acc.weekReset,
-                isRemaining: Boolean(acc.isRemaining),
-                isPrimary: true,
-                pacePct: acc.pacePct,
-                mono,
-                t,
-              }),
-            )
-            .child(
-              this.renderQuotaWindowRow({
-                windowLabel: "5h",
-                percent: acc.fiveHour,
-                reset: acc.fiveReset,
-                isRemaining: Boolean(acc.isRemaining),
-                isPrimary: false,
-                pacePct: null,
-                mono,
-                t,
-              }),
-            );
-        }),
+      .when(Boolean(acc.stale), (row) =>
+        row.child(div().text_xs().text_color(t.accent).child(acc.stale)),
+      )
+      .when(!canExpand || isExpanded, (el) =>
+        el.children(
+          details.map((line) => div().pl(21).text_size(11).text_color(t.muted).child(line)),
+        ),
       );
   }
 
@@ -1874,12 +2297,17 @@ export default class OrkestMod extends View {
     this.wasWindowVisible = isWindowVisible;
 
     const t = theme();
-    const rows = this.currentSwarmRows();
-    this.syncAgentOrder(rows);
+    if (this.mode !== "quota") this.showUsageStats = false;
+    const inbox = this.mode === "inbox" ? this.inbox() : null;
+    const rows = inbox ? [] : this.currentSwarmRows();
     const counts = summarizeCounts(rows);
 
     let body;
     switch (this.mode) {
+      case "inbox": {
+        body = this.renderInbox(t, inbox);
+        break;
+      }
       case "chief": {
         body = this.renderChief(t);
         break;
@@ -1902,7 +2330,7 @@ export default class OrkestMod extends View {
       .size_full()
       .min_h(0)
       .overflow_hidden()
-      .bg(this.isBare ? t.background : t.surface)
+      .bg(this.isBare ? t.chrome : t.surface)
       .text_color(t.foreground)
       .track_focus(this.focusHandle)
       .on_key_down((ev, keyCx) => {
