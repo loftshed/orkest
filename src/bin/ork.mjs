@@ -43,7 +43,7 @@ import {
   renderReport,
   shouldUseColor,
 } from "../lib/monitor/render.mjs";
-import { getAccounts, loadConfig } from "../lib/monitor/store.mjs";
+import { getAccounts, loadConfig, paneAccounts } from "../lib/monitor/store.mjs";
 import { coordinatorBrief, newRoom, observeRoom, writeCoordinatorBrief } from "../lib/rooms.mjs";
 import { cacheHome, configPath, orkFastBin, runtimeReference } from "../lib/runtime-paths.mjs";
 import { cachedQuota, loadChiefModule, readLiveChief, runHordeTui } from "./horde-tui.mjs";
@@ -69,6 +69,7 @@ ork side [run|status] [--prompt <text>] [--issue <n>] [--dry-run] [--json]
 ork chief [status|bind|send|spawn|desk|view] [--json]   (machine-wide Chief desk; ork chief --help)
 ork account [add|list|tag|remove|sync] [--json]   (universal accounts and profile federation; ork account --help)
 ork cleanup [status|run] [--dry-run] [--json]
+ork cleanup sessions [--json]
 ork policy [show|allow|deny|reset] [--json]
 ork update [run|check|status|enable|disable] [--check|--apply] [--auto] [--force] [--quiet] [--json] [-h|--help]
 ork radar [status|diff|priors|ack|sync] [--refresh] [--ack] [--line|--json]
@@ -372,6 +373,7 @@ async function summaryCommand(argv, stdout) {
     command === "quota"
       ? {
           ...common,
+          "pane-cache": { type: "boolean" },
           "openai-since": { type: "string" },
           "gemini-since": { type: "string" },
           details: { type: "boolean" },
@@ -407,6 +409,42 @@ async function summaryCommand(argv, stdout) {
       }
     }
     const config = loadConfig();
+    if (values["pane-cache"]) {
+      if (!values.json || values.refresh)
+        throw new Error("--pane-cache requires --json without --refresh");
+      const accounts = paneAccounts(config);
+      const { readPeers } = await import("../lib/chief.mjs");
+      const sessions = {};
+      for (const peer of readPeers()) {
+        if (!peer.accountHome) continue;
+        const matches = accounts.filter((a) => a.accountHome === peer.accountHome);
+        sessions[peer.session] = matches.length === 1 ? matches[0].id : null;
+      }
+      const readings = accounts.map(
+        ({ id, label, provider, ok, fetchedAt, windows = [], pools = [] }) => ({
+          id,
+          label,
+          provider,
+          ok,
+          fetchedAt,
+          windows: windows.map(
+            ({ id, windowMins, remainingPct, resetsAt, resetAwaitingRefresh }) => ({
+              id,
+              windowMins,
+              remainingPct,
+              resetsAt,
+              resetAwaitingRefresh,
+            }),
+          ),
+          pools: pools.map(({ id, windowIds }) => ({ id, windowIds })),
+        }),
+      );
+      // Share the same local snapshot with the drawer. Never expose the full
+      // account records (profile paths, errors or billing metadata).
+      const { sections, exhausted } = jsonView(accounts);
+      stdout.write(JSON.stringify({ accounts: readings, sessions, sections, exhausted }) + "\n");
+      return accounts;
+    }
     const accounts = await getAccounts({ force: values.refresh === true, config });
     triggerBackgroundModelCatalogSync();
     let output;
@@ -757,6 +795,28 @@ export async function main(
           action: args[0] || "step",
           schema: "ork.next.v1",
           status: "noop",
+        };
+        out.write(`${JSON.stringify(payload, null, 2)}\n`);
+        return payload;
+      },
+    );
+  }
+  if (argv[0] === "cleanup" && argv[1] === "sessions") {
+    return optionalModuleCommand(
+      "../lib/session-audit.mjs",
+      "sessionAuditCommand",
+      argv.slice(2),
+      { stdout },
+      (args, { stdout: out }) => {
+        if (args.includes("--help") || args.includes("-h")) {
+          out.write("Usage: ork cleanup sessions [--json]\n");
+          return;
+        }
+        const payload = {
+          action: "sessions",
+          schema: "ork.cleanup.sessions.v1",
+          readOnly: true,
+          exitCode: 1,
         };
         out.write(`${JSON.stringify(payload, null, 2)}\n`);
         return payload;

@@ -31,29 +31,42 @@ import {
 } from "herdr";
 
 import {
+  activeUsage,
+  agentAge,
+  agentDetails,
   agentDirectory,
   attentionInbox,
   balanceEditor,
   buildTelemetrySnapshot,
   cleanText,
+  cleanupReviewRows,
   destination,
   detectNotificationTransitions,
   extractPeersFromChiefStatus,
+  formatApproxRss,
   formatRelativeAge,
   formatResetCountdown,
   formatTerminalRows,
   groupInbox,
   harnessIconSpec,
   latestBalance,
+  monitorRows,
+  nextPollDelayMs,
   normalizeApiUsage,
   normalizeQuotaAccounts,
   parseBalanceReading,
   quotaWindow,
   statusLabel,
   summarizeCounts,
-  usageSummary,
   walletBalance,
 } from "./model.js";
+
+// Use weight for section labels and emphasis, not additional point sizes.
+const TYPE = { title: 14, body: 13, meta: 12 };
+const GUTTER = 10;
+const CONTROL_HEIGHT = 28;
+const BAR_HEIGHT = 40;
+const DRAWER_MS = 145;
 
 const API_WALLETS = [
   {
@@ -65,6 +78,7 @@ const API_WALLETS = [
 ];
 
 const POLL_MS = 5000;
+
 const QUOTA_TTL_MS = 45_000;
 
 function parseJsonSafe(raw) {
@@ -88,16 +102,25 @@ export default class OrkestMod extends View {
     const startProps = initialProps || props() || {};
     this.isBare = startProps.bare === true;
     this.mode = destination(startProps.mode);
+    this.reduceMotion = settings().reduce_motion === true;
+    this.inspectorHeight = 0;
     this.allSpaces = Boolean(
       startProps.allSpaces || startProps.room || startProps.mode === "peers",
     );
     this.showMission = startProps.mode === "chief";
     this.mailOnly = false;
     this.inboxKey = "";
-    this.showSnoozed = false;
-    this.idleExpanded = null;
+    this.openGroups = parseJsonSafe(localStorage.getItem("monitor.groups")) || {};
+    this.scopeId = "";
+    this.statusFilter = "";
+    this.menu = "";
+    this.launchId = this.showMission && !this.allSpaces ? this.activeSpace()?.id : "";
+    this.composing = false;
+    this.agentSearch = InputState.new({ placeholder: "Search agents…" });
+    this.agentSearch.on("change", (_event, eventCx) => eventCx.notify());
+    this.screenRequest = 0;
     this.inboxInput = InputState.new({ placeholder: "Message…" });
-    this.inboxInput.on("submit", (_event, eventCx) => this.sendSteerMessage(eventCx));
+    this.inboxInput.on("submit", (_event, eventCx) => this.sendAgentMessage(eventCx));
     this.requestedRoom = typeof startProps.room === "string" ? startProps.room.trim() : "";
     this.overlayId = typeof startProps.overlay === "string" ? startProps.overlay : "";
     this.mailboxRoot =
@@ -110,7 +133,7 @@ export default class OrkestMod extends View {
     this.agentScroll = ScrollHandle.new();
     this.deckHeight = 0;
     this.deckWidth = 0;
-    this.missionInput = InputState.new({ placeholder: "New mission goal for Chief…" });
+    this.missionInput = InputState.new({ placeholder: "What should the agent do?" });
 
     this.externalBalances = new Map();
     this.editingWallet = null;
@@ -118,7 +141,7 @@ export default class OrkestMod extends View {
     this.balanceInput = InputState.new({ placeholder: "0.00" });
     this.balanceInput.on("submit", (_event, eventCx) => this.saveBalance(eventCx));
 
-    for (const input of [this.balanceInput, this.missionInput, this.inboxInput]) {
+    for (const input of [this.balanceInput, this.missionInput, this.inboxInput, this.agentSearch]) {
       input.on("focus", (_event, eventCx) => {
         this.focusedInput = input;
         eventCx.notify();
@@ -145,6 +168,7 @@ export default class OrkestMod extends View {
     this.bannerText = "";
     this.bannerLevel = "info";
     this.isRefreshing = false;
+    this.chiefFailed = false;
     this.isFetchingQuota = false;
     this.isSending = false;
     this.lastStatusMap = new Map();
@@ -154,30 +178,78 @@ export default class OrkestMod extends View {
     this.isDisposed = false;
     this.pollTimer = null;
 
-    this.missionInput.on("submit", (_ev, eventCx) => {
-      this.spawnMission(eventCx);
-    });
+    this.pollBackoffStep = 0;
+    this.pollChanged = false;
+    this.lastActivityKey = "";
+    this.lastRows = [];
+    this.cleanupOpen = false;
+    this.cleanupLoading = false;
+    this.cleanupError = false;
+    this.cleanupReport = null;
 
+    this.missionInput.on("change", (_ev, eventCx) => eventCx.notify());
+    this.inboxInput.on("change", (_ev, eventCx) => eventCx.notify());
     // `herdr-app check` executes `init()` for real: skip background processes and watches during check.
     if (checking()) return;
 
-    this.startCommandLoop(cx);
-    /* eslint-disable-next-line unicorn/no-array-method-this-argument -- GPUI Timer.every(ms, callback), not Array#every. */
-    this.pollTimer = cx.timer.every(POLL_MS, (timerCx) => {
-      if (this.isDisposed || herdrWindow()?.visible === false) return;
-      timerCx.spawn(async (asyncCx) => {
-        await this.refreshAll(asyncCx);
+    // Desktop currently has no typed motion preference. Read the local Mac
+    // setting once per mount, never on a space's machine or during mod checks.
+    if (!this.reduceMotion && herdrWindow()?.platform === "macos") {
+      cx.spawn(async () => {
+        try {
+          const result = await exec(
+            "/usr/bin/defaults",
+            ["read", "com.apple.universalaccess", "reduceMotion"],
+            { timeout: 1500 },
+          );
+          this.reduceMotion = /^(1|true|yes)$/iu.test(result.stdout.trim());
+        } catch {
+          // The preference may be unavailable on this host.
+        }
       });
+    }
+    this.startCommandLoop(cx);
+    /* eslint-disable-next-line unicorn/no-array-method-this-argument -- GPUI Timer.every(ms, callback). */
+    this.pollTimer = cx.timer.every(POLL_MS, (timerCx) => {
+      if (this.isDisposed || herdrWindow()?.visible === false || Date.now() + 250 < this.nextPollAt)
+        return;
+      timerCx.spawn(async (asyncCx) => this.refreshAll(asyncCx));
     });
     cx.spawn(async (asyncCx) => {
       await this.refreshAll(asyncCx);
     });
   }
 
+  pollDelayMs() {
+    const hasActive = this.lastRows.some(
+      (row) => row.status === "working" || row.status === "blocked",
+    );
+    return nextPollDelayMs({
+      mode: this.mode,
+      hasActive,
+      hasFailure: Boolean(this.chiefFailed && !this.chiefStatus),
+      changed: this.pollChanged,
+      idleStep: this.pollBackoffStep,
+    });
+  }
+
+  refreshSoon(cx, { forceQuota = false } = {}) {
+    this.pollBackoffStep = 0;
+    this.pollChanged = false;
+
+    cx.spawn(async (asyncCx) => {
+      await this.refreshAll(asyncCx, { forceQuota });
+    });
+  }
+
   close() {
     this.isDisposed = true;
+    this.drawerExit?.cancel();
     this.pollTimer?.cancel?.();
     this.pollTimer = null;
+
+    this.peekTimer?.cancel?.();
+    this.agentSearch.release();
     this.inboxInput?.release?.();
     this.missionInput?.release?.();
     this.balanceInput?.release?.();
@@ -202,6 +274,9 @@ export default class OrkestMod extends View {
         this.navigate(command);
         this.focusHandle?.focus?.();
         asyncCx.notify();
+        this.pollBackoffStep = 0;
+        this.pollChanged = false;
+
         await this.refreshAll(asyncCx);
         return;
       }
@@ -210,6 +285,9 @@ export default class OrkestMod extends View {
         return;
       }
       case "refresh": {
+        this.pollBackoffStep = 0;
+        this.pollChanged = false;
+
         await this.refreshAll(asyncCx);
         return;
       }
@@ -231,12 +309,16 @@ export default class OrkestMod extends View {
   }
 
   async execOrk(args, timeout = 8000) {
-    const candidates = [`${home()}/.local/bin/ork`, "ork"];
+    const candidates = this.orkBin ? [this.orkBin] : [`${home()}/.local/bin/ork`, "ork"];
     for (const bin of candidates) {
       try {
-        return await exec(bin, args, { timeout });
+        const result = await exec(bin, args, { timeout });
+        this.orkBin = bin;
+        return result;
       } catch {
-        // Try fallback candidate on PATH if ~/.local/bin/ork is absent.
+        // A timed-out mutation may have succeeded. Never launch or send twice.
+        if (args[0] === "chief" && ["spawn", "send"].includes(args[1]))
+          throw new Error("Delivery unconfirmed");
       }
     }
     return { code: 1, stdout: "", stderr: "ork CLI not found" };
@@ -248,8 +330,33 @@ export default class OrkestMod extends View {
     return parseJsonSafe(result.stdout);
   }
 
+  async readPaneCache() {
+    this.cacheChecked = Date.now();
+    try {
+      const data = await this.runOrkJson(["quota", "--json", "--pane-cache"]);
+      if (!Array.isArray(data?.accounts) || !data.sessions) throw new Error("Cache unavailable");
+      this.paneCache = data;
+      if (!this.quotaUpdatedAt && Array.isArray(data.sections)) {
+        const accounts = data.accounts.map((account) => ({
+          ...account,
+          fetchedAt: Number.isFinite(account.fetchedAt)
+            ? new Date(account.fetchedAt).toISOString()
+            : null,
+        }));
+        this.quotaAccounts = normalizeQuotaAccounts({ ...data, accounts });
+        this.showingCache = this.quotaAccounts.some((row) => Number.isFinite(row.fetchedAt));
+      }
+    } catch {
+      this.paneCache = this.paneCache ? { ...this.paneCache, readFailed: true } : null;
+    }
+  }
+
   publishTelemetry() {
     const snapshot = buildTelemetrySnapshot(this.chiefStatus, this.quotaAccounts);
+    snapshot.quotaFailed = this.quotaFailed;
+    snapshot.byTerminal = Object.fromEntries(
+      terminals().map((term) => [term.address, activeUsage(term, this.paneCache)]),
+    );
     const serialized = JSON.stringify(snapshot);
     if (serialized === this.lastTelemetryJson) return;
     this.lastTelemetryJson = serialized;
@@ -258,26 +365,44 @@ export default class OrkestMod extends View {
 
   async refreshAll(cx, { forceQuota = false } = {}) {
     if (this.isRefreshing || this.isDisposed) return;
+    const nowStarted = Date.now();
     this.isRefreshing = true;
+    if (forceQuota) {
+      this.pollBackoffStep = 0;
+      this.pollChanged = false;
+    }
     cx.notify();
     try {
-      await this.refreshBalances();
+      if (this.mode === "usage") await this.refreshBalances();
       if (this.isDisposed) return;
       const now = Date.now();
       const shouldFetchQuota =
         forceQuota ||
         (this.mode === "usage" &&
+          (!this.quotaRetryAt || now >= this.quotaRetryAt) &&
           (this.quotaFetchedAtMs === 0 || now - this.quotaFetchedAtMs >= QUOTA_TTL_MS));
 
+      if (
+        (!this.cacheChecked && !this.quotaUpdatedAt) ||
+        (this.cacheChecked &&
+          now - this.cacheChecked >= QUOTA_TTL_MS &&
+          !this.isFetchingQuota &&
+          !shouldFetchQuota)
+      ) {
+        await this.readPaneCache();
+        cx.notify();
+      }
+      if (this.isDisposed) return;
       const chiefData = await this.runOrkJson(["chief", "status", "--no-quota", "--json"]);
-      if (chiefData && typeof chiefData === "object") {
+      this.chiefFailed = !chiefData || typeof chiefData !== "object";
+      if (!this.chiefFailed) {
         this.chiefStatus = chiefData;
         const list = Array.isArray(chiefData.rooms) ? chiefData.rooms : [];
         this.rooms = list;
         this.peers = extractPeersFromChiefStatus(chiefData);
       }
 
-      if (!checking() && chiefData) {
+      if (!checking()) {
         this.publishTelemetry();
       }
 
@@ -306,23 +431,51 @@ export default class OrkestMod extends View {
             const accounts = normalizeQuotaAccounts(quotaData);
             const usage = normalizeApiUsage(quotaData);
             this.apiSpending = Array.isArray(quotaData.apiSpending) ? quotaData.apiSpending : [];
+            this.showingCache = false;
             this.quotaAccounts = accounts;
             this.apiUsage = usage;
             this.quotaFailed = false;
             this.quotaFetchedAtMs = Date.now();
             const stamp = new Date(this.quotaFetchedAtMs);
             this.quotaUpdatedAt = `${stamp.getMonth() + 1}/${stamp.getDate()} · ${String(stamp.getHours()).padStart(2, "0")}:${String(stamp.getMinutes()).padStart(2, "0")}`;
-            if (!checking()) this.publishTelemetry();
+            await this.readPaneCache();
+            if (!checking() && !this.isDisposed) this.publishTelemetry();
           } catch {
             this.quotaFailed = true;
           } finally {
+            this.quotaRetryAt = this.quotaFailed ? Date.now() + QUOTA_TTL_MS : 0;
             this.isFetchingQuota = false;
+
+            if (this.quotaFailed && !this.isDisposed && !checking()) this.publishTelemetry();
             if (!this.isDisposed) quotaCx.notify();
           }
         });
       }
 
       const { rows } = this.directory(true);
+      const activityKey = JSON.stringify(
+        rows.map((row) => [
+          row.terminal,
+          row.session,
+          row.status,
+          row.stage,
+          row.activity,
+          row.attention,
+          row.task,
+          row.current,
+        ]),
+      );
+      const isChanged = activityKey !== this.lastActivityKey;
+      this.lastActivityKey = activityKey;
+      this.lastRows = rows;
+      this.pollChanged = isChanged;
+      const counts = summarizeCounts(rows);
+      const hasActive = counts.working > 0 || counts.blocked > 0;
+      if (isChanged || hasActive || this.mode === "usage" || forceQuota) {
+        this.pollBackoffStep = 0;
+      } else {
+        this.pollBackoffStep = Math.min(4, (this.pollBackoffStep || 0) + 1);
+      }
       const { nextMap, notifications } = detectNotificationTransitions(this.lastStatusMap, rows);
       this.lastStatusMap = nextMap;
       // Herdr already posts lifecycle notifications for native agents.
@@ -343,7 +496,6 @@ export default class OrkestMod extends View {
         });
       }
 
-      const counts = summarizeCounts(rows);
       const nextBadge = counts.blocked > 0 ? String(counts.blocked) : null;
       if (nextBadge !== this.lastBadge) {
         this.lastBadge = nextBadge;
@@ -354,6 +506,7 @@ export default class OrkestMod extends View {
         await this.refreshSelectedScreen(cx);
       }
     } finally {
+      this.nextPollAt = nowStarted + this.pollDelayMs();
       this.isRefreshing = false;
       cx.notify();
     }
@@ -365,7 +518,13 @@ export default class OrkestMod extends View {
   }
 
   selectAgent(item) {
+    this.inspectorHeight = 0;
     this.inboxKey = item?.key || "";
+    this.moreActions = false;
+    this.composing = false;
+    this.screenRequest++;
+    this.screenLoading = false;
+    this.screenError = false;
     this.inboxInput.set_value("");
     this.mailOnly = false;
     this.showScreen = false;
@@ -378,18 +537,25 @@ export default class OrkestMod extends View {
     if (this.mode === "agents") {
       this.editingWallet = null;
       this.showMission = command === "chief";
+      this.launchId = this.allSpaces ? "" : this.scopeId || this.activeSpace()?.id;
+      this.menu = "";
     }
     if (!["peers", "swarm", "inbox"].includes(command)) {
       return;
     }
 
     this.allSpaces = command !== "swarm";
+    this.scopeId = "";
     this.requestedRoom = "";
     this.selectAgent(null);
   }
 
   directory(isGlobal = false) {
-    const space = this.activeSpace();
+    const space =
+      !isGlobal && this.scopeId
+        ? spaces().find((item) => item.id === this.scopeId)
+        : this.activeSpace();
+    if (!isGlobal && this.scopeId && !space) return { rows: [], rooms: [] };
     if (!isGlobal && space?.id !== this.lastSpaceId) {
       if (this.lastSpaceId && !this.allSpaces) {
         this.requestedRoom = "";
@@ -445,36 +611,73 @@ export default class OrkestMod extends View {
     });
   }
 
-  async refreshSelectedScreen(cx) {
-    const row = this.inboxSelection(this.inbox());
-    if (!row?.terminal) {
-      this.screenLines = [];
-      return;
-    }
-    this.screenTerminal = row.terminal;
-    const direct = terminalRows(row.terminal, 0, 128);
-    if (direct) {
-      this.screenLines = formatTerminalRows(direct, 24);
-      return;
-    }
-    this.screenLoading = true;
+  openPeek(row, cx) {
+    if (!row?.terminal || this.peekTerminal) return;
+    this.peekTerminal = row.terminal;
     cx.notify();
+    // terminal.peek is a host command, with no completion promise. Show the
+    // handoff until focus reaches the terminal or the pending hint expires.
+    const clear = (context) => {
+      this.peekTerminal = "";
+      if (!this.isDisposed) context.notify();
+    };
     try {
-      const res = await hc(["read", "--lines", "40", row.terminal]);
-      if (this.screenTerminal !== row.terminal) return;
-      this.screenLines = res.code === 0 ? res.stdout.split("\n").slice(-24) : [];
+      run("terminal.peek", { terminal: row.terminal });
+      this.peekTimer = cx.timer.after(4000, clear);
     } catch {
-      this.screenLines = [];
-    } finally {
-      this.screenLoading = false;
-      cx.notify();
+      this.setBanner("Couldn’t open the terminal preview.", "blocked");
+      clear(cx);
     }
   }
 
-  sendSteerMessage(cx) {
+  toggleScreen(cx) {
+    this.showScreen = !this.showScreen;
+    this.screenRequest++;
+    this.screenLoading = false;
+    this.screenTerminal = "";
+    this.screenLines = [];
+    this.screenError = false;
+    if (this.showScreen) cx.spawn(async (asyncCx) => this.refreshSelectedScreen(asyncCx));
+    cx.notify();
+  }
+
+  async refreshSelectedScreen(cx) {
+    const row = this.inboxSelection(this.inbox());
+    if (!row?.terminal || !this.showScreen || this.screenLoading) return;
+    const request = ++this.screenRequest;
+    this.screenTerminal = row.terminal;
+    this.screenLoading = true;
+    cx.notify();
+    try {
+      let direct = terminalRows(row.terminal, 0, 128);
+      if (direct?.total > 128) direct = terminalRows(row.terminal, direct.total - 128, 128);
+      const result = direct ? null : await hc(["read", "--lines", "40", row.terminal]);
+      if (request !== this.screenRequest || this.isDisposed) return;
+      if (!direct && result?.code !== 0) throw new Error("Read failed");
+      const output = result?.stdout?.trimEnd();
+      this.screenLines = output ? output.split("\n").slice(-24) : formatTerminalRows(direct, 24);
+      this.screenError = false;
+    } catch {
+      if (request !== this.screenRequest || this.isDisposed) return;
+      this.screenLines = [];
+      this.screenError = true;
+    } finally {
+      if (request === this.screenRequest && !this.isDisposed) {
+        this.screenLoading = false;
+        cx.notify();
+      }
+    }
+  }
+
+  sendAgentMessage(cx) {
     const row = this.inboxSelection(this.inbox());
     const input = this.inboxInput;
-    const text = cleanText(input.value(), 2000);
+    const text = input.value().trim();
+    if (text.length > 2000) {
+      this.setBanner("Message exceeds 2,000 characters", "blocked");
+      cx.notify();
+      return;
+    }
     if (!row || !text || this.isSending) return;
     const mailbox = this.mailOnly || !row.terminal;
     if (mailbox && !row.session) return;
@@ -484,7 +687,7 @@ export default class OrkestMod extends View {
       try {
         let queued = mailbox;
         if (!queued) {
-          const res = await hc(["send", "--if", "idle", row.terminal, text, "--json"]);
+          const res = await hc(["send", "--if", "idle", "--json", "--", row.terminal, text]);
           queued = res.code !== 0;
         }
         if (queued) {
@@ -492,12 +695,23 @@ export default class OrkestMod extends View {
             this.setBanner("Agent busy. Open the session to respond.", "blocked");
             return;
           }
-          const res = await this.execOrk(["chief", "send", "--to", row.session, text], 8000);
-          if (res.code !== 0) throw new Error("Mailbox delivery failed");
+          const res = await this.execOrk(["chief", "send", "--to", row.session, "--", text], 8000);
+          if (res.code !== 0) {
+            this.setBanner(
+              res.stderr?.includes("AGENT_MAILBOX_SESSION")
+                ? "Mailbox needs a sender session. Open the agent to reply."
+                : "Mailbox delivery failed. Draft kept.",
+              "blocked",
+            );
+            return;
+          }
         }
-        this.setBanner(queued ? `Queued for ${row.shortName}` : `Sent to ${row.shortName}`, "done");
-        if (this.inboxKey === row.key && cleanText(input.value(), 2000) === text)
+        this.setBanner(queued ? `Mailed to ${row.shortName}` : `Sent to ${row.shortName}`, "done");
+        if (this.inboxKey === row.key && input.value().trim() === text) {
           input.set_value("");
+          this.composing = false;
+          this.focusHandle?.focus();
+        }
       } catch {
         this.setBanner(`Couldn't reach ${row.shortName}`, "blocked");
       } finally {
@@ -508,27 +722,44 @@ export default class OrkestMod extends View {
   }
 
   spawnMission(cx) {
-    const goal = cleanText(this.missionInput.value(), 1000);
-    if (!goal || this.isSending) return;
+    const goal = this.missionInput.value().trim();
+    if (goal.length > 1000) {
+      this.setBanner("Task exceeds 1,000 characters", "blocked");
+      cx.notify();
+      return;
+    }
+    const destination = spaces().find((space) => space.id === this.launchId);
+    if (!goal || this.isSending || !destination?.folder || destination.machine != null) return;
     this.isSending = true;
-    this.missionInput.set_value("");
+
     cx.notify();
     cx.spawn(async (asyncCx) => {
       try {
-        const space = this.activeSpace();
-        const focusedPane = panes().find((p) => p.focused);
-        const targetCwd = space?.folder || focusedPane?.cwd || home();
         const res = await this.execOrk(
-          ["chief", "spawn", "--cwd", targetCwd, "--goal", goal, "--interactive"],
-          15_000,
+          [
+            "chief",
+            "spawn",
+            "--cwd",
+            destination.folder,
+            "--goal=" + goal,
+            "--interactive",
+            "--herdr-space",
+            destination.id,
+          ],
+          90_000,
         );
-        this.setBanner(
-          res.code === 0 ? "Mission spawned" : cleanText(res.stderr || "Spawn failed", 100),
-          res.code === 0 ? "done" : "blocked",
-        );
+        if (res.code === 0) {
+          this.setBanner("Started in " + destination.name, "done");
+          this.missionInput.set_value("");
+          this.showMission = false;
+          this.focusHandle.focus();
+        } else this.setBanner(cleanText(res.stderr || "Could not start agent", 160), "blocked");
+        this.pollBackoffStep = 0;
+        this.pollChanged = false;
+
         await this.refreshAll(asyncCx);
       } catch {
-        this.setBanner("Couldn't spawn mission", "blocked");
+        this.setBanner("Could not confirm launch. Check the space before retrying.", "blocked");
       } finally {
         this.isSending = false;
         asyncCx.notify();
@@ -536,10 +767,33 @@ export default class OrkestMod extends View {
     });
   }
 
+  drawer(id, height) {
+    return v_flex()
+      .id(id)
+      .w_full()
+      .flex_none()
+      .overflow_hidden()
+      .h(height)
+      .when(!this.reduceMotion, (el) =>
+        el.transition("height", { duration: DRAWER_MS, easing: "ease-in-out" }),
+      );
+  }
+
   toggleUsage(open, cx) {
+    // Keep the last reading painted through collapse. GPUI owns the animation.
+    this.drawerExit?.cancel();
+    this.drawerExit = null;
+    if (!open && !this.reduceMotion && cx.timer) {
+      this.drawerExit = cx.timer.after(DRAWER_MS + 20, (endCx) => {
+        this.drawerExit = null;
+        endCx.notify();
+      });
+    }
     this.mode = open ? "usage" : "agents";
+    if (open) this.nextPollAt = 0;
     if (!open) this.editingWallet = null;
     this.drawerFocus.focus();
+
     cx.notify();
     if (
       open &&
@@ -547,14 +801,61 @@ export default class OrkestMod extends View {
         this.quotaFailed ||
         Date.now() - this.quotaFetchedAtMs >= QUOTA_TTL_MS)
     ) {
-      cx.spawn(async (asyncCx) => {
-        await this.refreshAll(asyncCx);
-      });
+      this.refreshSoon(cx);
+    }
+  }
+
+  toggleCleanupReview(cx) {
+    this.showAllDetached = false;
+    this.cleanupOpen = !this.cleanupOpen;
+    if (this.cleanupOpen && !this.cleanupLoading) {
+      cx.spawn((asyncCx) => this.loadCleanupReview(asyncCx));
+    }
+    cx.notify();
+  }
+
+  async loadCleanupReview(cx) {
+    if (this.cleanupLoading || this.isDisposed) return;
+    this.cleanupLoading = true;
+    this.cleanupError = false;
+    cx.notify?.();
+    try {
+      const report = await this.runOrkJson(["cleanup", "sessions", "--json"], 15_000);
+      if (this.isDisposed) return;
+      if (!report || !Array.isArray(report.sessions)) {
+        this.cleanupError = true;
+        this.cleanupReport = null;
+      } else {
+        this.cleanupReport = report;
+        this.cleanupError = false;
+      }
+    } catch {
+      if (!this.isDisposed) this.cleanupError = true;
+    } finally {
+      if (!this.isDisposed) {
+        this.cleanupLoading = false;
+        cx.notify?.();
+      }
     }
   }
 
   handleKeyDown(event, cx) {
     const key = event?.key || "";
+    if (
+      key === "escape" &&
+      this.mode !== "usage" &&
+      (this.menu || this.composing || this.moreActions || this.showMission) &&
+      !this.editingWallet
+    ) {
+      cx.stop_propagation();
+      if (this.menu) this.menu = "";
+      else if (this.moreActions) this.moreActions = false;
+      else if (this.composing) this.composing = false;
+      else this.showMission = false;
+      this.focusHandle.focus();
+      cx.notify();
+      return;
+    }
     const atRoot = this.focusHandle.is_focused();
     const atDrawer = this.drawerFocus?.is_focused();
     if (key === "escape" && !atRoot && (!atDrawer || this.editingWallet)) {
@@ -582,33 +883,33 @@ export default class OrkestMod extends View {
       return;
     }
     if (key === "r") {
-      cx.spawn(async (asyncCx) => {
-        await this.refreshAll(asyncCx, { forceQuota: this.mode === "usage" });
-      });
+      this.refreshSoon(cx, { forceQuota: this.mode === "usage" });
       return;
     }
     if (key === "escape") {
       if (this.editingWallet) {
         this.editingWallet = null;
         cx.notify();
-      } else if (this.showMission) {
-        this.showMission = false;
-        cx.notify();
       } else if (this.showScreen) {
-        this.showScreen = false;
+        this.toggleScreen(cx);
+        cx.notify();
+      } else if (this.cleanupOpen) {
+        this.cleanupOpen = false;
         cx.notify();
       } else if (this.overlayId) {
         closeOverlay(this.overlayId);
       }
       return;
     }
-    const rows = this.inbox().visible;
+    const inbox = this.inbox();
+    const rows = inbox.visible;
     if (rows.length === 0) return;
     const currentIdx = rows.findIndex((r) => r.key === this.inboxKey);
     switch (key) {
       case "down":
       case "j": {
         this.selectAgent(rows[(currentIdx + 1) % rows.length]);
+        this.revealSelection(inbox);
         cx.notify();
         break;
       }
@@ -617,6 +918,7 @@ export default class OrkestMod extends View {
         this.selectAgent(
           rows[(currentIdx === -1 ? rows.length - 1 : currentIdx - 1 + rows.length) % rows.length],
         );
+        this.revealSelection(inbox);
         cx.notify();
         break;
       }
@@ -627,19 +929,27 @@ export default class OrkestMod extends View {
       }
       case "p": {
         const row = rows[currentIdx];
-        if (row?.terminal) run("terminal.peek", { terminal: row.terminal });
+        this.openPeek(row, cx);
         break;
       }
       case "s": {
-        this.showScreen = !this.showScreen;
-        cx.notify();
-        if (this.showScreen) {
-          cx.spawn(async (asyncCx) => {
-            await this.refreshSelectedScreen(asyncCx);
-          });
-        }
+        if (rows[currentIdx]?.terminal) this.toggleScreen(cx);
         break;
       }
+    }
+  }
+
+  revealSelection(inbox) {
+    let index = 1;
+    for (const section of inbox.sections) {
+      index++;
+      if (!section.open) continue;
+      const offset = section.items.findIndex((item) => item.key === this.inboxKey);
+      if (offset !== -1) {
+        this.agentScroll.scroll_to_item(index + offset);
+        return;
+      }
+      index += section.items.length;
     }
   }
 
@@ -665,6 +975,7 @@ export default class OrkestMod extends View {
   }
 
   renderQuietButton(id, childContent, t, onClick, { primary = false, disabled = false } = {}) {
+    const highlight = primary && !disabled;
     return this.control(id, t)
       .disabled(disabled)
       .tab_stop(!disabled)
@@ -673,14 +984,15 @@ export default class OrkestMod extends View {
       .justify_center()
       .gap("4px")
       .px(7)
-      .h(29)
+      .h(CONTROL_HEIGHT)
       .flex_none()
       .rounded(6)
       .border_1()
-      .border_color(primary ? t.accent : t.border)
-      .bg(primary ? t.accent : t.raised)
-      .text_color(primary ? t.background : t.foreground)
-      .text_size(12.5)
+      .border_color(highlight ? t.accent : t.border)
+      .bg(highlight ? t.accent : t.raised)
+      .text_color(highlight ? t.background : t.foreground)
+      .when(disabled, (el) => el.text_color(t.dim))
+      .text_size(TYPE.body)
       .font_weight(primary ? 600 : 500)
       .hover((el) => el.bg(t.selected).text_color(t.foreground))
       .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
@@ -691,69 +1003,87 @@ export default class OrkestMod extends View {
       .child(childContent);
   }
 
+  iconButton(id, icon, label, t, onClick, isDisabled = false) {
+    return this.control(id, t)
+      .size(CONTROL_HEIGHT)
+      .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .accessibility_label(label)
+      .tooltip(label)
+      .disabled(isDisabled)
+      .tab_stop(!isDisabled)
+      .text_color(isDisabled ? t.accent : t.muted)
+      .hover((el) => el.bg(t.hover).text_color(t.foreground))
+      .on_click((event, cx) => {
+        cx.stop_propagation();
+        onClick(event, cx);
+      })
+      .child(svg("mods/" + icon + ".svg").size(15));
+  }
+
   renderHeader(t, counts) {
-    const refreshing = this.isFetchingQuota;
+    const refreshing = this.isFetchingQuota || this.isRefreshing;
+    const label = this.mode === "usage" ? "Refresh agents and usage (R)" : "Refresh agents (R)";
     return h_flex()
       .w_full()
       .flex_none()
-      .h(44)
-      .px(10)
+      .h(BAR_HEIGHT)
+      .px(GUTTER)
       .gap(5)
       .items_center()
-      .border_b_1()
-      .border_color(t.border)
       .child(
         div()
-          .min_w(0)
-          .truncate()
-          .text_size(15)
+          .text_size(TYPE.title)
           .font_semibold()
-          .child(`${counts.total} ${counts.total === 1 ? "agent" : "agents"}`),
+          .child(counts.total === 1 ? "1 agent" : counts.total + " agents"),
       )
-      .when(counts.blocked > 0, (el) =>
+      .when(Boolean(counts.blocked || counts.working), (el) =>
         el.child(
           div()
-            .text_size(12)
-            .font_semibold()
-            .text_color(t.blocked)
-            .child(`· ${counts.blocked} waiting`),
+            .min_w(0)
+            .truncate()
+            .text_size(TYPE.meta)
+            .text_color(counts.blocked ? t.blocked : t.working)
+            .child(
+              counts.blocked
+                ? "· " + counts.blocked + " waiting"
+                : "· " + counts.working + " active",
+            ),
         ),
-      )
-      .when(counts.working > 0 && counts.blocked === 0, (el) =>
-        el.child(div().text_size(12).text_color(t.working).child(`· ${counts.working} active`)),
       )
       .child(div().flex_1())
       .child(
-        this.renderQuietButton(
+        this.iconButton(
           "ork-refresh",
-          refreshing ? "Updating" : "Refresh",
+          refreshing ? "workspace-chrome/clock" : "orkest/refresh",
+          refreshing ? "Updating…" : label,
           t,
-          (_e, cx) => {
-            cx.spawn(async (asyncCx) => {
-              await this.refreshAll(asyncCx, { forceQuota: this.mode === "usage" });
-            });
-          },
-          { disabled: refreshing },
-        ).accessibility_label("Refresh"),
+          (_e, cx) => this.refreshSoon(cx, { forceQuota: this.mode === "usage" }),
+          refreshing,
+        ),
       )
       .child(
         this.overlayId
-          ? this.renderQuietButton("ork-close", "Close", t, () => closeOverlay(this.overlayId))
-          : this.renderQuietButton("ork-float", "Pop out", t, () => this.openFloatingDesk()),
+          ? this.iconButton("ork-close", "workspace-chrome/x", "Close desk", t, () =>
+              closeOverlay(this.overlayId),
+            )
+          : this.iconButton("ork-float", "orkest/pop-out", "Open floating desk", t, () =>
+              this.openFloatingDesk(),
+            ),
       );
   }
 
   renderUsageToggle(t) {
     const isOpen = this.mode === "usage";
-    const summary = usageSummary(this);
-    const action = isOpen ? "Collapse" : "Expand";
-    const summaryText =
-      this.deckWidth >= 380 && summary.detail
-        ? summary.label + " · " + summary.detail
-        : summary.label;
-    const hint = [action + " usage", summary.detail, summary.label, this.quotaUpdatedAt]
-      .filter(Boolean)
-      .join(" · ");
+    const focus = focused();
+    const address = focus?.shown || focus?.agent || focus?.terminal;
+    const term = terminals().find((item) => item.address === address);
+    const summary = activeUsage(term, this.paneCache);
+    const summaryText = summary.label;
+    const hint = (isOpen ? "Collapse" : "Expand") + " usage · " + summary.hint;
     const toggle = Toggle.new("usage-toggle")
       .pressed(isOpen)
       .track_focus(this.drawerFocus)
@@ -763,68 +1093,459 @@ export default class OrkestMod extends View {
       .flex()
       .items_center()
       .w_full()
-      .h(42)
+      .h(BAR_HEIGHT)
       .flex_none()
-      .gap(8)
-      .px(12)
       .bg(t.raised)
       .text_color(t.foreground)
       .border_t_1()
       .border_color(t.border)
-      .hover((style) => style.bg(t.selected))
       .focus((style) => style.border_2().border_color(t.accent))
       .on_change((next, cx) => this.toggleUsage(next, cx))
-      .child(div().text_size(15).font_semibold().child("Usage"))
       .child(
-        div()
+        h_flex()
+          .id("usage-hover")
           .flex_1()
           .min_w(0)
-          .truncate()
-          .text_size(12.5)
-          .text_color(summary.warning ? t.blocked : t.muted)
-          .child(isOpen ? "" : summaryText),
-      )
-      .child(
-        div()
-          .flex_none()
-          .text_size(13)
-          .font_semibold()
-          .text_color(t.accent)
-          .child(isOpen ? "Collapse ▾" : "Expand ▴"),
+          .h(CONTROL_HEIGHT)
+          .items_center()
+          .gap(8)
+          .mx(4)
+          .px(GUTTER - 4)
+          .rounded(6)
+          .hover((style) => style.bg(t.selected))
+          .child(div().text_size(TYPE.title).font_semibold().child("Usage"))
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(TYPE.meta)
+              .text_color(summary.warning ? t.blocked : t.muted)
+              .child(isOpen ? "" : summaryText),
+          )
+          .child(
+            div()
+              .flex_none()
+              .text_size(TYPE.body)
+              .font_semibold()
+              .text_color(t.accent)
+              .child(
+                svg("mods/workspace-chrome/chevron-" + (isOpen ? "down" : "right") + ".svg").size(
+                  15,
+                ),
+              ),
+          ),
       );
-    return div().flex_none().w_full().h(42).tooltip(hint).child(toggle);
+    return div().flex_none().w_full().h(BAR_HEIGHT).tooltip(hint).child(toggle);
   }
 
   inbox() {
-    const { rows, rooms } = this.directory();
-    const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
-    const current = focused()?.agent;
+    const directory = this.directory();
+    const query = this.agentSearch.value();
+    const rows = monitorRows(directory.rows, this.statusFilter, query);
+    const focus = focused();
+    const current = focus?.shown || focus?.agent || focus?.terminal;
     for (const row of rows) row.current = Boolean(current && current === row.terminal);
-    const inbox = attentionInbox(rows, agents(), snoozes);
-    return { rows, rooms, ...groupInbox(rows, inbox, this.idleExpanded, this.inboxKey) };
+    const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
+    const grouped = groupInbox(
+      rows,
+      attentionInbox(rows, agents(), snoozes),
+      this.openGroups.idle,
+      this.inboxKey,
+    );
+    const rooms = query || this.statusFilter ? [] : directory.rooms;
+    const sections = [
+      ["waiting", "Needs you", grouped.waiting, true],
+      ["recent", "Recent completions", grouped.recent, true],
+      ["working", "In progress", grouped.active.filter((row) => row.status === "working"), true],
+      [
+        "completed",
+        "Earlier completions",
+        grouped.active.filter((row) => row.status === "done"),
+        true,
+      ],
+      ["idle", "Idle", grouped.idle, grouped.expanded],
+      ["snoozed", "Snoozed", grouped.snoozed, false],
+      ["rooms", "Active rooms", rooms, true],
+    ]
+      .filter((section) => section[2].length)
+      .map(([id, title, items, initial]) => ({
+        id,
+        title,
+        items,
+        open: this.openGroups[id] ?? initial,
+      }));
+    const visible = sections
+      .filter((section) => section.open && !["rooms", "snoozed"].includes(section.id))
+      .flatMap((section) => section.items);
+    return { rows, sections, visible };
   }
 
   inboxSelection(inbox) {
     return inbox.visible.find((item) => item.key === this.inboxKey);
   }
 
+  toggleGroup(section, cx) {
+    this.openGroups[section.id] = !section.open;
+    if (section.open && section.items.some((item) => item.key === this.inboxKey))
+      this.selectAgent(null);
+    localStorage.setItem("monitor.groups", JSON.stringify(this.openGroups));
+    cx.notify();
+  }
+
+  sectionToggle(t, section) {
+    const { id, title, items, open } = section;
+    const label = (open ? "Collapse " : "Expand ") + title + " (" + items.length + ")";
+    return this.control("group-" + id, t)
+      .flex()
+      .items_center()
+      .w_full()
+      .flex_none()
+      .h(CONTROL_HEIGHT)
+      .mt(3)
+      .px(4)
+      .gap(6)
+      .rounded(6)
+      .accessibility_label(label)
+      .tooltip(label)
+      .hover((style) => style.bg(t.hover))
+      .on_click((_ev, cx) => this.toggleGroup(section, cx))
+      .child(
+        svg("mods/workspace-chrome/chevron-" + (open ? "down" : "right") + ".svg")
+          .size(17)
+          .text_color(t.foreground),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(TYPE.title)
+          .font_semibold()
+          .text_color(id === "waiting" ? t.blocked : t.foreground)
+          .child(title),
+      )
+      .child(div().text_size(TYPE.meta).text_color(t.muted).child(String(items.length)));
+  }
+
+  chooseScope(id, cx) {
+    this.scopeId = id === "all" ? "" : id;
+    this.allSpaces = id === "all";
+    this.requestedRoom = "";
+    this.menu = "";
+    this.selectAgent(null);
+    cx.notify();
+  }
+
+  choice(t, id, label, action, isSelected = false) {
+    return this.control(id, t)
+      .flex()
+      .w_full()
+      .h(CONTROL_HEIGHT)
+      .justify_start()
+      .flex_none()
+      .px(6)
+      .items_center()
+      .rounded(5)
+      .text_size(TYPE.body)
+      .text_color(isSelected ? t.accent : t.foreground)
+      .hover((style) => style.bg(t.hover))
+      .accessibility_label(label)
+      .on_click((_ev, cx) => action(cx))
+      .child(
+        div()
+          .min_w(0)
+          .truncate()
+          .child((isSelected ? "✓ " : "") + label),
+      );
+  }
+
+  monitorControls(t) {
+    if (this.showMission) return this.renderMission(t).pb(7).border_b_1().border_color(t.border);
+    const list = spaces();
+    const scope = this.scopeId
+      ? list.find((space) => space.id === this.scopeId)
+      : this.activeSpace();
+    const statuses = [
+      ["", "All statuses"],
+      ["blocked", "Needs you"],
+      ["working", "Working"],
+      ["done", "Done"],
+      ["idle", "Idle"],
+    ];
+    const filter = (id, title) =>
+      this.renderQuietButton(
+        id,
+        div()
+          .min_w(0)
+          .truncate()
+          .child(title + " ▾"),
+        t,
+        (_ev, cx) => {
+          this.menu = this.menu === id ? "" : id;
+          cx.notify();
+        },
+      )
+        .flex_1()
+        .min_w(0)
+        .accessibility_label("Filter by " + id + ": " + title);
+    const name = this.allSpaces ? "All spaces" : scope?.name || "No space";
+    return v_flex()
+      .w_full()
+      .flex_none()
+      .gap(5)
+      .pb(6)
+      .border_b_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .items_center()
+          .gap(5)
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(TYPE.title)
+              .font_semibold()
+              .tooltip(name)
+              .child(name),
+          )
+          .child(
+            this.renderQuietButton("mission", "+ New agent", t, (_ev, cx) => {
+              this.launchId = this.allSpaces ? "" : scope?.id;
+              this.showMission = true;
+              this.menu = "";
+              cx.notify();
+            }),
+          ),
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .gap(5)
+          .child(filter("space", this.scopeId || this.allSpaces ? "Change space" : "This space"))
+          .child(
+            filter(
+              "status",
+              statuses.find(([id]) => id === this.statusFilter)?.[1] || "Unknown status",
+            ),
+          ),
+      )
+      .when(this.menu === "space", (el) =>
+        el.children(
+          [
+            ["", "This space"],
+            ["all", "All spaces"],
+            ...list.map((space) => [space.id, space.name]),
+          ].map(([id, title]) =>
+            this.choice(
+              t,
+              "scope-" + (id || "current"),
+              title,
+              (cx) => this.chooseScope(id, cx),
+              id === (this.allSpaces ? "all" : this.scopeId),
+            ),
+          ),
+        ),
+      )
+      .when(this.menu === "status", (el) =>
+        el.children(
+          statuses.map(([id, title]) =>
+            this.choice(
+              t,
+              "status-" + (id || "all"),
+              title,
+              (cx) => {
+                this.statusFilter = id;
+                this.menu = "";
+                this.selectAgent(null);
+                cx.notify();
+              },
+              this.statusFilter === id,
+            ),
+          ),
+        ),
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .gap(4)
+          .child(
+            this.renderInput(this.agentSearch, t).accessibility_label("Search all agent statuses"),
+          )
+          .when(Boolean(this.agentSearch.value()), (el) =>
+            el.child(
+              this.renderQuietButton("clear-search", "Clear", t, (_ev, cx) => {
+                this.agentSearch.set_value("");
+                cx.notify();
+              }),
+            ),
+          ),
+      )
+      .when(Boolean(this.requestedRoom), (el) =>
+        el.child(
+          this.choice(t, "clear-room", "Clear room filter", (cx) => {
+            this.requestedRoom = "";
+            cx.notify();
+          }),
+        ),
+      );
+  }
+
+  renderCleanupReview(t) {
+    const rows = cleanupReviewRows(this.cleanupReport);
+    const close = this.iconButton(
+      "cleanup-close",
+      "workspace-chrome/x",
+      "Close cleanup review",
+      t,
+      (_e, cx) => {
+        this.cleanupOpen = false;
+        cx.notify();
+      },
+    );
+    const header = h_flex()
+      .w_full()
+      .items_center()
+      .gap(6)
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(TYPE.body)
+          .font_semibold()
+          .child("Detached sessions"),
+      )
+      .child(this.agentLabel("Read-only", t.muted))
+      .child(
+        this.iconButton(
+          "cleanup-refresh",
+          "orkest/refresh",
+          this.cleanupLoading ? "Reading local sessions…" : "Reload cleanup review",
+          t,
+          (_e, cx) => cx.spawn((asyncCx) => this.loadCleanupReview(asyncCx)),
+          this.cleanupLoading,
+        ),
+      )
+      .child(close);
+    const panel = v_flex()
+      .w_full()
+      .flex_none()
+      .gap(4)
+      .p(6)
+      .rounded(6)
+      .bg(t.canvas)
+      .border_1()
+      .border_color(t.border)
+      .child(header);
+    if (this.cleanupLoading) {
+      return panel.child(
+        div().text_size(TYPE.meta).text_color(t.muted).child("Reading local sessions…"),
+      );
+    }
+    if (this.cleanupError) {
+      return panel.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(6)
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .text_size(TYPE.meta)
+              .text_color(t.blocked)
+              .child("Couldn’t read local sessions."),
+          )
+          .child(
+            this.renderQuietButton("cleanup-retry", "Retry", t, (_ev, cx) =>
+              cx.spawn((asyncCx) => this.loadCleanupReview(asyncCx)),
+            ),
+          ),
+      );
+    }
+    const issues = this.cleanupReport?.issues || [];
+    if (issues.length > 0)
+      panel.child(
+        div()
+          .text_size(TYPE.meta)
+          .text_color(t.blocked)
+          .child(`Partial scan · ${issues.length} unavailable`),
+      );
+    if (rows.length === 0) {
+      return panel.child(
+        div()
+          .text_size(TYPE.meta)
+          .text_color(t.muted)
+          .child(
+            issues.length > 0 ? "No detached sessions confirmed" : "No detached local sessions",
+          ),
+      );
+    }
+    const visible = this.showAllDetached ? rows : rows.slice(0, 5);
+    return panel
+      .children(
+        visible.map((row) => {
+          const meta = [
+            row.activityAge
+              ? `Activity ${row.activityAge === "now" ? "now" : row.activityAge + " ago"}`
+              : "Activity unknown",
+            row.treeRssBytes > 0 ? `${formatApproxRss(row.treeRssBytes)} RSS` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return v_flex()
+            .w_full()
+            .flex_none()
+            .gap(1)
+            .tooltip(
+              [
+                row.socket,
+                row.lifetimeAge ? `Lifetime ${row.lifetimeAge}` : "",
+                "Approximate process-tree RSS",
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            )
+            .child(
+              div()
+                .w_full()
+                .truncate()
+                .text_size(TYPE.body)
+                .font_medium()
+                .text_color(t.foreground)
+                .child(
+                  [
+                    row.agents.join(", ") || row.session,
+                    row.socket.slice(-6),
+                    row.classification === "review_24h" ? "Review" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · "),
+                ),
+            )
+            .child(div().w_full().truncate().text_size(TYPE.meta).text_color(t.muted).child(meta));
+        }),
+      )
+      .when(rows.length > visible.length, (el) =>
+        el.child(
+          this.renderQuietButton(
+            "cleanup-all",
+            `Show all ${rows.length} sessions`,
+            t,
+            (_ev, cx) => {
+              this.showAllDetached = true;
+              cx.notify();
+            },
+          ),
+        ),
+      );
+  }
+
   renderInbox(t, inbox) {
     const selected = this.inboxSelection(inbox);
-    const group = (title, items, color) =>
-      v_flex()
-        .w_full()
-        .gap(4)
-        .child(
-          h_flex()
-            .items_center()
-            .gap(6)
-            .pt(10)
-            .pb(3)
-            .child(div().size(6).rounded_full().bg(color))
-            .child(div().text_size(14).font_semibold().child(title))
-            .child(div().text_size(12.5).text_color(t.dim).child(String(items.length))),
-        )
-        .children(items.map((item) => this.renderInboxItem(t, item, selected?.key === item.key)));
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -835,173 +1556,150 @@ export default class OrkestMod extends View {
           .min_h(0)
           .overflow_y_scrollbar()
           .track_scroll(this.agentScroll)
-          .px(10)
+          .px(GUTTER)
           .gap(5)
-          .child(
-            h_flex()
-              .items_center()
-              .gap(4)
-              .pt(8)
-              .children(
-                ["This space", "All spaces"].map((label, index) =>
-                  this.renderQuietButton(
-                    "scope-" + index,
-                    label,
-                    t,
-                    (_ev, cx) => {
-                      this.allSpaces = Boolean(index);
-                      this.idleExpanded = null;
-                      this.requestedRoom = "";
-                      this.selectAgent(null);
-                      cx.notify();
-                    },
-                    { primary: this.allSpaces === Boolean(index) },
-                  ),
-                ),
-              )
-              .child(div().flex_1())
-              .child(
-                this.renderQuietButton(
-                  "mission",
-                  this.showMission ? "Cancel" : "New mission",
-                  t,
-                  (_ev, cx) => {
-                    this.showMission = !this.showMission;
-                    cx.notify();
-                  },
-                ),
-              ),
-          )
-          .when(this.showMission, (el) => el.child(this.renderMission(t)))
-          .when(inbox.visible.length === 0 && inbox.idle.length === 0, (el) =>
+          .child(this.monitorControls(t))
+          .when(inbox.sections.length === 0, (el) =>
             el.child(
-              div()
-                .py(14)
-                .text_sm()
-                .text_color(t.muted)
-                .child(
-                  inbox.snoozed.length > 0
-                    ? "All visible agents snoozed"
-                    : "No agents in this scope",
-                ),
+              div().py(14).text_size(TYPE.body).text_color(t.muted).child("No matching agents"),
             ),
           )
-          .when(inbox.waiting.length > 0, (el) =>
-            el.child(group("Needs you", inbox.waiting, t.blocked)),
-          )
-          .when(inbox.recent.length > 0, (el) =>
-            el.child(group("Recent completions", inbox.recent, t.done)),
-          )
-          .when(inbox.rooms.length > 0, (el) =>
-            el.child(div().pt(9).text_size(14).font_semibold().child("Active rooms")).children(
-              inbox.rooms.map((room) =>
-                this.renderQuietButton(
-                  "room-" + room.id,
-                  div()
-                    .flex_1()
-                    .min_w(0)
-                    .truncate()
-                    .tooltip(room.title || room.task || room.id)
-                    .child(
-                      (this.requestedRoom === room.id ? "✓ " : "") +
-                        (room.title || room.task || room.id),
+          .children(
+            inbox.sections.flatMap((section) => {
+              const header = this.sectionToggle(t, section);
+              if (!section.open) return [header];
+              if (section.id === "rooms")
+                return [
+                  header,
+                  ...section.items.map((room) =>
+                    this.choice(
+                      t,
+                      "room-" + room.id,
+                      room.title || room.task || room.id,
+                      (cx) => {
+                        this.requestedRoom = this.requestedRoom === room.id ? "" : room.id;
+                        this.selectAgent(null);
+                        cx.notify();
+                      },
+                      this.requestedRoom === room.id,
                     ),
-                  t,
-                  (_ev, cx) => {
-                    this.requestedRoom = this.requestedRoom === room.id ? "" : room.id;
-                    this.selectAgent(null);
-                    cx.notify();
-                  },
-                  { primary: this.requestedRoom === room.id },
-                ),
-              ),
-            ),
-          )
-          .when(inbox.active.length > 0, (el) =>
-            el.child(group("Directory", inbox.active, t.working)),
-          )
-          .when(inbox.idle.length > 0, (el) =>
-            el
-              .child(
-                this.control("idle-toggle", t)
-                  .flex()
-                  .justify_start()
-                  .w_full()
-                  .items_center()
-                  .gap(6)
-                  .h(30)
-                  .mt(4)
-                  .cursor_pointer()
-                  .hover((style) => style.bg(t.hover))
-                  .on_click((_ev, cx) => {
-                    this.idleExpanded = !inbox.expanded;
-                    if (!this.idleExpanded && inbox.idle.some((row) => row.key === this.inboxKey))
-                      this.selectAgent(null);
-                    cx.notify();
-                  })
-                  .child(
-                    svg(
-                      inbox.expanded
-                        ? "mods/workspace-chrome/chevron-down.svg"
-                        : "mods/workspace-chrome/chevron-right.svg",
-                    )
-                      .size(14)
-                      .text_color(t.dim),
-                  )
-                  .child(div().text_size(14).font_semibold().child("Idle"))
-                  .child(div().text_size(12).text_color(t.dim).child(String(inbox.idle.length))),
-              )
-              .when(inbox.expanded, (list) =>
-                list.children(
-                  inbox.idle.map((item) =>
-                    this.renderInboxItem(t, item, selected?.key === item.key),
                   ),
+                ];
+              return [
+                header,
+                ...section.items.map((item) =>
+                  this.renderInboxItem(t, item, selected?.key === item.key),
                 ),
-              ),
+              ];
+            }),
           )
-          .when(inbox.snoozed.length > 0, (el) =>
-            el
-              .child(
-                this.renderQuietButton(
-                  "toggle-snoozed",
-                  `${this.showSnoozed ? "Hide" : "Show"} snoozed (${inbox.snoozed.length})`,
-                  t,
-                  (_ev, cx) => {
-                    this.showSnoozed = !this.showSnoozed;
-                    cx.notify();
-                  },
-                ),
-              )
-              .when(this.showSnoozed, (list) =>
-                list.children(inbox.snoozed.map((item) => this.renderInboxItem(t, item, false))),
-              ),
+          .child(
+            this.cleanupOpen
+              ? this.renderCleanupReview(t)
+              : this.renderQuietButton("cleanup-review", "Review detached sessions", t, (_ev, cx) =>
+                  this.toggleCleanupReview(cx),
+                ).tooltip("Read-only review of local tmux sessions"),
           ),
+      );
+  }
+
+  agentLabel(text, color, isTime = false) {
+    return div()
+      .flex_none()
+      .text_size(TYPE.meta)
+      .text_color(color)
+      .when(!isTime, (el) => el.font_semibold())
+      .when(Boolean(text), (el) =>
+        el
+          .flex()
+          .items_center()
+          .h(18)
+          .px(5)
+          .rounded(4)
+          .bg(color + (isTime ? "10" : "0a"))
+          .border_1()
+          .border_color(color + (isTime ? "2b" : "50")),
       )
-      .when(Boolean(selected), (el) => el.child(this.renderAgentInspector(t, selected)));
+      .child(text);
+  }
+
+  renderMetadata(t, location, model, context, tight) {
+    return v_flex()
+      .flex_1()
+      .min_w(0)
+      .gap(2)
+      .tooltip(context)
+      .text_size(TYPE.meta)
+      .text_color(t.dim)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(tight ? 3 : 6)
+          .when(location.length > 0, (line) =>
+            line.children([
+              svg("mods/workspace-chrome/folder.svg").size(13).flex_none(),
+              div().min_w(0).truncate().font_medium().child(location.join(" / ")),
+            ]),
+          )
+          .when(Boolean(model), (line) =>
+            line.children([
+              tight && location.length > 0
+                ? div().flex_none().child("·")
+                : svg("mods/workspace-chrome/layers.svg").size(13).flex_none(),
+              div().min_w(38).truncate().child(model),
+            ]),
+          ),
+      );
   }
 
   renderInboxItem(t, item, isSelected) {
     const isSnoozed = item.until > Date.now();
     const isEvent = item.key !== item.id;
     const repo = repoBasename(item.cwd);
-    const context = [
-      ...new Set(
-        [this.allSpaces && item.space, repo, item.modelShort || item.model || item.harness].filter(
-          Boolean,
-        ),
-      ),
-    ].join(" · ");
-    const age = isSnoozed ? formatResetCountdown(item.until) : formatRelativeAge(item.since);
-    return v_flex()
+    let report = item.activity;
+    if (item.status === "blocked") {
+      let next = "Review session";
+      if (item.attention?.startsWith("Permission needed")) next = "Review request";
+      if (item.attention?.startsWith("Question")) next = "Reply in session";
+      if (item.attention?.startsWith("Sign-in required")) next = "Sign in";
+      report = [item.attention || "Reason unavailable", item.terminal && next]
+        .filter(Boolean)
+        .join(" · ");
+    }
+    const location = [...new Set([this.allSpaces && item.space, repo].filter(Boolean))];
+    const model = item.modelShort || item.model || item.harness;
+    const details = isSelected ? agentDetails(item, this.chiefFailed) : [];
+    const branch = isSelected && item.branch;
+    const context = [...new Set([...location, model, ...details, branch].filter(Boolean))].join(
+      " · ",
+    );
+    const timing = isSnoozed ? null : agentAge(item);
+    const age = isSnoozed ? formatResetCountdown(item.until) : timing.statusAge;
+    const ageTooltip = isSnoozed ? "Time until restored" : timing.detail || "Status duration";
+    const compactAge = isSnoozed ? age : timing.compactIdle || timing.statusAge;
+    let footerAge = age;
+    if (!isSnoozed) footerAge = timing.statusAge ? `for ${timing.statusAge}` : "";
+    const isTight = isEvent && this.deckWidth < 330;
+    const isCompact = item.status === "idle" && !isSelected && !item.current;
+    const isShowFooter = Boolean(context || (!isCompact && (age || isEvent)));
+    const surface = isEvent ? t.surface : t.canvas;
+    const status = item.status === "blocked" ? "Waiting" : statusLabel(item.status);
+    const row = v_flex()
       .w_full()
-      .px(8)
-      .py(6)
+      .flex_none()
       .rounded(6)
-      .gap(3)
-      .bg(isSelected ? t.selected : t.canvas)
+      .bg(isSelected ? t.canvas : surface)
       .when(isEvent || isSelected, (el) =>
         el.border_l(3).border_color(isEvent ? t[item.status] : t.accent),
-      )
+      );
+    const card = v_flex()
+      .w_full()
+      .pl(isSelected || isEvent ? 5 : 8)
+      .pr(8)
+      .py(isCompact ? 4 : 6)
+      .gap(2)
+      .rounded(6)
       .id(`inbox-${item.id}`)
       .tooltip(item.terminal ? "Open session" : "Show details")
       .cursor_pointer()
@@ -1019,41 +1717,60 @@ export default class OrkestMod extends View {
           .gap(6)
           .child(this.renderHarnessIcon(item.icon, item.iconTint, 16, t.muted))
           .child(
-            div()
+            this.control("session-" + item.id, t)
               .min_w(0)
-              .truncate()
-              .text_size(14)
-              .font_semibold()
-              .tooltip(item.fullName)
-              .child(item.shortName),
+              .rounded(4)
+              .flex()
+              .items_center()
+              .gap(3)
+              .accessibility_label(
+                (item.terminal ? "Open session for " : "Details for ") + item.shortName,
+              )
+              .tooltip(item.fullName + (item.terminal ? " · Open session" : ""))
+              .on_click((_ev, cx) => {
+                cx.stop_propagation();
+                if (item.terminal) this.focusSession(item.terminal);
+                else {
+                  this.selectAgent(item);
+                  cx.notify();
+                }
+              })
+              .child(
+                div()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(TYPE.title)
+                  .font_bold()
+                  .text_color(t.foreground)
+                  .child(item.shortName),
+              )
+              .when(Boolean(item.terminal), (el) =>
+                el.child(div().text_size(TYPE.body).text_color(t.muted).child("↗")),
+              ),
           )
           .child(div().flex_1())
-          .when(item.current, (el) =>
-            el.child(div().text_size(12).font_semibold().text_color(t.accent).child("Current")),
-          )
+          .when(item.current, (el) => el.child(this.agentLabel("Current", t.accent)))
           .child(
-            div()
-              .flex_none()
-              .font_semibold()
-              .text_size(12)
-              .text_color(t[item.status] || t.dim)
-              .child(item.status === "blocked" ? "Waiting" : statusLabel(item.status)),
+            isCompact
+              ? this.agentLabel(compactAge, t.muted, true).when(Boolean(compactAge), (el) =>
+                  el.tooltip(ageTooltip),
+                )
+              : this.agentLabel(status, t[item.status] || t.muted),
           )
-
           .when(!isSnoozed, (el) =>
             el.child(
               this.control(`details-${item.id}`, t)
-                .size(28)
+                .size(CONTROL_HEIGHT)
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(5)
+                .rounded(6)
                 .accessibility_label(
                   `${isSelected ? "Hide" : "Show"} details for ${item.shortName}`,
                 )
-                .tooltip(isSelected ? "Hide details" : "Show details and mailbox")
-                .bg(isSelected ? t.chrome : t.raised)
+                .tooltip(isSelected ? "Hide actions" : "Show actions and details")
+                .bg(isSelected ? t.chrome : surface)
                 .hover((style) => style.bg(t.selected))
                 .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                 .on_click((_ev, cx) => {
@@ -1073,205 +1790,361 @@ export default class OrkestMod extends View {
             ),
           ),
       )
-      .when(Boolean(item.task), (el) =>
+      .when(Boolean(report), (el) =>
         el.child(
           div()
-            .text_size(13)
-            .text_color(item.status === "idle" ? t.dim : t.foreground)
+            .w_full()
+            .whitespace_normal()
+            .line_height("18px")
+            .text_size(TYPE.body)
+            .font_medium()
+            .text_color(item.status === "blocked" ? t.blocked : t.foreground)
+            .child(report),
+        ),
+      )
+      .when(Boolean(item.task && item.task !== report && item.task !== context), (el) =>
+        el.child(
+          div()
+            .w_full()
+            .text_size(TYPE.body)
+            .line_height("18px")
+            .text_color(report ? t.muted : t.foreground)
             .tooltip(item.task)
-            .when(!isSelected && !isEvent && !item.current, (text) => text.truncate())
+            .when(isCompact, (text) => text.truncate())
+            .when(!isCompact, (text) => text.whitespace_normal())
             .child(item.task),
         ),
       )
-      .when(Boolean(context || age || isEvent), (el) =>
+      .when(isShowFooter, (el) =>
         el.child(
           h_flex()
+            .w_full()
             .items_center()
-            .gap(6)
-            .child(
-              div()
-                .flex_1()
-                .min_w(0)
-                .truncate()
-                .text_size(12)
-                .text_color(t.dim)
-                .tooltip(context)
-                .child(context),
+            .gap(isTight ? 3 : 5)
+            .mt(2)
+            .child(this.renderMetadata(t, location, model, context, isTight))
+            .when(!isCompact && Boolean(footerAge), (line) =>
+              line.child(this.agentLabel(footerAge, t.muted, true).tooltip(ageTooltip)),
             )
-            .when(Boolean(age), (row) =>
-              row.child(div().flex_none().text_size(12).text_color(t.dim).child(age)),
-            )
-            .when(isEvent, (el) =>
-              el.child(
-                this.renderQuietButton(
-                  `snooze-${item.id}`,
-                  isSnoozed ? "Restore" : "Snooze 15m",
-                  t,
-                  (_ev, cx) => {
-                    const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
-                    const now = Date.now();
-                    for (const key of Object.keys(snoozes)) {
-                      if (snoozes[key] <= now) delete snoozes[key];
-                    }
-                    if (isSnoozed) delete snoozes[item.key];
-                    else snoozes[item.key] = now + 15 * 60_000;
-                    localStorage.setItem("inbox.snoozes", JSON.stringify(snoozes));
-                    cx.notify();
-                  },
-                ),
-              ),
+            .when(!isCompact && isEvent, (line) =>
+              line.child(this.snoozeButton(item, isSnoozed, t)),
             ),
         ),
+      )
+      .when(details.length > 0, (el) =>
+        el.child(
+          div()
+            .w_full()
+            .text_size(TYPE.meta)
+            .text_color(t.dim)
+            .whitespace_normal()
+            .line_height("16px")
+            .child(details.join(" · ")),
+        ),
+      )
+      .when(isSelected && !isSnoozed && Boolean(timing.lifetimeDetail), (el) =>
+        el.child(
+          div()
+            .w_full()
+            .text_size(TYPE.meta)
+            .text_color(t.dim)
+            .whitespace_normal()
+            .line_height("16px")
+            .child(timing.lifetimeDetail),
+        ),
+      )
+      .when(Boolean(branch), (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .items_center()
+            .gap(6)
+            .text_color(t.dim)
+            .tooltip(branch)
+            .child(svg("mods/workspace-chrome/git-branch.svg").size(13).flex_none())
+            .child(div().flex_1().min_w(0).truncate().text_size(TYPE.meta).child(branch)),
+        ),
       );
+    // Measure the natural height inside the clip so wrapped hints, More and
+    // inline screen output can resize without hard-coding their line count.
+    return row.child(card).child(
+      this.drawer("actions-" + item.key, isSelected ? this.inspectorHeight || 84 : 0).when(
+        isSelected,
+        (el) =>
+          el.child(
+            this.renderAgentInspector(t, item)
+              .flex_none()
+              .on_size_change(({ height }, cx) => {
+                const next = Math.ceil(height / (Number(settings().zoom) || 1));
+                if (!(next > 0) || next === this.inspectorHeight) {
+                  return;
+                }
+
+                this.inspectorHeight = next;
+                cx.notify();
+              }),
+          ),
+      ),
+    );
+  }
+
+  snoozeButton(item, restore, t) {
+    const act = (_event, cx) => {
+      const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
+      const now = Date.now();
+      for (const key of Object.keys(snoozes)) if (snoozes[key] <= now) delete snoozes[key];
+      if (restore) delete snoozes[item.key];
+      else snoozes[item.key] = now + 15 * 60_000;
+      localStorage.setItem("inbox.snoozes", JSON.stringify(snoozes));
+      if (item.key === this.inboxKey) this.selectAgent(null);
+      cx.notify();
+    };
+    return restore
+      ? this.renderQuietButton("restore-" + item.id, "Restore", t, act).tooltip(
+          "Show this event again",
+        )
+      : this.iconButton(
+          "snooze-" + item.id,
+          "workspace-chrome/clock",
+          "Snooze for 15 minutes · hides this event only",
+          t,
+          act,
+        );
   }
 
   renderScreenChildren(t) {
-    if (this.screenLoading) {
-      return [div().text_size(12.5).text_color(t.muted).child("Reading terminal…")];
+    if (this.screenError)
+      return [
+        div().text_size(TYPE.meta).text_color(t.blocked).child("Couldn’t read terminal output."),
+      ];
+    if (this.screenLoading && this.screenLines.length === 0) {
+      return [div().text_size(TYPE.meta).text_color(t.muted).child("Reading terminal…")];
     }
     if (this.screenLines.length === 0) {
-      return [div().text_size(12.5).text_color(t.muted).child("No screen output yet")];
+      return [div().text_size(TYPE.meta).text_color(t.muted).child("No screen output yet")];
     }
     return this.screenLines.map((line) =>
       div()
-        .text_size(12.5)
+        .text_size(TYPE.body)
         .text_color(t.foreground)
         .child(line || " "),
     );
   }
 
+  actionButton(...args) {
+    return this.renderQuietButton(...args).w(82);
+  }
+
   renderAgentInspector(t, row) {
-    const sendLabel = this.mailOnly || !row.terminal ? "Mail" : "Send";
+    const isPending = this.peekTerminal === row.terminal && Boolean(row.terminal);
+    const mailbox = this.mailOnly || !row.terminal;
+    const sendLabel = mailbox ? "Mail" : "Send";
+    const delivery = row.session
+      ? "Submits to an idle terminal. Otherwise uses mail, which can wake the agent."
+      : "Only sends when the terminal is idle.";
     return v_flex()
       .w_full()
-      .bg(this.isBare ? t.surface : t.chrome)
-      .when(this.mode === "usage" && this.deckHeight < 400, (el) =>
-        el.max_h(88).overflow_y_scrollbar(),
-      )
+      .p(8)
+      .pl(5)
+      .gap(6)
       .border_t_1()
       .border_color(t.border)
-      .p("10px")
-      .gap("8px")
-      .child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .justify_between()
-          .gap("6px")
+      .when(!this.composing, (container) =>
+        container.child(
+          h_flex()
+            .w_full()
+            .items_center()
+            .gap(5)
+            .when(Boolean(row.session || row.terminal), (el) =>
+              el.child(
+                this.renderQuietButton("compose", "Message", t, (_ev, cx) => {
+                  this.composing = true;
+                  this.moreActions = false;
+                  cx.notify();
+                  this.inboxInput.focus();
+                }).accessibility_label("Message " + row.shortName),
+              ),
+            )
+            .when(Boolean(row.terminal), (el) =>
+              el.child(
+                this.choice(t, "act-peek", isPending ? "Opening…" : "Preview", (cx) =>
+                  this.openPeek(row, cx),
+                )
+                  .flex_1()
+                  .min_w(0)
+                  .disabled(Boolean(this.peekTerminal))
+                  .tooltip("Preview live terminal (P)"),
+              ),
+            )
+            .child(
+              this.iconButton(
+                "more-actions",
+                "orkest/more",
+                this.moreActions ? "Close more actions" : "More actions",
+                t,
+                (_ev, cx) => {
+                  this.moreActions = !this.moreActions;
+                  cx.notify();
+                },
+              ),
+            ),
+        ),
+      )
+      .when(this.moreActions, (el) =>
+        el.child(
+          this.choice(t, "copy-name", "Copy agent name", (cx) => {
+            cx.write_to_clipboard(row.fullName);
+            this.setBanner("Name copied", "done");
+            this.moreActions = false;
+            cx.notify();
+          }),
+        ),
+      )
+      .when(this.moreActions && Boolean(row.terminal), (el) =>
+        el
           .child(
-            div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
-              .text_size(14)
-              .font_weight(600)
-              .text_color(t.accent)
-              .tooltip(row.fullName)
-              .child(row.shortName),
-          )
-          .child(
-            this.renderQuietButton("copy-name", "Copy", t, (_ev, cx) => {
-              cx.write_to_clipboard(row.fullName);
-              this.setBanner("Name copied", "done");
-              cx.notify();
-            }),
+            h_flex()
+              .items_center()
+              .gap(7)
+              .child(
+                this.actionButton(
+                  "act-screen",
+                  this.showScreen ? "Hide screen" : "Screen",
+                  t,
+                  (_e, cx) => this.toggleScreen(cx),
+                ),
+              )
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .whitespace_normal()
+                  .text_size(TYPE.meta)
+                  .text_color(t.muted)
+                  .child("Recent output here (S)"),
+              ),
           )
           .child(
             h_flex()
               .items_center()
-              .gap("4px")
+              .gap(7)
               .child(
-                row.terminal
-                  ? this.renderQuietButton("act-peek", "Peek", t, () => {
-                      run("terminal.peek", { terminal: row.terminal });
-                    })
-                  : div(),
+                this.actionButton("act-keep-park", row.hasPane ? "Park" : "Keep", t, () =>
+                  run(row.hasPane ? "terminal.park" : "terminal.keep", { terminal: row.terminal }),
+                ),
               )
               .child(
-                row.terminal
-                  ? this.renderQuietButton(
-                      "act-keep-park",
-                      row.hasPane ? "Park" : "Keep",
-                      t,
-                      () => {
-                        run(row.hasPane ? "terminal.park" : "terminal.keep", {
-                          terminal: row.terminal,
-                        });
-                      },
-                    )
-                  : div(),
-              )
-              .child(
-                row.terminal
-                  ? this.renderQuietButton(
-                      "act-screen",
-                      this.showScreen ? "Hide" : "Screen",
-                      t,
-                      (_e, cx) => {
-                        this.showScreen = !this.showScreen;
-                        cx.notify();
-                        if (this.showScreen) {
-                          cx.spawn(async (asyncCx) => {
-                            await this.refreshSelectedScreen(asyncCx);
-                          });
-                        }
-                      },
-                    )
-                  : div(),
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .whitespace_normal()
+                  .text_size(TYPE.meta)
+                  .text_color(t.muted)
+                  .child(
+                    row.hasPane ? "Hide the pane and keep it running" : "Give this terminal a pane",
+                  ),
               ),
           ),
       )
-      .child(
-        this.showScreen && this.screenTerminal === row.terminal
-          ? v_flex()
+      .when(
+        this.showScreen && this.screenTerminal === row.terminal && Boolean(row.terminal),
+        (el) =>
+          el.child(
+            v_flex()
               .w_full()
-              .max_h(
-                this.mode === "usage" ? Math.min(100, Math.floor(this.deckHeight * 0.12)) : 160,
-              )
-              .p("8px")
-              .rounded(6)
+              .max_h(150)
+              .p(7)
+              .rounded(5)
               .bg(t.background)
-              .border_1()
-              .border_color(t.border)
               .overflow_y_scrollbar()
-              .children(this.renderScreenChildren(t))
-          : div(),
+              .children(this.renderScreenChildren(t)),
+          ),
       )
-      .child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .gap("6px")
-          .when(Boolean(row.session && row.terminal), (el) =>
-            el.child(
-              this.renderQuietButton(
-                "mail-only",
-                this.mailOnly ? "Mailbox" : "Steer",
-                t,
-                (_ev, cx) => {
-                  this.mailOnly = !this.mailOnly;
+      .when(this.composing, (el) =>
+        el
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .gap(5)
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(TYPE.body)
+                  .font_semibold()
+                  .child("To " + row.shortName)
+                  .tooltip(row.fullName),
+              )
+              .child(
+                this.renderQuietButton("cancel-message", "Cancel", t, (_ev, cx) => {
+                  this.composing = false;
+                  this.focusHandle.focus();
                   cx.notify();
-                },
-                { primary: this.mailOnly },
+                }),
               ),
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .gap(5)
+              .child(
+                this.renderInput(this.inboxInput, t).accessibility_label(
+                  "Message to " + row.shortName,
+                ),
+              )
+              .child(
+                this.renderQuietButton(
+                  "act-send",
+                  this.isSending ? "Sending…" : sendLabel,
+                  t,
+                  (_ev, cx) => this.sendAgentMessage(cx),
+                  { primary: true, disabled: this.isSending || !this.inboxInput.value().trim() },
+                ),
+              ),
+          )
+          .when(Boolean(row.terminal && row.session), (line) =>
+            line.child(
+              Toggle.new("mail-only")
+                .pressed(this.mailOnly)
+                .tab_stop(true)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(6)
+                .h(26)
+                .px(3)
+                .rounded(4)
+                .text_color(this.mailOnly ? t.accent : t.muted)
+                .text_size(TYPE.body)
+                .focus((style) => style.border_2().border_color(t.accent))
+                .hover((style) => style.bg(t.hover))
+                .on_change((next, cx) => {
+                  this.mailOnly = next;
+                  cx.notify();
+                })
+                .accessibility_label("Mailbox only")
+                .child(
+                  div()
+                    .size(15)
+                    .rounded(3)
+                    .border_1()
+                    .border_color(t.muted)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(this.mailOnly ? "✓" : ""),
+                )
+                .child("Mailbox only"),
             ),
           )
-          .child(this.renderInput(this.inboxInput, t))
           .child(
-            this.renderQuietButton(
-              "act-send",
-              this.isSending
-                ? svg("mods/workspace-chrome/spinner.svg")
-                    .size(12)
-                    .text_color(t.solid_foreground)
-                    .spin(900)
-                : sendLabel,
-              t,
-              (_e, cx) => {
-                this.sendSteerMessage(cx);
-              },
-              { primary: true, disabled: this.isSending },
-            ),
+            div()
+              .whitespace_normal()
+              .text_size(TYPE.meta)
+              .text_color(t.muted)
+              .child(mailbox ? "Sends via mailbox only. May wake the agent." : delivery),
           ),
       );
   }
@@ -1280,101 +2153,181 @@ export default class OrkestMod extends View {
     return Input.new(input)
       .flex_1()
       .min_w(0)
-      .px(8)
-      .py(5)
+      .h(CONTROL_HEIGHT)
+      .px(7)
+      .py(4)
       .rounded(6)
       .bg(t.input)
       .border_1()
       .border_color(this.focusedInput === input ? t.accent : t.border)
       .text_color(t.foreground)
-      .text_size(13);
+      .text_size(TYPE.body);
   }
 
   renderMission(t) {
-    return h_flex()
+    const list = spaces().filter((space) => space.machine == null && space.folder);
+    const target = list.find((space) => space.id === this.launchId);
+    const isPicking = !target || this.menu === "destination";
+    return v_flex()
       .w_full()
+      .flex_none()
       .gap(5)
-      .child(this.renderInput(this.missionInput, t))
+      .child(div().text_size(TYPE.title).font_semibold().child("New agent"))
       .child(
-        this.renderQuietButton(
-          "chief-spawn",
-          "Spawn",
-          t,
-          (_e, cx) => {
-            this.spawnMission(cx);
-          },
-          { primary: true, disabled: this.isSending },
+        div()
+          .text_size(TYPE.meta)
+          .text_color(t.muted)
+          .child("Chief starts a room coordinator in a new tab.")
+          .whitespace_normal(),
+      )
+      .when(!target, (el) =>
+        el.child(div().text_size(TYPE.body).font_semibold().child("Choose a local space")),
+      )
+      .when(Boolean(target), (el) =>
+        el.child(
+          this.choice(t, "destination", "Space · " + target.name + " ▾", (cx) => {
+            this.menu = isPicking ? "" : "destination";
+            cx.notify();
+          }),
         ),
+      )
+      .when(isPicking, (el) =>
+        el.children(
+          list.map((space) =>
+            this.choice(
+              t,
+              "target-" + space.id,
+              space.name + " · " + space.folder,
+              (cx) => {
+                this.launchId = space.id;
+                this.menu = "";
+                cx.notify();
+                this.missionInput.focus();
+              },
+              space.id === target?.id,
+            ).tooltip(space.folder),
+          ),
+        ),
+      )
+      .when(list.length === 0, (el) =>
+        el.child(div().text_color(t.muted).child("No local spaces with a folder")),
+      )
+      .when(Boolean(target) && !isPicking, (el) =>
+        el.child(
+          div().text_size(TYPE.meta).text_color(t.muted).whitespace_normal().child(target.folder),
+        ),
+      )
+      .child(div().text_size(TYPE.body).font_semibold().child("Task"))
+      .child(
+        h_flex()
+          .w_full()
+          .child(
+            this.renderInput(this.missionInput, t).accessibility_label("Task for the new agent"),
+          ),
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(6)
+          .child(
+            this.renderQuietButton(
+              "cancel-start",
+              "Cancel",
+              t,
+              (_ev, cx) => {
+                this.showMission = false;
+                this.menu = "";
+                this.focusHandle.focus();
+                cx.notify();
+              },
+              { disabled: this.isSending },
+            ),
+          )
+          .child(
+            this.renderQuietButton(
+              "chief-spawn",
+              this.isSending ? "Starting…" : "Start agent",
+              t,
+              (_ev, cx) => this.spawnMission(cx),
+              {
+                primary: true,
+                disabled:
+                  !target || isPicking || this.isSending || !this.missionInput.value().trim(),
+              },
+            ),
+          ),
       );
   }
 
   renderQuotaCell(label, percent, reset, resetAt, acc, t) {
     const cell = quotaWindow(percent, acc.isRemaining, reset, resetAt);
-    const isMissing = cell.value == null;
-    const color = cell.status ? t.blocked : t.working;
-    return v_flex()
+    const value = cell.value;
+    const isWarning = value != null && value <= 15;
+    const tone = isWarning ? t.blocked : t.working;
+    const missing = cell.status === "No data" ? "No data" : "Pending";
+    const text = value == null ? missing : value + "%";
+    const detail = [label, text, cell.status !== text && cell.status, cell.reset]
+      .filter(Boolean)
+      .join(" · ");
+    const valueColor = isWarning ? t.blocked : t.foreground;
+    const isStandard = label === "5h" || label === "7d";
+    const caption =
+      cell.countdown && isStandard
+        ? cell.countdown
+        : [label, cell.countdown].filter(Boolean).join(" · ");
+    return h_flex()
       .flex_1()
       .min_w(0)
-      .gap(3)
+      .h(24)
+      .px(5)
+      .gap(4)
+      .items_center()
+      .rounded(6)
+      .bg(t.canvas)
+      .tooltip(detail)
+      .accessibility_label(detail)
       .child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .h(22)
-          .gap(5)
-          .child(div().text_size(13).font_semibold().text_color(t.muted).child(label))
-          .child(div().flex_1())
-          .when(Boolean(cell.status), (el) =>
+        div().flex_none().text_size(TYPE.meta).font_medium().text_color(t.muted).child(caption),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .h(9)
+          .rounded(4)
+          .bg(t.border)
+          .when(value > 0, (el) =>
             el.child(
               div()
-                .text_size(12)
-                .font_semibold()
-                .text_color(isMissing ? t.dim : color)
-                .child(cell.status),
-            ),
-          )
-          .when(!isMissing, (el) =>
-            el.child(
-              div()
-                .text_size(15)
-                .font_bold()
-                .text_color(cell.status ? color : t.foreground)
-                .child(cell.value + "%"),
+                .w(value + "%")
+                .h_full()
+                .rounded(4)
+                .bg(tone),
             ),
           ),
       )
       .child(
         div()
-          .w_full()
-          .h(6)
-          .rounded(3)
-          .bg(t.input)
-          .when(cell.value > 0, (el) =>
-            el.child(
-              div()
-                .h_full()
-                .rounded(3)
-                .w(cell.value + "%")
-                .bg(color),
-            ),
-          ),
-      )
-      .when(Boolean(cell.reset), (el) =>
-        el.child(div().text_size(12).text_color(t.dim).child(cell.reset)),
+          .text_size(TYPE.meta)
+          .flex_none()
+          .font_semibold()
+          .text_color(value == null ? t.muted : valueColor)
+          .child(text),
       );
   }
 
   renderQuotaPool(acc, t) {
-    const age = formatRelativeAge(acc.fetchedAt) || "age unknown";
+    const age = formatRelativeAge(acc.fetchedAt) || "Age unknown";
     const status = acc.stale?.split(" · ", 1)[0] || (acc.unavailable ? "Unavailable" : "");
     const other = acc.otherWindows || [];
     const isStandard = acc.fiveHour != null || acc.weekly != null || other.length === 0;
     return v_flex()
       .w_full()
       .flex_none()
-      .px(12)
-      .py(9)
-      .gap(5)
+      .px(GUTTER)
+      .py(6)
+      .gap(4)
       .border_b_1()
       .border_color(t.border)
       .child(
@@ -1392,20 +2345,21 @@ export default class OrkestMod extends View {
           .child(
             div()
               .flex_none()
-              .text_size(12)
-              .text_color(t.dim)
-              .child("Monitor · " + age),
+              .text_size(TYPE.meta)
+              .text_color(status === "Stale" ? t.accent : t.muted)
+              .tooltip("Monitor · " + age)
+              .child(status === "Stale" ? "Stale · " + age : age),
           ),
       )
-      .when(Boolean(status), (el) =>
-        el.child(div().text_size(12).font_semibold().text_color(t.accent).child(status)),
+      .when(Boolean(status && status !== "Stale"), (el) =>
+        el.child(div().text_size(TYPE.meta).font_semibold().text_color(t.accent).child(status)),
       )
       .when(isStandard && !acc.unavailable, (el) =>
         el.child(
           h_flex()
             .w_full()
             .items_start()
-            .gap(16)
+            .gap(8)
             .child(this.renderQuotaCell("5h", acc.fiveHour, acc.fiveReset, acc.fiveResetAt, acc, t))
             .child(this.renderQuotaCell("7d", acc.weekly, acc.weekReset, acc.weekResetAt, acc, t)),
         ),
@@ -1481,7 +2435,7 @@ export default class OrkestMod extends View {
     return v_flex()
       .w_full()
       .flex_none()
-      .px(12)
+      .px(GUTTER)
       .py(6)
       .gap(4)
       .border_b_1()
@@ -1496,9 +2450,9 @@ export default class OrkestMod extends View {
             this.control(`billing-${wallet.id}`, t)
               .flex()
               .items_center()
-              .h(29)
+              .h(CONTROL_HEIGHT)
               .accessibility_label("Open " + wallet.label + " billing dashboard")
-              .text_size(12.5)
+              .text_size(TYPE.meta)
               .font_medium()
               .text_color(t.working)
               .tooltip("Open billing dashboard")
@@ -1513,14 +2467,14 @@ export default class OrkestMod extends View {
               .when(!isEditing && !balance, (el) =>
                 el.child(
                   div()
-                    .text_size(12)
+                    .text_size(TYPE.meta)
                     .text_color(t.muted)
                     .tooltip("API keys cannot read your balance. Open billing to check it.")
                     .child("Not set"),
                 ),
               )
               .when(!isEditing && Boolean(balance), (el) =>
-                el.child(div().text_size(13).font_semibold().child(balance.amount)),
+                el.child(div().text_size(TYPE.body).font_semibold().child(balance.amount)),
               )
               .child(
                 this.renderQuietButton(
@@ -1540,7 +2494,9 @@ export default class OrkestMod extends View {
           ),
       )
       .when(wallet.id === "gemini", (row) =>
-        row.child(div().text_size(12).text_color(t.muted).child("Prepaid + eligible credits")),
+        row.child(
+          div().text_size(TYPE.meta).text_color(t.muted).child("Prepaid + eligible credits"),
+        ),
       )
       .when(isEditing, (row) =>
         row.child(
@@ -1572,11 +2528,17 @@ export default class OrkestMod extends View {
       .when(!isEditing && Boolean(balance), (row) =>
         row
           .child(
-            div().text_size(12).text_color(t.muted).child(`${balance.status} · ${balance.detail}`),
+            div()
+              .text_size(TYPE.meta)
+              .text_color(t.muted)
+              .child(`${balance.status} · ${balance.detail}`),
           )
           .when(Boolean(balance.latest), (el) =>
             el.child(
-              div().text_size(12).text_color(t.dim).child(`Latest usage · ${balance.latest}`),
+              div()
+                .text_size(TYPE.meta)
+                .text_color(t.dim)
+                .child(`Latest usage · ${balance.latest}`),
             ),
           ),
       );
@@ -1597,17 +2559,18 @@ export default class OrkestMod extends View {
         acc.details,
       );
     const usage = this.apiUsage;
+    const cacheLabel = this.showingCache ? "Cached quotas" : "No successful refresh yet";
     const windows = this.quotaAccounts.filter((acc) => !acc.isCredits);
     const heading = (title) =>
       h_flex()
         .w_full()
         .flex_none()
-        .px(12)
+        .px(GUTTER)
         .py(6)
         .bg(t.canvas)
         .items_center()
         .justify_between()
-        .child(div().text_size(14).font_semibold().text_color(t.foreground).child(title));
+        .child(div().text_size(TYPE.body).font_semibold().text_color(t.foreground).child(title));
     const isWide = this.deckWidth >= 640;
     const column = () =>
       v_flex()
@@ -1625,7 +2588,7 @@ export default class OrkestMod extends View {
     const spending = column()
       .child(heading("API spending"))
       .when(usage.length === 0, (el) =>
-        el.child(div().p(12).text_size(13).text_color(t.muted).child("No spending reports")),
+        el.child(div().p(12).text_size(TYPE.body).text_color(t.muted).child("No spending reports")),
       )
       .children(
         usage.map((acc) =>
@@ -1643,34 +2606,34 @@ export default class OrkestMod extends View {
         h_flex()
           .w_full()
           .flex_none()
-          .px(12)
+          .px(GUTTER)
           .py(7)
           .items_center()
           .justify_between()
           .child(
             div()
-              .text_size(12)
+              .text_size(TYPE.meta)
               .text_color(t.muted)
               .child(
                 this.quotaUpdatedAt
                   ? "Last successful refresh · " + this.quotaUpdatedAt
-                  : "No successful refresh yet",
+                  : cacheLabel,
               ),
           )
           .when(this.isFetchingQuota, (el) =>
-            el.child(div().text_size(12).text_color(t.working).child("Updating…")),
+            el.child(div().text_size(TYPE.meta).text_color(t.working).child("Updating…")),
           ),
       )
       .when(this.quotaFailed, (el) =>
         el.child(
           div()
-            .px(12)
+            .px(GUTTER)
             .pb(8)
-            .text_size(13)
+            .text_size(TYPE.body)
             .font_semibold()
             .text_color(t.blocked)
             .child(
-              this.quotaUpdatedAt
+              this.quotaUpdatedAt || this.showingCache
                 ? "Refresh failed · showing stale data"
                 : "Refresh failed · try again",
             ),
@@ -1681,7 +2644,7 @@ export default class OrkestMod extends View {
         el.child(
           div()
             .p(12)
-            .text_size(13)
+            .text_size(TYPE.body)
             .text_color(t.dim)
             .child(this.isFetchingQuota ? "Loading quotas…" : "No quota readings"),
         ),
@@ -1710,7 +2673,7 @@ export default class OrkestMod extends View {
         div()
           .min_w(0)
           .truncate()
-          .text_size(14)
+          .text_size(TYPE.body)
           .font_semibold()
           .text_color(t.foreground)
           .tooltip(acc.label)
@@ -1727,7 +2690,6 @@ export default class OrkestMod extends View {
           .accessibility_label((isExpanded ? "Hide " : "Show ") + acc.label + " details")
           .flex()
           .flex_col()
-          .hover((el) => el.bg(t.hover))
           .on_click((_event, cx) => {
             this.expandedCredit = isExpanded ? null : acc.id;
             cx.notify();
@@ -1736,8 +2698,9 @@ export default class OrkestMod extends View {
     return row
       .w_full()
       .flex_none()
-      .px(12)
-      .py(7)
+      .px(GUTTER)
+      .pt(canExpand ? 2 : 7)
+      .pb(7)
       .gap(4)
       .border_b_1()
       .border_color(t.border)
@@ -1745,6 +2708,13 @@ export default class OrkestMod extends View {
         h_flex()
           .w_full()
           .items_center()
+          .when(canExpand, (line) =>
+            line
+              .id("credit-hover-" + acc.id)
+              .h(CONTROL_HEIGHT)
+              .rounded(6)
+              .hover((style) => style.bg(t.hover)),
+          )
           .justify_between()
           .gap(8)
           .child(
@@ -1758,7 +2728,7 @@ export default class OrkestMod extends View {
                 el.child(
                   div()
                     .text_color(t.muted)
-                    .text_size(12)
+                    .text_size(TYPE.meta)
                     .child(isExpanded ? "Hide ▴" : "Details ▾"),
                 ),
               ),
@@ -1766,7 +2736,7 @@ export default class OrkestMod extends View {
           .child(
             div()
               .flex_none()
-              .text_size(13)
+              .text_size(TYPE.body)
               .font_semibold()
               .text_color(acc.stale ? t.accent : color)
               .when(Boolean(mono), (value) => value.font_family(mono))
@@ -1777,17 +2747,17 @@ export default class OrkestMod extends View {
         el.child(
           div()
             .pl(21)
-            .text_size(12)
+            .text_size(TYPE.meta)
             .text_color(t.dim)
             .child("Provider · " + (formatRelativeAge(acc.fetchedAt) || "age unknown")),
         ),
       )
       .when(Boolean(acc.stale), (row) =>
-        row.child(div().text_size(12.5).text_color(t.accent).child(acc.stale)),
+        row.child(div().text_size(TYPE.meta).text_color(t.accent).child(acc.stale)),
       )
       .when(!canExpand || isExpanded, (el) =>
         el.children(
-          details.map((line) => div().pl(21).text_size(12).text_color(t.muted).child(line)),
+          details.map((line) => div().pl(21).text_size(TYPE.meta).text_color(t.muted).child(line)),
         ),
       );
   }
@@ -1795,16 +2765,19 @@ export default class OrkestMod extends View {
   render(cx) {
     const isWindowVisible = herdrWindow()?.visible !== false;
     if (!checking() && isWindowVisible && !this.wasWindowVisible) {
-      cx.spawn(async (asyncCx) => {
-        await this.refreshAll(asyncCx);
-      });
+      this.refreshSoon(cx);
     }
     this.wasWindowVisible = isWindowVisible;
 
+    if (this.peekTerminal && focused()?.terminal === this.peekTerminal && !focused()?.pane) {
+      this.peekTimer?.cancel?.();
+      this.peekTerminal = "";
+    }
     const t = theme();
     const inbox = this.inbox();
     const counts = summarizeCounts(inbox.rows);
-    const drawerFraction = this.inboxSelection(inbox) ? 0.5 : 0.6;
+    const selected = this.inboxSelection(inbox);
+    const drawerHeight = Math.round(this.deckHeight * (selected ? 0.5 : 0.6));
     return (
       v_flex()
         .id("orkest")
@@ -1813,34 +2786,61 @@ export default class OrkestMod extends View {
         .overflow_hidden()
         .bg(this.isBare ? t.chrome : t.surface)
         .text_color(t.foreground)
+        .text_size(TYPE.body)
         .track_focus(this.focusHandle)
         .tab_stop(true)
         .focus((style) => style.border_1().border_color(t.accent))
         .on_key_down((ev, keyCx) => this.handleKeyDown(ev, keyCx))
         .child(this.renderHeader(t, counts))
+        .when(this.chiefFailed, (el) =>
+          el.child(
+            div()
+              .px(GUTTER)
+              .pb(4)
+              .text_size(TYPE.meta)
+              .text_color(t.blocked)
+              .child("Couldn’t refresh Orkest · room data may be stale"),
+          ),
+        )
+        .when(Boolean(this.peekTerminal && selected?.terminal !== this.peekTerminal), (el) =>
+          el.child(
+            div()
+              .px(GUTTER)
+              .pb(4)
+              .text_size(TYPE.meta)
+              .text_color(t.muted)
+              .child("Opening live preview…"),
+          ),
+        )
         .child(
           this.bannerText
             ? h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
-                .px("12px")
+                .px(GUTTER)
                 .py("5px")
                 .bg(t.raised)
                 .border_b_1()
                 .border_color(t.border)
                 .child(
                   div()
-                    .text_size(12.5)
+                    .text_size(TYPE.meta)
                     .text_color(this.bannerLevel === "blocked" ? t.blocked : t.muted)
                     .truncate()
                     .child(this.bannerText),
                 )
                 .child(
-                  this.renderQuietButton("banner-dismiss", "×", t, (_e, dismissCx) => {
-                    this.bannerText = "";
-                    dismissCx.notify();
-                  }),
+                  this.iconButton(
+                    "banner-dismiss",
+                    "workspace-chrome/x",
+                    "Dismiss",
+                    t,
+                    (_e, dismissCx) => {
+                      this.bannerText = "";
+                      dismissCx.notify();
+                    },
+                  ),
                 )
             : div(),
         )
@@ -1859,16 +2859,19 @@ export default class OrkestMod extends View {
             })
             .child(v_flex().flex_1().min_h(0).overflow_hidden().child(this.renderInbox(t, inbox)))
             .child(
-              v_flex()
-                .id("usage-drawer")
-                .w_full()
-                .flex_none()
-                .overflow_hidden()
-                .h(this.mode === "usage" ? Math.round(this.deckHeight * drawerFraction) : 0)
+              this.drawer("usage-drawer", this.mode === "usage" ? drawerHeight : 0)
                 .bg(t.surface)
-                .when(this.mode === "usage", (el) => el.border_t(2).border_color(t.border))
-                .transition("height", { duration: 170, easing: "ease-in-out" })
-                .when(this.mode === "usage", (el) => el.child(this.renderQuota(t))),
+                .when(this.mode === "usage" || Boolean(this.drawerExit), (el) =>
+                  el.child(
+                    v_flex()
+                      .w_full()
+                      .flex_none()
+                      .h(drawerHeight)
+                      .border_t(2)
+                      .border_color(t.border)
+                      .child(this.renderQuota(t)),
+                  ),
+                ),
             ),
         )
         // Keep the hit target outside the animated area so repeated clicks land in place.

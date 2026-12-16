@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  agentDetails,
   agentDirectory,
+  agentReport,
   attentionInbox,
   balanceEditor,
   buildSwarmRows,
@@ -11,6 +13,7 @@ import {
   detectNotificationTransitions,
   effectiveStage,
   extractPeersFromChiefStatus,
+  filterIdle,
   formatResetCountdown,
   formatTerminalRows,
   groupInbox,
@@ -101,19 +104,29 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       ],
       peers: [
         { session: "s", name: "Atlas" },
-        { session: "p", name: "Luna", status: "waiting", cwd: "/demo" },
+        { session: "p", name: "Luna", status: "waiting", cwd: "/demo", role: "Coordinator" },
       ],
     };
     const { rows, rooms } = agentDirectory(args);
     expect(rooms.map((room) => room.id)).toEqual(["r"]);
     expect(rows).toMatchObject([
       { terminal: "t", hasPane: true, session: "s", status: "idle" },
-      { session: "p", status: "blocked" },
+      { session: "p", status: "blocked", role: "Coordinator" },
     ]);
     expect(attentionInbox(rows, args.agents, {}).waiting.map((item) => item.session)).toEqual([
       "p",
     ]);
     expect(agentDirectory({ ...args, roomId: "r" }).rows).toHaveLength(1);
+  });
+
+  it("keeps effort and role in details without presenting old progress as live status", () => {
+    const row = { status: "working", stage: "testing", role: "Implementer", effortLabel: "high" };
+    expect(agentDetails(row)).toEqual(["Implementer", "testing", "high effort"]);
+    expect(agentDetails(row, true)).toEqual(["Implementer", "high effort"]);
+    for (const status of ["blocked", "done", "idle"]) {
+      expect(agentDetails({ ...row, status })).toEqual(["Implementer", "high effort"]);
+    }
+    expect(agentDetails({ status: "working", stage: "complete" })).toEqual([]);
   });
 
   it("keeps keyboard order aligned with attention, active and expanded idle rows", () => {
@@ -157,15 +170,29 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     expect(agents[1].pinned).toBe(true);
   });
 
+  it("keeps compact reset times separate from the accessible window description", () => {
+    const now = Date.parse("2026-01-01T12:00:00Z");
+    expect(quotaWindow(100, true, "", now + 92 * 60_000, now).countdown).toBe("1h 32m");
+    expect(quotaWindow(0, true, "", now + 102 * 3_600_000, now).countdown).toBe("4d 6h");
+    expect(quotaWindow(null, true, "2h").countdown).toBe("2h");
+    expect(quotaWindow(42, true).countdown).toBe("");
+    expect(quotaWindow(42, true, "2h", now, now).countdown).toBe("");
+  });
+
   it("distinguishes missing, exhausted, low and expired quota windows", () => {
     const now = Date.parse("2026-01-01T12:00:00Z");
     const at = now + 3_600_000;
     expect(quotaWindow(null, true)).toMatchObject({ value: null, status: "No data" });
+    expect(quotaWindow(null, true, "2h")).toMatchObject({
+      status: "No data",
+      reset: "Resets in 2h",
+    });
     expect(quotaWindow(0, true)).toMatchObject({ value: 0, status: "Out", reset: "Reset unknown" });
     expect(quotaWindow(85, false, "", at, now)).toEqual({
       value: 15,
       status: "Low",
       reset: "Resets in 1h",
+      countdown: "1h",
     });
     expect(quotaWindow(16, true, "", at, now)).toMatchObject({ status: "" });
     expect(quotaWindow(10, true, "1h", at, at)).toMatchObject({
@@ -767,5 +794,49 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       isCredits: true,
       creditsText: "8.6k",
     });
+  });
+});
+
+describe("current agent details", () => {
+  it("shows only a matching live report, never task, exit reason or older activity as a cause", () => {
+    const term = {
+      status_ms: 20,
+      report: { state: "error", msg: "Executor failed" },
+      reason: "killed",
+      labels: { "orkest.task": "Approve release" },
+    };
+    expect(agentReport(term, "blocked", 20)).toEqual({ attention: "Error · Executor failed" });
+    expect(agentReport(term, "blocked", 21)).toEqual({});
+    expect(agentReport(term, "working", 20)).toEqual({});
+    expect(agentReport({ ...term, report: null }, "blocked", 20)).toEqual({});
+    expect(agentReport({ report: { state: "blocked", kind: "auth" } }, "blocked")).toEqual({
+      attention: "Sign-in required",
+    });
+    expect(agentReport({ report: { state: "done", msg: "Tests passed" } }, "idle")).toEqual({});
+  });
+  it("retains the terminal's current message and long task independently", () => {
+    const task = "Review the manifest and validate the resulting package. ".repeat(4).trim();
+    const { rows } = agentDirectory({
+      terminals: [
+        {
+          address: "t1",
+          labels: { "orkest.task": task },
+          status: "done",
+          report: { state: "done", msg: "Checks passed" },
+        },
+      ],
+      agents: [{ address: "t1", status: "done", since: 100 }],
+      panes: [],
+      peers: [],
+      rooms: [],
+      allSpaces: true,
+    });
+    expect(rows[0]).toMatchObject({ task, activity: "Checks passed", since: 100 });
+  });
+  it("filters idle rows by context without reordering them", () => {
+    const rows = [{ cwd: "/project/Atlas" }, { task: "Review atlas" }, { fullName: "Eli" }];
+    expect(filterIdle(rows, " ATLAS ")).toEqual(rows.slice(0, 2));
+    expect(filterIdle(rows, "unseen")).toEqual([]);
+    expect(filterIdle(rows, "")).toBe(rows);
   });
 });

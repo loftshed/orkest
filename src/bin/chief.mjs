@@ -25,7 +25,7 @@ ork chief bind [--session <id>] [--clear] [--force] [--json]   (claim or release
 ork chief send --to <target> [--from <session>] [--kind update|question|escalation|done] [--wake | --no-wake] <message>
 ork chief spawn --cwd <repo> [--worktree [slug] | --branch <branch>] (--goal <text> | --goal-file <path>)
     [--title <t>] [--engine claude|agy|opencode|codex] [--model <m>] [--effort <e>] [--route <r>]
-    [--timeout <t> | --interactive] [--dry-run] [--json]
+    [--timeout <t> | --interactive [--herdr-space <id>]] [--dry-run] [--json]
 ork chief inbox [--ack] [--json]   (open Chief items, grouped by room; --ack clears the groups shown)
 ork chief close <room-or-branch-or-session> [--force] [--json]   (stop tracking a finished mission)
 ork chief reconcile <roomId> [--event <absolute-path>] [--json]   (record a mission's exit once)
@@ -252,7 +252,8 @@ export async function chiefCommand(argv = [], context = {}) {
     ...overrides
   } = context;
   const args = [...argv];
-  if (args.includes("--help") || args.includes("-h") || argv[0] === "help") {
+  const flags = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
+  if (flags.includes("--help") || flags.includes("-h") || argv[0] === "help") {
     stdout.write(CHIEF_HELP);
     return;
   }
@@ -442,6 +443,7 @@ export async function chiefCommand(argv = [], context = {}) {
     goal: { type: "string" },
     "goal-file": { type: "string" },
     interactive: { type: "boolean" },
+    "herdr-space": { type: "string" },
     model: { type: "string" },
     route: { type: "string" },
     timeout: { type: "string" },
@@ -461,6 +463,7 @@ export async function chiefCommand(argv = [], context = {}) {
     route: values.route,
     timeout: values.timeout,
     interactive: Boolean(values.interactive),
+    herdrSpace: values["herdr-space"],
     dryRun: values["dry-run"],
     root,
     env,

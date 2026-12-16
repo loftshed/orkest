@@ -35,7 +35,9 @@ import {
 import { readFoundryState } from "./foundry.mjs";
 import { herdrEndpoint } from "./herdr-context.mjs";
 import {
+  canonicalHcSocket,
   hcContext,
+  hcSocketPath,
   hcTerminalId,
   isHerdrAppRunning,
   resolveHcCli,
@@ -3414,6 +3416,27 @@ function interactiveLauncher({
 }
 
 /** The argv a backend would run for the split/tab and launch, shown by dry-run without running it. */
+// Desktop mods run outside a terminal. Bind an explicit launch to the local
+// Desktop window instead of guessing a backend from the caller's environment.
+export function desktopTarget(id, folder, env, exec, appCli = resolveHerdrAppCli(env)) {
+  if (!appCli || !id) throw interactiveError("Choose a HERDR Desktop space");
+  const list = JSON.parse(exec(appCli, ["ls"], { env })).spaces;
+  const target = list.find((space) => space.id === id);
+  if (
+    !target ||
+    target.machine != null ||
+    !target.folder ||
+    path.resolve(target.folder) !== path.resolve(folder)
+  )
+    throw interactiveError("Choose a local space whose folder is the repository root");
+  return {
+    backend: "herdr-core",
+    appCli,
+    space: id,
+    context: { socket: canonicalHcSocket(hcSocketPath(env)), session: env.HC_SESSION || "default" },
+  };
+}
+
 export function interactivePreviewArgv(
   selection,
   { workspace, launcher, tabName = "", sibling = false },
@@ -3445,6 +3468,7 @@ export function interactivePreviewArgv(
         "do",
         "tab.new",
         JSON.stringify({
+          ...(selection.space && { space: selection.space }),
           ...(tabName && { name: tabName }),
           folder: workspace,
           argv: [launcher],
@@ -3506,18 +3530,13 @@ function launchInteractive(
   }
   if (selection.backend === "herdr-core") {
     if (selection.appCli) {
-      const commandArgs = sibling
-        ? ["do", "pane.split", JSON.stringify({ direction: "right", argv: [launcher] })]
-        : [
-            "do",
-            "tab.new",
-            JSON.stringify({
-              ...(tabName && { name: tabName }),
-              folder: workspace,
-              argv: [launcher],
-              focus: false,
-            }),
-          ];
+      if (selection.space) desktopTarget(selection.space, workspace, env, exec, selection.appCli);
+      const [, ...commandArgs] = interactivePreviewArgv(selection, {
+        workspace,
+        launcher,
+        tabName,
+        sibling,
+      });
       const stdout = exec(selection.appCli, commandArgs, { env });
       let parsed;
       try {
@@ -3665,6 +3684,7 @@ export async function chiefSpawn({
   dryRun = false,
   timeout,
   interactive = false,
+  herdrSpace,
   quotaDecision = defaultQuotaDecision,
   root = mailboxRoot(),
   env = process.env,
@@ -3785,7 +3805,12 @@ export async function chiefSpawn({
     throw new Error(`Engine '${selectedEngine}' is not installed on PATH`);
   }
   // Preflight: the backend and quota decision are proven before any room, worktree or hook exists.
-  const selection = interactive ? selectInteractiveBackend(env, { exec: interactiveExec }) : null;
+  if (herdrSpace !== undefined && (!interactive || isWorktreeRequested))
+    throw interactiveError("--herdr-space requires --interactive in the existing repository");
+  let selection = null;
+  if (herdrSpace !== undefined)
+    selection = desktopTarget(herdrSpace, plannedWorkspace, env, interactiveExec);
+  else if (interactive) selection = selectInteractiveBackend(env, { exec: interactiveExec });
   if (interactive && !INTERACTIVE_ENGINES.has(selectedEngine))
     throw interactiveError(
       `Interactive launch supports ${[...INTERACTIVE_ENGINES].join(" and ")}; run ${selectedEngine} detached instead`,

@@ -688,6 +688,11 @@ def _herdr_app_home(home: Path) -> Path:
 
 
 HERDR_APP_MOD_FILES = (
+    "refresh.svg",
+    "pop-out.svg",
+    "eye.svg",
+    "copy.svg",
+    "more.svg",
     "mod.json",
     "model.js",
     "main.js",
@@ -699,7 +704,7 @@ HERDR_APP_MOD_FILES = (
 HERDR_APP_MOD_BUNDLES: dict[str, tuple[str, ...]] = {
     "orkest": HERDR_APP_MOD_FILES,
     "orkest-tabs": ("mod.json", "sidebar.js", "main.js", "foot-left.svg", "foot-right.svg"),
-    "orkest-pane": ("mod.json", "main.js"),
+    "orkest-pane": ("mod.json", "max-sheen.svg", "main.js"),
 }
 HERDR_APP_LAYOUT_FILES = ("orkest.json", "orkest.svg")
 HERDR_APP_MANAGED_MARKER = ".orkest-managed.json"

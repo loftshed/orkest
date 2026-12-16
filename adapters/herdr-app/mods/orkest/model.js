@@ -5,6 +5,60 @@ export function destination(command) {
   return ["quota", "usage"].includes(command) ? "usage" : "agents";
 }
 
+// Only the current OSC 7501 record can explain a live state. Exit reasons,
+// task labels and room messages can survive a change of turn.
+export function agentReport(term, status, since) {
+  const report = term?.report;
+  if (!report?.state || normalizeStatus(report.state) !== status) return {};
+  if (term.status && normalizeStatus(term.status) !== status) return {};
+  if (Number.isFinite(since) && Number.isFinite(term.status_ms) && term.status_ms < since)
+    return {};
+  const message = cleanText(report.msg, 320);
+  if (status === "blocked") {
+    const kind = {
+      permission: "Permission needed",
+      question: "Question",
+      auth: "Sign-in required",
+    }[report.kind];
+    const reason = report.state === "error" ? "Error" : kind;
+    return { attention: [reason, message].filter(Boolean).join(" · ") };
+  }
+  if (status === "working" || status === "done") return { activity: message };
+  return {};
+}
+
+// Supplement the live status in expanded cards. A stage is a progress
+// label, never the reason an agent is waiting.
+export function agentDetails(row, hasChiefFailure = false) {
+  const stage =
+    !hasChiefFailure &&
+    row.status === "working" &&
+    ["planning", "testing", "review", "starting"].includes(row.stage)
+      ? row.stage
+      : "";
+  const effort =
+    row.effortLabel === "none" ? "No effort" : row.effortLabel && row.effortLabel + " effort";
+  return [row.role, stage, effort].filter(Boolean);
+}
+
+export function filterIdle(rows, query) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return rows;
+  return rows.filter((row) =>
+    [
+      row.fullName,
+      row.shortName,
+      row.harness,
+      row.model,
+      row.cwd,
+      row.space,
+      row.branch,
+      row.task,
+      row.terminal,
+    ].some((value) => value?.toLowerCase().includes(needle)),
+  );
+}
+
 // Live space and pane membership outrank a shared working directory.
 export function agentDirectory({
   space,
@@ -60,6 +114,11 @@ export function agentDirectory({
     const cwd = row.cwd || peer?.cwd || byTerminal.get(terminal)?.cwd;
     if (!inSpace(terminal, cwd)) return;
     const id = JSON.stringify([terminal, session || row.fullName]);
+    const term = byTerminal.get(terminal);
+    const status = normalizeStatus(agent?.status || term?.status || row.status);
+    const since = agent?.since ?? term?.status_ms;
+    const startedAt =
+      agentLifetimeSince(row) ?? agentLifetimeSince(peer) ?? agentLifetimeSince(term);
     rows.push({
       ...row,
       terminal,
@@ -69,8 +128,12 @@ export function agentDirectory({
       id,
       key: id,
       space: agent?.space_name || "",
-      status: normalizeStatus(agent?.status || row.status),
-      since: agent?.since,
+      status,
+      since,
+      startedAt,
+      ...agentReport(term, status, since),
+      branch: row.branch || peer?.branch || "",
+      role: row.role || peer?.role || "",
       task: row.task || peer?.focus,
       model: row.model || peer?.model,
     });
@@ -102,6 +165,7 @@ export function agentDirectory({
       harness: harnessLabel(peer.harness),
       status: peer.status || peer.state,
       cwd: peer.cwd,
+      startedAt: peer.startedAt ?? null,
     });
   }
   const visibleRooms = activeRooms.filter(
@@ -331,10 +395,149 @@ export function statusLabel(status) {
 export function formatRelativeAge(timestampMs, nowMs = Date.now()) {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return "";
   const seconds = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
-  if (seconds < 45) return "now";
+  if (seconds < 60) return "now";
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
   if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h`;
   return `${Math.floor(seconds / 86_400)}d`;
+}
+
+export function parseAgentTimestamp(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : null;
+  if (typeof value !== "string" || !value.trim()) return null;
+  const text = value.trim();
+  if (/^\d+(?:\.\d+)?$/u.test(text)) {
+    const numeric = Number(text);
+    return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+  }
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function agentLifetimeSince(row) {
+  const candidates = [
+    row?.startedAt,
+    row?.startedAtMs,
+    row?.started_ms,
+    row?.startedMs,
+    row?.started_at,
+    row?.createdAt,
+    row?.createdAtMs,
+    row?.created_ms,
+    row?.createdMs,
+    row?.created_at,
+    row?.created,
+    row?.start_ms,
+  ];
+  for (const candidate of candidates) {
+    const parsed = parseAgentTimestamp(candidate);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+
+// Status duration and lifetime are different readings. Keep both explicit.
+export function agentAge(row, now = Date.now()) {
+  const statusSince = parseAgentTimestamp(row?.since);
+  const lifetimeSince = agentLifetimeSince(row);
+  const elapsed = formatRelativeAge(statusSince, now);
+  const statusAge = elapsed === "now" ? "<1m" : elapsed;
+  const lifetimeAge = formatRelativeAge(lifetimeSince, now);
+  const stateName = statusLabel(row?.status);
+  const statusDetail = statusAge ? `${stateName} for ${statusAge}` : "";
+  const lifetimeDetail = lifetimeAge ? `Lifetime ${lifetimeAge}` : "";
+  return {
+    statusAge,
+    lifetimeAge,
+    statusDetail,
+    lifetimeDetail,
+    detail: [statusDetail, lifetimeDetail].filter(Boolean).join(" · "),
+    compactIdle: row?.status === "idle" && statusAge ? `idle ${statusAge}` : "",
+  };
+}
+
+export function nextPollDelayMs({
+  mode = "agents",
+  hasActive = false,
+  hasFailure = false,
+  changed = false,
+  idleStep = 0,
+} = {}) {
+  const activeMs = 5000;
+  if (mode === "usage" || hasActive || changed) return activeMs;
+  if (hasFailure) return 10_000;
+  const idleDelays = [10_000, 20_000, 30_000];
+  const step = Number.isFinite(idleStep) ? Math.trunc(idleStep) : 0;
+  const index = Math.min(Math.max(0, step - 1), idleDelays.length - 1);
+  return idleDelays[index];
+}
+
+export function formatApproxRss(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = unit === 0 || value >= 10 ? 0 : 1;
+  return `≈ ${value.toFixed(digits)} ${units[unit]}`;
+}
+
+const CLEANUP_REVIEW_LABELS = Object.freeze({
+  detached: "Detached <1h",
+  dormant_1h: "Detached ≥1h",
+  review_24h: "Review ≥24h",
+  unknown: "Detached · activity unknown",
+});
+
+// Only clearly detached local sessions belong in the compact review list.
+export function cleanupReviewRows(report, now = Date.now()) {
+  const sessions = Array.isArray(report?.sessions) ? report.sessions : [];
+  return sessions
+    .filter(
+      (session) =>
+        session &&
+        session.attached === false &&
+        session.attachment !== "unknown" &&
+        Object.hasOwn(CLEANUP_REVIEW_LABELS, session.classification),
+    )
+    .sort((a, b) => {
+      const aAge = Number.isFinite(a.activityAgeMs) ? a.activityAgeMs : -1;
+      const bAge = Number.isFinite(b.activityAgeMs) ? b.activityAgeMs : -1;
+      return (
+        bAge - aAge || `${a.socket}:${a.sessionId}`.localeCompare(`${b.socket}:${b.sessionId}`)
+      );
+    })
+    .map((session) => {
+      const agents = [
+        ...new Set(
+          (Array.isArray(session.agentRoots) ? session.agentRoots : [])
+            .map((root) => root?.agent || root?.comm)
+            .filter(Boolean),
+        ),
+      ];
+      const activityAt =
+        session.latestActivityAtMs ??
+        (Number.isFinite(session.activityAgeMs) ? now - session.activityAgeMs : null);
+      const lifetimeAt =
+        session.createdAtMs ??
+        (Number.isFinite(session.lifetimeMs) ? now - session.lifetimeMs : null);
+      return {
+        key: `${session.socket}:${session.sessionId}`,
+        socket: session.socket || "",
+        session: session.sessionName || session.sessionId || "",
+        classification: session.classification,
+        label: CLEANUP_REVIEW_LABELS[session.classification],
+        activityAge: formatRelativeAge(activityAt, now),
+        lifetimeAge: formatRelativeAge(lifetimeAt, now),
+        agents,
+        treeRssBytes:
+          Number.isFinite(session.treeRssBytes) && session.treeRssBytes > 0
+            ? session.treeRssBytes
+            : 0,
+      };
+    });
 }
 
 export function formatResetCountdown(isoOrMs, nowMs = Date.now()) {
@@ -367,7 +570,7 @@ export function cleanTerminalTaskTitle(rawTitle, cwd = "", branch = "") {
     const repo = cwd ? cwd.replace(/\/+$/u, "").split("/").at(-1) || "" : "";
     return [repo, branch].filter(Boolean).join(" · ");
   }
-  return cleanText(text, 120);
+  return cleanText(text, 240);
 }
 
 export function isRedundantHarnessBadge(shortName, harness) {
@@ -432,6 +635,7 @@ export function buildSwarmRows({
     rows.push({
       ...row,
       shortName: identity.shortName || row.shortName,
+      startedAt: agentLifetimeSince(row),
       stage,
       colorKey: martianColorKey(row.fullName),
       botIcon: botIconForStatus(row.status),
@@ -493,7 +697,7 @@ export function buildSwarmRows({
             labels["orkest.task"] ||
             room.objective ||
             "",
-          120,
+          300,
         ),
         status,
         terminal,
@@ -504,6 +708,8 @@ export function buildSwarmRows({
         roomId: room.id || "",
         cwd: cleanText(liveTerm?.cwd || conductor.cwd || room.cwd || "", 200),
         branch: cleanText(liveTerm?.branch || conductor.branch || room.branch || "", 80),
+        startedAt:
+          agentLifetimeSince(conductor) ?? agentLifetimeSince(peer) ?? agentLifetimeSince(liveTerm),
       });
     }
 
@@ -548,7 +754,7 @@ export function buildSwarmRows({
         stage: cleanText(agent.progress?.stage || labels["orkest.stage"] || "", 40),
         task: cleanText(
           agent.progress?.task || agent.objective || labels["orkest.task"] || "",
-          120,
+          300,
         ),
         status,
         terminal,
@@ -559,6 +765,12 @@ export function buildSwarmRows({
         roomId: room.id || "",
         cwd: cleanText(liveTerm?.cwd || agent.cwd || "", 200),
         branch: cleanText(liveTerm?.branch || agent.branch || "", 80),
+        startedAt:
+          agentLifetimeSince(agent) ??
+          agentLifetimeSince(agent.progress) ??
+          agentLifetimeSince(agent.session) ??
+          agentLifetimeSince(peer) ??
+          agentLifetimeSince(liveTerm),
       });
     }
   }
@@ -651,7 +863,7 @@ export function buildSwarmRows({
       task: cleanText(
         labels["orkest.task"] ||
           cleanTerminalTaskTitle(term?.title || "", effectiveCwd, effectiveBranch),
-        120,
+        300,
       ),
       status: normalizeStatus(term?.status, ""),
       terminal: addr,
@@ -662,6 +874,7 @@ export function buildSwarmRows({
       roomId: roomLabel,
       cwd: effectiveCwd,
       branch: effectiveBranch,
+      startedAt: agentLifetimeSince(term),
     });
   }
 
@@ -677,7 +890,7 @@ export function attentionInbox(rows, agents, snoozes, now = Date.now()) {
     const status = normalizeStatus(agent?.status || row.status);
     const isWaiting =
       status === "blocked" || (status !== "working" && normalizeStatus(row.stage) === "blocked");
-    const since = agent?.since;
+    const since = agent?.since ?? row.since;
     const isRecent =
       status === "done" && Number.isFinite(since) && since <= now && now - since < 60 * 60_000;
     if (!isWaiting && !isRecent) continue;
@@ -776,7 +989,7 @@ export function extractPeersFromChiefStatus(chiefData) {
       "review",
     ].includes(rawStatus);
     const repoName = cleanText(entry.repo?.name || "", 48);
-    const taskText = cleanText(entry.task || entry.focus || "", 100);
+    const taskText = cleanText(entry.task || entry.focus || "", 240);
     peers.push({
       session: key,
       name,
@@ -785,9 +998,11 @@ export function extractPeersFromChiefStatus(chiefData) {
       role: fallbackRole,
       status: normalizeStatus(rawStatus),
       state: isBusy ? "busy" : "idle",
-      focus: [repoName, entry.stage, taskText].filter(Boolean).join(" · ") || name,
+      focus: taskText || repoName,
+      branch: cleanText(entry.branch, 100),
       hcTerminalId: cleanText(entry.hcTerminalId || "", 128),
       cwd: cleanText(entry.cwd || entry.repo?.path || "", 200),
+      startedAt: parseAgentTimestamp(entry.startedAt ?? entry.createdAt),
     });
   };
 
@@ -1338,6 +1553,8 @@ export function buildTelemetrySnapshot(chiefData, quotaAccounts = []) {
         short: acc.shortCode || "OR",
         label: acc.label,
         isCredits: true,
+        provider: acc.provider,
+        fetchedAt: acc.fetchedAt,
         creditsText: acc.creditsCompact || acc.creditsText,
         fullCredits: acc.creditsText,
         stale: acc.stale,
@@ -1357,6 +1574,11 @@ export function buildTelemetrySnapshot(chiefData, quotaAccounts = []) {
       pct,
       stale: acc.stale,
       windowLabel,
+      provider: acc.provider,
+      pool: acc.pool,
+      fetchedAt: acc.fetchedAt,
+      resetAt: acc.weekly == null ? acc.fiveResetAt : acc.weekResetAt,
+      isRemaining: acc.isRemaining,
       fiveHour: acc.fiveHour,
       pacePct: acc.pacePct ?? null,
       surplusPts: acc.surplusPts ?? null,
@@ -1420,15 +1642,16 @@ export function groupInbox(rows, inbox, idleExpanded, selectedKey) {
 export function quotaWindow(percent, remaining, reset, resetAt, now = Date.now()) {
   const at = typeof resetAt === "number" ? resetAt : Date.parse(resetAt);
   if (Number.isFinite(at) && at <= now)
-    return { value: null, status: "Awaiting refresh", reset: "" };
+    return { value: null, status: "Awaiting refresh", reset: "", countdown: "" };
+  const countdown = formatResetCountdown(at, now) || reset || "";
   const amount = clampPercent(percent);
-  if (amount == null) return { value: null, status: "No data", reset: "" };
+  const resetLabel = countdown ? "Resets in " + countdown : "";
+  if (amount == null) return { value: null, status: "No data", reset: resetLabel, countdown };
   const value = remaining === false ? 100 - amount : amount;
   let status = "";
   if (value === 0) status = "Out";
   else if (value <= 15) status = "Low";
-  const countdown = formatResetCountdown(at, now) || reset;
-  return { value, status, reset: countdown ? `Resets in ${countdown}` : "Reset unknown" };
+  return { value, status, reset: resetLabel || "Reset unknown", countdown };
 }
 
 // The closed drawer only summarizes the last snapshot. Never add provider polling here.
@@ -1474,4 +1697,130 @@ export function usageSummary(
     return { label: `Min ${lowest.period} · ${lowest.value}% left`, detail: lowest.account };
   if (quotaAccounts.length > 0) return { label: "Balances & spend" };
   return { label: "No quota data", warning: true };
+}
+
+// The active terminal, not the selected card, owns the collapsed reading.
+export function activeUsage(term, cache, now = Date.now()) {
+  const labels = term?.labels || {};
+  const model = labels["orkest.model"] || term?.program?.name || "";
+  const harness = String(labels["orkest.harness"] || term?.program?.key || term?.app || "")
+    .toLowerCase()
+    .replace("claude-code", "claude");
+  const name = compactModelLabel(model) || harnessLabel(harness);
+  const state = (text) => ({ label: text, hint: name + " · " + text, warning: text === "Stale" });
+  if (term?.machine || term?.address?.includes("/")) return state("Remote · unavailable");
+  if (cache === undefined) return state("Loading…");
+  if (!cache || !term || (labels["orkest.planner"] && labels["orkest.executor"]))
+    return state("Unavailable");
+  const provider = harnessLabel(harness);
+  const session = labels["orkest.session"];
+  const account =
+    session && Object.hasOwn(cache.sessions, session) ? cache.sessions[session] : undefined;
+  const accounts = cache.accounts.filter(
+    (a) => harnessLabel(a.provider) === provider && (account === undefined || a.id === account),
+  );
+  if (accounts.length !== 1) return state("Unavailable");
+  const [row] = accounts;
+  const age = now - row.fetchedAt;
+  if (!Number.isFinite(row.fetchedAt)) return state("Unavailable");
+  if (age < 0) return state("Stale");
+  const isStale =
+    row.ok === false || cache.readFailed || age >= (provider === "Agy" ? 660_000 : 300_000);
+  let pool = "";
+  switch (provider) {
+    case "Codex": {
+      pool = "codex";
+      break;
+    }
+    case "Claude": {
+      const family = /sonnet|opus|haiku/iu.exec(model)?.[0].toLowerCase();
+      pool = row.pools.find((item) => item.id === family)?.id || "all";
+      break;
+    }
+    case "Agy": {
+      if (/claude|sonnet|opus|haiku|gpt/iu.test(model)) pool = "claude-gpt";
+      else if (/gemini/iu.test(model)) pool = "gemini";
+      break;
+    }
+    // No default
+  }
+  const selected = row.pools.find((item) => item.id === pool);
+  if (!selected) return state("Unavailable");
+  const windowFor = (minutes) => {
+    const candidates = row.windows.filter(
+      (w) => selected.windowIds.includes(w.id) && w.windowMins === minutes,
+    );
+    const valid = candidates.filter(
+      (w) =>
+        Number.isFinite(w.remainingPct) &&
+        w.remainingPct >= 0 &&
+        w.remainingPct <= 100 &&
+        !w.resetAwaitingRefresh &&
+        (w.resetsAt == null || w.resetsAt > now),
+    );
+    // A scoped Claude allowance and the account-wide allowance both apply.
+    const limit = valid.sort((a, b) => a.remainingPct - b.remainingPct)[0];
+    if (valid.length !== candidates.length) return { value: null, status: "Awaiting refresh" };
+    return quotaWindow(limit?.remainingPct, true, "", limit?.resetsAt, now);
+  };
+  const five = windowFor(300);
+  const week = windowFor(10_080);
+  const values = [five, week];
+  const format = (cell) => {
+    if (cell.status === "Awaiting refresh") return "stale";
+    return cell.value == null ? "—" : Math.round(cell.value) + "%";
+  };
+  if (values.every((cell) => cell.value == null))
+    return state(
+      values.some((cell) => cell.status === "Awaiting refresh") ? "Stale" : "Unavailable",
+    );
+  const label =
+    (isStale ? "Stale · " : "") +
+    "5h " +
+    format(five) +
+    (week.value == null ? " left" : "") +
+    " · 7d " +
+    format(week) +
+    (week.value == null ? "" : " left");
+  const isWarning = values.some(
+    (cell) => cell.status === "Awaiting refresh" || (cell.value != null && cell.value <= 15),
+  );
+  return {
+    label,
+    warning: isStale || isWarning,
+    hint: [
+      name,
+      row.label,
+      label,
+      five.reset && "5h " + five.reset,
+      week.reset && "7d " + week.reset,
+      "Recorded " + formatRelativeAge(row.fetchedAt, now),
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  };
+}
+
+export function monitorRows(rows, status, query) {
+  const needle = query.trim().toLowerCase();
+  return rows.filter((row) => {
+    const isWaiting =
+      row.status === "blocked" ||
+      (row.status !== "working" && normalizeStatus(row.stage) === "blocked");
+    if (status && (isWaiting ? "blocked" : row.status) !== status) return false;
+    return (
+      !needle ||
+      [
+        row.shortName,
+        row.fullName,
+        row.task,
+        row.activity,
+        row.attention,
+        row.space,
+        row.cwd,
+        row.model,
+        row.branch,
+      ].some((text) => text?.toLowerCase().includes(needle))
+    );
+  });
 }
