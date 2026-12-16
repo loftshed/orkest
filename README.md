@@ -191,6 +191,7 @@ ork side [run|status] [--prompt <text>] [--issue <n>] [--dry-run] [--json]
 ork chief [status|bind|send|spawn|desk|view] [--json]   (machine-wide Chief desk; ork chief --help)
 ork account [add|list|tag|remove|sync] [--json]   (universal accounts and profile federation; ork account --help)
 ork cleanup [status|run] [--dry-run] [--json]
+ork cleanup sessions [--json]
 ork policy [show|allow|deny|reset] [--json]
 ork update [run|check|status|enable|disable] [--check|--apply] [--auto] [--force] [--quiet] [--json] [-h|--help]
 ork radar [status|diff|priors|ack|sync] [--refresh] [--ack] [--line|--json]

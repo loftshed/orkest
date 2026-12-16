@@ -58,20 +58,25 @@ Inside any Herdr Desktop terminal (`HC_TERMINAL_ID` set):
 
 ## Using the native Orkest GPUI mod
 
-- **Agents** starts in **This space**. Choose **All spaces** to include other spaces and unplaced mailbox peers. Blocked agents and unseen completions from the past hour appear first. **Snooze 15m** hides an event until it expires or you restore it. Select an active room to filter the directory and select it again to clear.
-- **Current** marks the focused terminal. Click a linked agent to open the existing session. The row chevron opens Copy, Peek, Keep or Park, Screen and steering where available. Toggle **Steer** to **Mailbox** for a queued message. A busy terminal can fall back to its linked mailbox. **New mission** opens the Chief composer for the current workspace.
+- **Agents** monitors the current space, a specific space, or all spaces including unplaced peers. Filter by status and search across tasks, names, activity and projects. Needs you starts expanded. Section choices persist locally. Snooze hides an attention item for 15 minutes. Select a room to narrow the list.
+- **+ New agent** starts an interactive room coordinator through Chief. In All spaces, choose the destination first. Chief checks that the local space still points at the selected repository root, then opens a background tab there. Remote spaces and folders without a repository root are unsupported.
+- **Current** marks the focused agent. Select a linked card or its name to focus the session. The chevron reveals Message and Preview. Preview opens HERDR’s live overlay. More actions includes copying the agent name, recent terminal output and Keep or Park.
+- **Message** addresses the selected agent. Send submits text with Enter only when the terminal is idle. If the terminal refuses, Orkest uses the linked mailbox when available. Mailbox only skips terminal submission. Chief needs a sender session for mail and can wake the recipient. A delivery failure leaves the draft in place.
 - HERDR’s agent rail retains navigation, pins, helper folding and grouping by space.
 - **Usage** expands from the bottom of the dock. The toggle stays pinned below the drawer. Usage scrolls independently and takes 60% of the panel body, or half when agent details are open. The agent list stays usable above it. At 640 pixels or wider, API balances and spending sit side by side.
-- The closed bar summarizes the last reading without polling. It shows the tightest quota window or a warning. After five minutes it shows the snapshot age. Hover over the toggle for account details when available.
-- **Usage** shows quotas and reset periods, credit balances, API balances and spending together. The last successful refresh is local to this view. Each account has its own reading age. A failed refresh keeps the previous snapshot marked stale. **Low** means 15% or less remains, **Out** means zero, and **No data** means no reading for that window. Quota polling runs while viewing Usage. Choose **Refresh** there to force a check.
+- The closed bar reads the active local agent’s 5h and 7d remaining quota via `ork quota --json --pane-cache`. This reads local Monitor data without provider refreshes. Ambiguous profiles show Unavailable. A dash means a missing window. Older readings retain their percentages with a Stale label. A window past its reset loses its percentage until refreshed. The tooltip identifies the model, account and resets.
+- **Usage** shows quotas and reset periods, credit balances, API balances and spending together. The drawer can display the local Monitor quota snapshot before the full refresh finishes. A cache read never advances the last successful refresh. Automatic retries wait 45 seconds after a failure. Each account has its own reading age. A failed refresh keeps the previous snapshot marked stale. **Low** means 15% or less remains, **Out** means zero, and **No data** means no reading for that window. Quota polling runs while viewing Usage. Choose **Refresh** there to force a check.
+- Idle cards show status duration, with agent lifetime shown separately in details and tooltips.
+- **Review detached sessions** below the agent list opens a compact read-only list of detached local tmux sessions on demand using `ork cleanup sessions --json`. It runs only when you open or reload the list, never in the background, and it does not attach, signal, stop or change sessions. Activity uses the latest tmux session or window timestamp. One hour and 24 hours are review thresholds only. Background output can update a window. Direct desktop sessions without private tmux sockets are outside this scan. RSS can count shared memory more than once.
+- Polling backs off from 5 to 30 seconds while the monitor is unchanged and idle and pauses refreshes while the HERDR window is hidden. Active states and the open Usage drawer stay responsive; manual refresh and navigation reset the cadence. Wallet balance files are read only while Usage is open.
 - Expand Kiro for plan details. OpenAI and Gemini show **Manual** or **Estimated**. Choose the provider name with ↗ to open billing. **Set balance** or **Edit** accepts CAD or USD. For Gemini, enter the combined prepaid balance and eligible credits in the same currency. Blank clears the reading.
 
 ### Keyboard shortcuts inside the Orkest mod
 
 - Use Tab to focus controls. Escape from a balance editor cancels the edit and focuses the drawer toggle. Escape from the open toggle collapses the drawer. Text fields keep their own keyboard input.
-- `1` opens Agents and `4` toggles Usage when the dock or drawer toggle has focus. Legacy shortcuts `2`, `3` and `5` open New mission, all-space Agents and current-space Agents respectively.
+- `1` opens Agents and `4` toggles Usage when the dock or drawer toggle has focus. Legacy shortcuts `2`, `3` and `5` open New agent, all-space Agents and current-space Agents respectively.
 - `↑` / `↓` or `j` / `k` select an agent. `Enter` focuses the session, `p` peeks and `s` toggles the screen preview.
-- `r` refreshes the current view. `Esc` dismisses the mission composer, preview or overlay.
+- `r` refreshes the current view. `Esc` dismisses the agent form, preview or overlay.
 
 ## Optional read-only API spending
 

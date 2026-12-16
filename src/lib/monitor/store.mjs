@@ -83,6 +83,28 @@ function readSnapshot() {
   }
 }
 
+// No locks, provider requests, credentials or background refresh. Missing
+// entries still participate in ambiguity checks for multi-profile providers.
+export function paneAccounts(config, snapshot = readSnapshot()) {
+  return config.accounts
+    .filter((a) => ["codex", "claude", "antigravity", "kiro"].includes(a.provider))
+    .map((account) => {
+      const probe = resolveAccountProbe(account, config);
+      const cached = snapshot.accounts?.[account.id];
+      const entry = isMatchingCachedProbe(cached, account.provider, probe)
+        ? cached
+        : { ok: false, error: "Not cached" };
+      return {
+        ...entry,
+        id: account.id,
+        provider: account.provider,
+        accountHome: probe.accountHome,
+        label: account.label || account.id,
+        short: account.short || account.id.slice(0, 2),
+      };
+    });
+}
+
 function writeSnapshot(snapshot) {
   mkdirSync(CACHE_DIR, { recursive: true });
   const tmp = `${SNAPSHOT_PATH}.${process.pid}.tmp`;

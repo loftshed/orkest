@@ -21,7 +21,7 @@
       "words": "swarm horde agents room coordinator"
     },
     {
-      "title": "Orkest: New mission",
+      "title": "Orkest: New agent via Chief",
       "command": "tab.new",
       "args": {
         "name": "Orkest Agents",

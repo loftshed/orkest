@@ -23,6 +23,63 @@ export function taskLinks(task, goal) {
   return links;
 }
 
+// Keep the original text in the tooltip. Remove only standalone URLs with
+// a visible button, never the prefix of a longer destination.
+export function taskCaption(task, links) {
+  if (links.length === 0) return task;
+  const words = task.split(/\s+/u).filter((word) => links.every((link) => link.url !== word));
+  return words.join(" ") || task;
+}
+
+const PRIMARY = 14;
+const SECONDARY = 12;
+
+// Pane identity is not an account selector. Only offer an unambiguous,
+// timestamped pool from the dock's existing snapshot, never fetch from a pane.
+export function paneUsage(rows, harness, model, now = Date.now()) {
+  if (!Array.isArray(rows)) return null;
+  const key = harness.toLowerCase();
+  let matches;
+  if (["agy", "antigravity", "gemini"].includes(key)) {
+    let pool;
+    if (/claude|sonnet|opus|haiku|gpt/iu.test(model)) pool = "claude-gpt";
+    else if (/gemini/iu.test(model)) pool = "gemini";
+    else return null;
+    matches = rows.filter((row) => row.provider === "Agy" && row.pool === pool);
+  } else if (["claude", "codex", "kiro", "openrouter"].includes(key)) {
+    matches = rows.filter((row) => row.provider?.toLowerCase() === key);
+  } else return null;
+  if (matches.length !== 1) return null;
+  const [row] = matches;
+  const age = now - row.fetchedAt;
+  if (row.stale || !Number.isFinite(row.fetchedAt) || age < 0 || age >= 300_000) return null;
+  const stamp = new Date(row.fetchedAt).toISOString().slice(11, 16) + " UTC";
+  const details = [row.label, "Recorded " + stamp];
+  if (row.isCredits) {
+    if (!row.creditsText) return null;
+    return {
+      label: row.creditsText,
+      hint: [...details, row.fullCredits || row.creditsText].join(" · "),
+    };
+  }
+  if (
+    !["5h", "7d"].includes(row.windowLabel) ||
+    !Number.isFinite(row.pct) ||
+    row.pct < 0 ||
+    row.pct > 100
+  )
+    return null;
+  const reset = typeof row.resetAt === "number" ? row.resetAt : Date.parse(row.resetAt);
+  if (row.resetAt != null && (!Number.isFinite(reset) || reset <= now || reset > 8.64e15))
+    return null;
+  if (Number.isFinite(reset))
+    details.push("Resets " + new Date(reset).toISOString().slice(5, 16).replace("T", " ") + " UTC");
+  if (row.windowLabel === "7d" && Number.isFinite(row.surplusPts))
+    details.push((row.surplusPts > 0 ? "+" : "") + row.surplusPts + " vs even pace");
+  const left = row.isRemaining === false ? 100 - row.pct : row.pct;
+  return { label: row.windowLabel + " " + Math.round(left) + "% left", hint: details.join(" · ") };
+}
+
 const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
 
 const EFFORT_LEVELS = Object.freeze({
@@ -137,8 +194,7 @@ function botIconPath(liveStatus, stage) {
   return "mods/orkest/bot-idle.svg";
 }
 
-function programInk(baseTheme, background) {
-  const rgb = [1, 3, 5].map((idx) => Number.parseInt(background.slice(idx, idx + 2), 16));
+function contrastInk(rgb) {
   const toLinear = (channel) => {
     const srgb = channel / 255;
     return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
@@ -146,7 +202,16 @@ function programInk(baseTheme, background) {
   const light = 0.2126 * toLinear(rgb[0]) + 0.7152 * toLinear(rgb[1]) + 0.0722 * toLinear(rgb[2]);
   const blackContrast = (light + 0.05) / 0.05;
   const whiteContrast = 1.05 / (light + 0.05);
-  const ink = blackContrast >= whiteContrast ? 0 : 255;
+  return blackContrast >= whiteContrast ? 0 : 255;
+}
+
+function channels(background) {
+  return [1, 3, 5].map((idx) => Number.parseInt(background.slice(idx, idx + 2), 16));
+}
+
+function programInk(baseTheme, background) {
+  const rgb = channels(background);
+  const ink = contrastInk(rgb);
   const mix = (weight) =>
     "#" +
     rgb
@@ -199,24 +264,74 @@ export default class OrkestPane extends View {
       .child(svg(`mods/pane/${iconName}.svg`).size(13));
   }
 
-  renderEffortBars(level, label, isFocused, t) {
-    if (!level) return div();
-    const heights = [4, 6, 8, 10];
-    const litColor = isFocused ? t.muted : t.dim;
-    return h_flex()
+  usageButton(paneId, reading, t) {
+    const label = reading?.label || "Usage";
+    return Button.new("ph-usage-" + paneId)
+      .tab_stop(true)
+      .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
+      .h(22)
+      .px(6)
+      .rounded(5)
+      .bg(t.background)
+      .cursor_pointer()
+      .text_size(SECONDARY)
+      .font_medium()
+      .text_color(reading?.warning ? t.blocked : t.foreground)
+      .accessibility_label("Open Usage" + (reading ? " · " + label + " · " + reading.hint : ""))
+      .tooltip([reading?.hint, "Open Usage"].filter(Boolean).join("\n"))
+      .hover((style) => style.bg(t.hover).text_color(t.foreground))
+      .focus((style) => style.border_2().border_color(t.accent))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        run("layout.select", { stack: "panel-body", child: "orkest" });
+        run("layout.show", { id: "panel" });
+        run("orkest.usage");
+      })
+      .child(div().max_w(162).truncate().child(label));
+  }
+
+  renderEffortBadge(level, label, background, t) {
+    if (!level) return div().text_size(SECONDARY).text_color(t.muted).child(label);
+    const isMax = label === "max";
+    const palette =
+      contrastInk(channels(background)) === 0
+        ? ["#00634d", "#154fa3", "#804200", "#a32648"]
+        : ["#6ae1bd", "#80beff", "#ffc366", "#ff8f9c"];
+    const ink = isMax ? "#211834" : palette[level - 1];
+    const bars = h_flex()
       .items_end()
       .gap(1.5)
       .h(11)
-      .when(Boolean(label), (el) => el.tooltip(`Effort: ${label}`))
       .children(
-        heights.map((barH, idx) =>
+        [4, 6, 8, 10].map((height, index) =>
           div()
             .w(2)
-            .h(barH)
+            .h(height)
             .rounded(1)
-            .bg(idx < level ? litColor : `${t.muted}28`),
+            .bg(index < level ? ink : `${ink}38`),
         ),
       );
+    return h_flex()
+      .relative()
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .h(20)
+      .gap(5)
+      .rounded(5)
+      .tooltip(`Effort: ${label}`)
+      .when(isMax, (el) =>
+        el
+          .w(58)
+          .child(image("mods/orkest-pane/max-sheen.svg").absolute().top(0).left(0).w(58).h(20)),
+      )
+      .when(!isMax, (el) => el.px(6).border_1().border_color(`${ink}55`).bg(`${ink}18`))
+      .child(bars)
+      .child(div().text_size(SECONDARY).font_semibold().text_color(ink).child(label));
   }
 
   appendZoomPill(container, paneId, paneInfo, allPanes, t) {
@@ -230,7 +345,7 @@ export default class OrkestPane extends View {
         .items_center()
         .rounded(5)
         .bg(`${t.accent}20`)
-        .text_size(10.5)
+        .text_size(SECONDARY)
         .font_medium()
         .text_color(t.accent)
         .cursor_pointer()
@@ -305,7 +420,7 @@ export default class OrkestPane extends View {
       .gap(8)
       .items_center()
       .when(!background, (el) => el.bg(t.background))
-      .text_size(12)
+      .text_size(SECONDARY)
       .on_hover((isHovered, cx) => {
         this.isHovered = isHovered;
         cx.notify();
@@ -415,7 +530,8 @@ export default class OrkestPane extends View {
         : "";
     const task = rawTask || cleanPaneTitle || goal || repo;
     const width = this.barWidth / (Number(settings().zoom) || 1);
-    const available = width - (this.isHovered ? 94 : 0) - (paneInfo.zoomed ? 88 : 0);
+    const available =
+      width - (this.isHovered ? 94 : 0) - (paneInfo.zoomed && width >= 350 ? 96 : 0);
     const model = planner && executor ? planner + " → " + executor : identity.modelShort;
     const effort = identity.effortLabel || rawEffort;
     const st = paneInfo.status;
@@ -425,6 +541,7 @@ export default class OrkestPane extends View {
     const botTint = paneInfo.focused ? sigColor : t.muted;
     const details = [
       fullAgentName,
+      state,
       rawRole,
       [model, effort].filter(Boolean).join(" · "),
       repo,
@@ -435,20 +552,28 @@ export default class OrkestPane extends View {
       .filter(Boolean)
       .join("\n");
     const links = taskLinks(rawTask, goal).slice(0, width >= 700 ? 2 : Number(width >= 360));
+    const harness = field("harness") || paneInfo.program?.key || sharedAgent?.harness || "";
+    const reading =
+      telemetry.byTerminal?.[paneInfo.terminal] ??
+      (telemetry.quotaFailed || (planner && executor)
+        ? null
+        : paneUsage(telemetry.fuelStrip, harness, model));
+    const isShowUsage = width >= 400;
     const showGoal = width >= 790 && goal && goal !== task && links.length === 0;
     const showStage =
       width >= 465 && stage && !["working", "complete", "done", "idle", "blocked"].includes(stage);
-    const progIcon = renderProgramIcon(paneInfo.program, 16, t.muted);
+    const progIcon = renderProgramIcon(paneInfo.program, 14, t.dim);
+    const headerBackground = paneInfo.focused ? t.raised : t.canvas;
 
     return v_flex()
       .id(`pane-head-${paneId}`)
       .size_full()
       .px(width < 420 ? 9 : 14)
       .justify_center()
-      .gap(3)
+      .gap(2)
       .border_l_4()
       .border_color(paneInfo.focused ? sigColor : t.border)
-      .bg(paneInfo.focused ? t.raised : t.canvas)
+      .bg(headerBackground)
       .on_size_change(({ width }, cx) => {
         if (Math.abs(width - this.barWidth) < 4) return;
         this.barWidth = width;
@@ -490,11 +615,11 @@ export default class OrkestPane extends View {
                 });
                 cx.notify();
               })
-              .child(svg(botIconPath(st, stage)).size(17).flex_none().text_color(botTint))
+              .child(svg(botIconPath(st, stage)).size(16).flex_none().text_color(botTint))
               .child(
                 div()
                   .font_semibold()
-                  .text_size(16)
+                  .text_size(PRIMARY)
                   .text_color(paneInfo.focused ? t.foreground : t.muted)
                   .max_w(Math.min(168, Math.max(48, available * 0.29)))
                   .truncate()
@@ -502,10 +627,23 @@ export default class OrkestPane extends View {
               ),
           )
 
-          .when(available >= 720 && Boolean(rawRole), (el) =>
-            el.child(div().text_size(12).text_color(t.muted).max_w(95).truncate().child(rawRole)),
+          .when(available >= 620 && Boolean(rawRole), (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .text_size(SECONDARY)
+                .text_color(t.muted)
+                .max_w(105)
+                .px(5)
+                .rounded(4)
+                .border_1()
+                .border_color(t.border)
+                .truncate()
+                .tooltip(rawRole)
+                .child(rawRole),
+            ),
           )
-          .when(available >= 320 && Boolean(model || progIcon), (el) =>
+          .when(available >= 300 && Boolean(model || progIcon || effort), (el) =>
             el.child(
               h_flex()
                 .min_w(0)
@@ -520,45 +658,53 @@ export default class OrkestPane extends View {
                       .truncate()
                       .max_w(available * 0.34)
                       .font_medium()
-                      .text_size(13)
+                      .text_size(SECONDARY)
                       .text_color(t.dim)
                       .child(model),
                   ),
                 )
-                .when(available >= 440 && Boolean(effort), (inner) =>
-                  inner
-                    .child(this.renderEffortBars(identity.effortLevel, effort, paneInfo.focused, t))
-                    .child(div().text_size(13).text_color(t.muted).child(effort)),
+                .when(available >= 390 && Boolean(effort), (inner) =>
+                  inner.child(
+                    this.renderEffortBadge(identity.effortLevel, effort, headerBackground, t),
+                  ),
                 ),
             ),
           )
-          .when(available >= 530 && Boolean(repo), (el) =>
+          .child(div().flex_1())
+          .when(available >= 530 && Boolean(repo) && task !== repo, (el) =>
             el.child(
-              div()
-                .flex_1()
+              h_flex()
                 .min_w(0)
-                .truncate()
-                .text_size(13)
+                .items_center()
+                .gap(4)
                 .text_color(t.dim)
                 .tooltip(paneInfo.cwd)
-                .child("·  " + repo),
+                .child(svg("mods/workspace-chrome/folder.svg").size(13).flex_none())
+                .child(
+                  div()
+                    .min_w(0)
+                    .max_w(available * 0.19)
+                    .truncate()
+                    .text_size(SECONDARY)
+                    .child(repo),
+                ),
             ),
           )
-          .when(available < 530 || !repo, (el) => el.child(div().flex_1()))
           .when(paneInfo.zoomed && width >= 350, (el) =>
             this.appendZoomPill(el, paneId, paneInfo, allPanes, t),
           )
-          .when(available >= 205, (el) =>
+          .when(available >= 135, (el) =>
             el.child(
               h_flex()
                 .flex_none()
                 .gap(6)
                 .items_center()
-                .text_size(14)
+                .text_size(SECONDARY)
                 .font_semibold()
                 .text_color(stateColor)
                 .child(div().size(7).rounded_full().bg(stateColor))
-                .child(state),
+                .tooltip(state)
+                .when(available >= 205, (line) => line.child(state)),
             ),
           )
           .when(this.isHovered, (el) => this.appendHoverControls(el, paneId, paneInfo, t)),
@@ -573,10 +719,12 @@ export default class OrkestPane extends View {
             el.child(
               div()
                 .flex_none()
-                .text_size(12)
+                .text_size(SECONDARY)
                 .font_semibold()
                 .text_color(t.accent)
-                .child(stage.toUpperCase()),
+                .max_w(width * 0.2)
+                .truncate()
+                .child(stage[0].toUpperCase() + stage.slice(1)),
             ),
           )
           .when(Boolean(showGoal), (el) =>
@@ -586,21 +734,21 @@ export default class OrkestPane extends View {
                   .min_w(0)
                   .max_w(width * 0.25)
                   .truncate()
-                  .text_size(14)
+                  .text_size(SECONDARY)
                   .text_color(t.muted)
                   .child(goal),
               )
-              .child(div().text_color(t.dim).child("›")),
+              .child(div().text_size(SECONDARY).text_color(t.dim).child("›")),
           )
           .child(
             div()
               .min_w(0)
               .flex_1()
               .truncate()
-              .text_size(15)
-              .font_semibold()
+              .text_size(PRIMARY)
+              .font_medium()
               .text_color(t.foreground)
-              .child(task),
+              .child(taskCaption(task, links)),
           )
           .children(
             links.map(({ url, label }) =>
@@ -609,12 +757,12 @@ export default class OrkestPane extends View {
                 .flex_none()
                 .flex()
                 .items_center()
-                .h(23)
+                .h(22)
                 .max_w(125)
                 .px(6)
                 .rounded(5)
                 .bg(t.background)
-                .text_size(12.5)
+                .text_size(SECONDARY)
                 .font_semibold()
                 .text_color(t.working)
                 .cursor_pointer()
@@ -633,7 +781,8 @@ export default class OrkestPane extends View {
                     .child(label + " ↗"),
                 ),
             ),
-          ),
+          )
+          .when(isShowUsage, (line) => line.child(this.usageButton(paneId, reading, t))),
       );
   }
 }
