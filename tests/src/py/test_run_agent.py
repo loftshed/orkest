@@ -27,6 +27,8 @@ FIXTURES = Path(__file__).parent / "fixtures"
 # Runner tests must never query real subscription accounts through monitor; test_quota.py sets
 # its own fake per test.
 os.environ["MONITOR_BIN"] = str(Path(__file__).parent / "no-monitor")
+# Running this module directly from a live desktop must not mirror synthetic workers.
+os.environ["ORKEST_HC_MIRROR"] = "0"
 # Routes and families come from the bundled defaults only, never the developer's own config.
 _CONFIG_DIR = tempfile.mkdtemp()
 atexit.register(shutil.rmtree, _CONFIG_DIR, True)

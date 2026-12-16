@@ -1456,7 +1456,7 @@ function summarizeTaskState(state, { sideId, handle = null }) {
       ? entry.runId === wantedRunId && (!handle?.requestId || entry.requestId === wantedRequestId)
       : entry.requestId === wantedRequestId,
   );
-  if (runs.length && !matchedRun) return { mismatch: true };
+  if (runs.length > 0 && !matchedRun) return { mismatch: true };
   let resultStatus = null;
   if (matchedRun?.resultPath) {
     try {

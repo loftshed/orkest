@@ -1568,8 +1568,7 @@ function summarizeRoom(room, { peers, inbox, projectWorktree, getProcessStarted 
   const sessions = roomSessions(room);
   for (const message of inbox) {
     const isRoomMessage = sessions.has(message.from?.session);
-    if (message.linkedDesk) continue;
-    if (!isRoomMessage) continue;
+    if (message.linkedDesk || !isRoomMessage) continue;
     message.claimed = true;
     attention.push({
       kind: messageKind(message.text),
