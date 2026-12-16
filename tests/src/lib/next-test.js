@@ -1009,3 +1009,28 @@ describe("ork next --strategy", () => {
     expect(readFileSync(callLog, "utf8")).toBe(calls);
   });
 });
+
+describe("ork next task selector handling", () => {
+  it("refuses an ignored --task-dir before discovery, locks or mutations", async () => {
+    const rootDir = await makeTempDir("ork-next-task-dir-");
+    const repoRoot = path.join(rootDir, "repo");
+    await mkdir(repoRoot, { recursive: true });
+    const env = { ORCHESTRATE_HOME: path.join(rootDir, "cache") };
+    let discovered = 0;
+    for (const mode of ["step", "status", "plan", "settle", "loop", "run"]) {
+      await expect(
+        nextCommand([mode, "--task-dir", path.join(rootDir, "other-task"), "--json"], {
+          cwd: repoRoot,
+          env,
+          discoverWorktreesFn: async () => {
+            discovered += 1;
+            return [];
+          },
+          stdout: { columns: 120, isTTY: false, write() {} },
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+    }
+    expect(discovered).toBe(0);
+    expect(existsSync(env.ORCHESTRATE_HOME)).toBe(false);
+  });
+});

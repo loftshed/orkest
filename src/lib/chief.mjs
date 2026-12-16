@@ -52,6 +52,7 @@ import {
   processStarted,
   readRawRoom,
   updateRawRoom,
+  withRoomLock,
 } from "./horde-room.mjs";
 /**
  * Ork Chief: the machine-wide Master Orchestrator desk.
@@ -301,13 +302,13 @@ function findPeerForSession(peers, session, predicate = null) {
   return fallback;
 }
 
-export function readPeers(root = mailboxRoot(), { now = Date.now() } = {}) {
+function forEachCanonicalPeer(root, visit) {
   const stored = mailboxFileMap(root, "peer");
   let entries;
   try {
     entries = stored ? stored.keys().toArray() : readdirSync(path.join(root, "peers"));
   } catch {
-    return [];
+    return;
   }
   const host = hostname();
   const bySession = new Map();
@@ -328,14 +329,31 @@ export function readPeers(root = mailboxRoot(), { now = Date.now() } = {}) {
     const isCanonical = key !== null && entry === `${key}.json`;
     const existing = bySession.get(peer.session);
     if (existing && (!isCanonical || existing.isCanonical)) continue;
+    bySession.set(peer.session, { peer, isCanonical });
+  }
+  for (const { peer, isCanonical } of bySession.values()) visit(peer, isCanonical);
+}
+
+export function readPeers(root = mailboxRoot(), { now = Date.now() } = {}) {
+  const peers = [];
+  forEachCanonicalPeer(root, (peer, isCanonical) => {
     const record = { ...peer, live: isPeerLive(peer, now) };
     if (isCanonical) canonicalPeerRecords.add(record);
-    bySession.set(peer.session, { record, isCanonical });
-  }
-  return bySession
-    .values()
-    .map((item) => item.record)
-    .toArray();
+    peers.push(record);
+  });
+  return peers;
+}
+
+export function readPeerAccounts(root = mailboxRoot()) {
+  const accounts = [];
+  forEachCanonicalPeer(root, (peer) => {
+    accounts.push({
+      session: peer.session,
+      accountHome:
+        typeof peer.accountHome === "string" && peer.accountHome.trim() ? peer.accountHome : null,
+    });
+  });
+  return accounts;
 }
 
 function isRunPeer(peer) {
@@ -1010,46 +1028,202 @@ function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const INCOMPLETE_LOCK_STALE_MS = 5000;
+
+// Keep the lock record a bare PID line so older readers using Number(content) still see a live
+// holder. Token and process birth live beside it in a sidecar that older readers ignore.
+function lockMetaPath(lockFile) {
+  return `${lockFile}.meta`;
+}
+
+function parseLockOwner(raw) {
+  const text = raw.trim();
+  if (!text) return null;
+  try {
+    const value = JSON.parse(text);
+    if (
+      isPlainObject(value) &&
+      Number.isSafeInteger(value.pid) &&
+      value.pid > 0 &&
+      (value.token === undefined || typeof value.token === "string")
+    ) {
+      return {
+        pid: value.pid,
+        token: typeof value.token === "string" && value.token ? value.token : null,
+        pidBirth: typeof value.pidBirth === "string" && value.pidBirth ? value.pidBirth : null,
+        pidOnly: false,
+      };
+    }
+  } catch {
+    // Legacy holder records are a bare PID; anything else is incomplete.
+  }
+  if (/^\d+$/u.test(text)) {
+    const pid = Number(text);
+    if (Number.isSafeInteger(pid) && pid > 0)
+      return { pid, token: null, pidBirth: null, pidOnly: true };
+  }
+  return null;
+}
+
+function readLockMeta(lockFile) {
+  try {
+    const value = JSON.parse(readFileSync(lockMetaPath(lockFile), "utf8"));
+    if (
+      isPlainObject(value) &&
+      Number.isSafeInteger(value.pid) &&
+      value.pid > 0 &&
+      typeof value.token === "string" &&
+      value.token
+    ) {
+      return {
+        pid: value.pid,
+        token: value.token,
+        pidBirth: typeof value.pidBirth === "string" && value.pidBirth ? value.pidBirth : null,
+      };
+    }
+  } catch {
+    // Missing or incomplete metadata falls back to the lock record itself.
+  }
+  return null;
+}
+
+function readLockOwner(lockFile, raw) {
+  const owner = parseLockOwner(raw);
+  if (!owner?.pidOnly) return owner;
+  const meta = readLockMeta(lockFile);
+  if (!meta || meta.pid !== owner.pid) return owner;
+  return { ...owner, token: meta.token, pidBirth: meta.pidBirth };
+}
+
+function isStaleLock(lockFile, raw, owner = readLockOwner(lockFile, raw)) {
+  if (owner) {
+    if (pidAlive(owner.pid) !== true) return true;
+    if (owner.pidBirth) {
+      const birth = processStarted(owner.pid);
+      if (birth && birth !== owner.pidBirth) return true;
+    }
+    return false;
+  }
+  try {
+    return Date.now() - statSync(lockFile).mtimeMs > INCOMPLETE_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+function readLockText(lockFile) {
+  try {
+    return readFileSync(lockFile, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function removeLockMeta(lockFile) {
+  try {
+    unlinkSync(lockMetaPath(lockFile));
+  } catch {
+    // Another owner already removed it or never wrote one.
+  }
+}
+
+function acquireLock(lockFile, record) {
+  const raw = readLockText(lockFile);
+  if (raw === null) {
+    removeLockMeta(lockFile);
+  } else {
+    if (!isStaleLock(lockFile, raw)) return { acquired: false };
+    try {
+      unlinkSync(lockFile);
+    } catch (error) {
+      if (error.code !== "ENOENT") return { acquired: false, error };
+    }
+    removeLockMeta(lockFile);
+  }
+  let fd;
+  try {
+    fd = openSync(
+      lockFile,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
+      0o600,
+    );
+  } catch (error) {
+    if (error.code === "EEXIST") return { acquired: false };
+    throw error;
+  }
+  try {
+    writeSync(fd, `${record.pid}\n`);
+  } catch (error) {
+    closeSync(fd);
+    try {
+      unlinkSync(lockFile);
+    } catch {
+      // Nothing to remove.
+    }
+    removeLockMeta(lockFile);
+    throw error;
+  }
+  closeSync(fd);
+  try {
+    writeFileSync(lockMetaPath(lockFile), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  } catch (error) {
+    try {
+      unlinkSync(lockFile);
+    } catch {
+      // Nothing to remove.
+    }
+    removeLockMeta(lockFile);
+    throw error;
+  }
+  return { acquired: true };
+}
+
+function releaseOwnedLock(lockFile, token) {
+  const raw = readLockText(lockFile);
+  if (raw === null) {
+    if (readLockMeta(lockFile)?.token === token) removeLockMeta(lockFile);
+    return;
+  }
+  if (readLockOwner(lockFile, raw)?.token !== token) return;
+  try {
+    unlinkSync(lockFile);
+  } catch {
+    // Another owner already removed it.
+    return;
+  }
+  removeLockMeta(lockFile);
+}
+
 /**
- * Exclusive lock file (O_EXCL, no-follow). A holder whose process is dead is broken; a live one
- * is waited for up to `timeoutMs`. The lock is released even when `fn` throws.
+ * Exclusive lock file (O_EXCL, no-follow). A holder whose process is dead, or whose PID birth
+ * contradicts its record, is broken; a live or unidentified holder is waited for up to `timeoutMs`.
+ * Stale removal, acquisition and release share one short cross-process critical section, but the
+ * section never spans `fn`. Release only removes our own acquisition, never a competing owner's.
  */
-async function withExclusiveLock(lockFile, fn, { timeoutMs = 15_000 } = {}) {
+export async function withExclusiveLock(lockFile, fn, { timeoutMs = 15_000 } = {}) {
   mkdirSync(path.dirname(lockFile), { recursive: true, mode: 0o700 });
+  const token = randomUUID();
+  const pidBirth = processStarted(process.pid) || null;
+  const record = { pid: process.pid, pidBirth, token };
   const started = Date.now();
   for (;;) {
-    try {
-      const fd = openSync(
-        lockFile,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-        0o600,
-      );
-      writeSync(fd, `${process.pid}\n`);
-      closeSync(fd);
-      break;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      const holder = Number(readFileSync(lockFile, "utf8"));
-      if (pidAlive(holder) !== true) {
-        try {
-          unlinkSync(lockFile);
-        } catch {
-          // Another process broke it first.
-        }
-        continue;
-      }
-      if (Date.now() - started > timeoutMs)
-        throw new Error(`Timed out waiting for ${lockFile}`, { cause: error });
-      await sleepMs(10 + Math.floor(Math.random() * 20));
+    const outcome = await withRoomLock(lockFile, () => acquireLock(lockFile, record));
+    if (outcome.acquired) break;
+    if (Date.now() - started > timeoutMs) {
+      const error = new Error(`Timed out waiting for ${lockFile}`, {
+        cause: outcome.error || new Error("Lock is still held"),
+      });
+      throw error;
     }
+    await sleepMs(10 + Math.floor(Math.random() * 20));
   }
   try {
     return await fn();
   } finally {
     try {
-      unlinkSync(lockFile);
+      await withRoomLock(lockFile, () => releaseOwnedLock(lockFile, token));
     } catch {
-      // Already removed.
+      // Never mask the caller's outcome if the guard itself is unavailable.
     }
   }
 }
@@ -1230,7 +1404,14 @@ function messageKind(text) {
   return "unread";
 }
 
-function coordinatorOf(room, peers) {
+function pidMatchesBirth(pid, pidBirth, getProcessStarted = processStarted) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pidAlive(pid) !== true) return false;
+  if (!pidBirth) return true;
+  const birth = getProcessStarted(pid);
+  return Boolean(birth) && birth === pidBirth;
+}
+
+function coordinatorOf(room, peers, { getProcessStarted = processStarted } = {}) {
   const conductor = room.conductor || {};
   const owners = new Set(roomOwnerSessions(room));
   if (room.chief?.mission?.session) owners.add(room.chief.mission.session);
@@ -1238,12 +1419,18 @@ function coordinatorOf(room, peers) {
     peers.find((candidate) => candidate.live && owners.has(candidate.session)) ||
     peers.find((candidate) => owners.has(candidate.session)) ||
     null;
-  const launchPid = room.chief?.launch?.pid;
-  const pid = peer?.pid ?? conductor.pid ?? launchPid ?? null;
+  const launch = room.chief?.launch || {};
+  const launchPid = launch.pid;
+  const conductorPid = conductor.pid;
+  const pid = peer?.pid ?? conductorPid ?? launchPid ?? null;
   let isLive = Boolean(peer?.live);
-  if (!isLive && Number.isSafeInteger(launchPid)) isLive = pidAlive(launchPid) === true;
-  if (!isLive && !peer && Number.isSafeInteger(conductor.pid))
-    isLive = pidAlive(conductor.pid) === true;
+  if (!isLive && Number.isSafeInteger(launchPid))
+    isLive = pidMatchesBirth(launchPid, launch.pidBirth, getProcessStarted);
+  if (!isLive && !peer && Number.isSafeInteger(conductorPid)) {
+    const conductorBirth =
+      conductor.pidBirth || (conductorPid === launchPid ? launch.pidBirth : null);
+    isLive = pidMatchesBirth(conductorPid, conductorBirth, getProcessStarted);
+  }
   const session =
     peer?.session ||
     conductor.session?.id ||
@@ -1342,7 +1529,7 @@ function createWorktreeProjector({
   };
 }
 
-function summarizeRoom(room, { peers, inbox, projectWorktree }) {
+function summarizeRoom(room, { peers, inbox, projectWorktree, getProcessStarted }) {
   const counts = { working: 0, blocked: 0, done: 0, idle: 0, total: 0 };
   const attention = [];
   const members = room.agents || [];
@@ -1369,7 +1556,7 @@ function summarizeRoom(room, { peers, inbox, projectWorktree }) {
         });
     }
   }
-  const coordinator = coordinatorOf(room, peers);
+  const coordinator = coordinatorOf(room, peers, { getProcessStarted });
   const conductorStage = room.conductor?.progress?.stage;
   if (AWAITING_STATES.has(conductorStage) || AWAITING_STATES.has(room.conductor?.status))
     attention.push({
@@ -1380,7 +1567,8 @@ function summarizeRoom(room, { peers, inbox, projectWorktree }) {
     });
   const sessions = roomSessions(room);
   for (const message of inbox) {
-    if (!sessions.has(message.from?.session)) continue;
+    const isRoomMessage = sessions.has(message.from?.session);
+    if (message.linkedDesk || !isRoomMessage) continue;
     message.claimed = true;
     attention.push({
       kind: messageKind(message.text),
@@ -1460,8 +1648,12 @@ function isActiveRoom(summary, room, now) {
 }
 
 /** A detached mission whose coordinator is gone reads its exit evidence; the room itself is untouched. */
-function projectDetachedExit(room, { root, now, peers }) {
-  if (room.chief?.launch?.mode !== "detached" || coordinatorOf(room, peers).live) return room;
+function projectDetachedExit(room, { root, now, peers, getProcessStarted }) {
+  if (
+    room.chief?.launch?.mode !== "detached" ||
+    coordinatorOf(room, peers, { getProcessStarted }).live
+  )
+    return room;
   const exit = readMissionExit(room, { root, now });
   if (!exit.state) return room;
   const copy = structuredClone(room);
@@ -1501,11 +1693,14 @@ export async function chiefStatus({
   peers: providedPeers,
   readPorts,
   readPr,
+  getProcessStarted,
 } = {}) {
   const peers = providedPeers || readPeers(root, { now });
   const chief = readChiefBinding({ root, now, includeStale: true, peers });
   const projectWorktree = createWorktreeProjector({ env, readPorts, readPr });
   const host = hostname();
+  const deskItems = listDesk(root);
+  const linkedDesk = deskLinkIndex(deskItems);
   let rawRooms = [];
   let roomsError;
   try {
@@ -1516,14 +1711,20 @@ export async function chiefStatus({
     roomsError = error.message;
   }
   const inbox = chief?.live ? readInbox(root, chief.session) : [];
+  for (const message of inbox) message.linkedDesk = Boolean(linkedDesk(message));
   const rooms = [];
   const boundSessions = new Set();
   const roomMatchers = [];
   for (const original of rawRooms) {
     if (isClosedRoom(original)) continue;
     // Observational projection: a dead detached coordinator reads its own artifacts, never writes.
-    const room = projectDetachedExit(original, { root, now, peers });
-    const summary = summarizeRoom(room, { peers, inbox, projectWorktree });
+    const room = projectDetachedExit(original, { root, now, peers, getProcessStarted });
+    const summary = summarizeRoom(room, {
+      peers,
+      inbox,
+      projectWorktree,
+      getProcessStarted,
+    });
     if (!all && !isActiveRoom(summary, room, now)) continue;
     for (const session of roomSessions(room)) boundSessions.add(session);
     rooms.push(summary);
@@ -1566,7 +1767,7 @@ export async function chiefStatus({
     standalone.push(standaloneOf(peer));
   }
   const unattributed = inbox
-    .filter((message) => !message.claimed)
+    .filter((message) => !message.claimed && !message.linkedDesk)
     .map((message) => ({
       id: message.id,
       kind: messageKind(message.text),
@@ -1574,7 +1775,7 @@ export async function chiefStatus({
       text: oneLine(message.text.replace(/^\[chief:\w+\]\s*/u, "")),
       at: message.sentAt || null,
     }));
-  const desk = listDesk(root).map((item) =>
+  const desk = deskItems.map((item) =>
     Object.fromEntries(Object.entries(item).filter(([key]) => key !== "file")),
   );
   rooms.sort(
@@ -1615,7 +1816,14 @@ export async function chiefStatus({
       session: chief?.live ? chief.session : null,
       revision: chief?.live && chief.revision != null ? String(chief.revision) : null,
       deskIds: desk.map((item) => item.id),
-      inboxIds: unattributed.map((item) => item.id).filter(Boolean),
+      inboxIds: [
+        ...new Set([
+          ...unattributed.map((item) => item.id).filter(Boolean),
+          ...inbox
+            .filter((message) => message.linkedDesk && typeof message.id === "string")
+            .map((message) => message.id),
+        ]),
+      ],
     },
     accounts: [],
   };
@@ -2589,11 +2797,25 @@ function attributeMessage(message, index) {
   return (typeof session === "string" && index.bySession.get(session)) || null;
 }
 
+/** Matches a mailbox copy to its desk report by either side of the stable report link. */
+function deskLinkIndex(desk) {
+  const byId = new Map();
+  const byMailboxId = new Map();
+  for (const item of desk) {
+    if (typeof item.id === "string" && item.id) byId.set(item.id, item);
+    if (typeof item.mailboxId === "string" && item.mailboxId) byMailboxId.set(item.mailboxId, item);
+  }
+  return (message) =>
+    (typeof message.clientId === "string" && byId.get(message.clientId)) ||
+    (typeof message.id === "string" && byMailboxId.get(message.id)) ||
+    null;
+}
+
 /** Builds the complete digest from every unread Chief message and every desk item. Read-only. */
 function buildDigest({ root, rooms, chief }) {
   const index = openRoomIndex(rooms);
   const desk = listDesk(root);
-  const deskById = new Map(desk.map((item) => [item.id, item]));
+  const linkedDesk = deskLinkIndex(desk);
   const groups = new Map();
   const groupFor = (roomId) => {
     const key = roomId ?? "";
@@ -2616,9 +2838,7 @@ function buildDigest({ root, rooms, chief }) {
   const mail = chief?.live ? readUnreadInbox(root, chief.session) : [];
   for (const message of mail) {
     // A mailbox copy of a desk report shares its stable report ID, so the digest shows it once.
-    const linked =
-      (typeof message.clientId === "string" && deskById.get(message.clientId)) ||
-      desk.find((item) => item.mailboxId === message.id);
+    const linked = linkedDesk(message);
     if (linked) {
       const group = groupFor(linked.roomId);
       group.inboxIds.push(message.id);
@@ -2756,7 +2976,8 @@ export async function chiefDesk({
       code: "snapshot_invalid",
     });
   }
-  const currentDesk = new Set(listDesk(root).map((item) => item.id));
+  const reports = listDesk(root);
+  const currentDesk = new Set(reports.map((item) => item.id));
   if (deskIds.some((id) => !(typeof id === "string" && currentDesk.has(id))))
     throw Object.assign(
       new Error("A desk item in this view is no longer queued; refresh and retry"),
@@ -2772,9 +2993,11 @@ export async function chiefDesk({
       rooms = [];
     }
     const index = openRoomIndex(rooms);
+    const selected = new Set(deskIds);
+    const linked = deskLinkIndex(reports.filter((item) => selected.has(item.id)));
     const unattributed = new Set(
       readUnreadInbox(root, chief.session)
-        .filter((message) => !attributeMessage(message, index))
+        .filter((message) => linked(message) || !attributeMessage(message, index))
         .map((message) => message.id),
     );
     if (inboxIds.some((id) => !unattributed.has(id)))

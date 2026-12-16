@@ -65,7 +65,11 @@ ork hall --help                 (manage swarm rooms, members, leads, roles, and 
 ork next [step|status|settle|loop] [--room <id>] [--approve <slug>] [--dry-run] [--json]
 ork foundry [status|run|groom] [--dry-run] [--json]
 ork smelter [status|run] [--dry-run] [--json]
-ork side [run|status] [--prompt <text>] [--issue <n>] [--dry-run] [--json]
+ork side [run|status] [--prompt <text>] [--dry-run] [--json]
+ork advisor --help             (ask a specialist or return to the lead)
+ork evidence --help            (compare exact models and local outcomes)
+ork evaluate --help            (compare saved benchmark results offline)
+ork work-store --help          (inspect or migrate the interactive board)
 ork chief [status|bind|send|spawn|desk|view] [--json]   (machine-wide Chief desk; ork chief --help)
 ork account [add|list|tag|remove|sync] [--json]   (universal accounts and profile federation; ork account --help)
 ork cleanup [status|run] [--dry-run] [--json]
@@ -89,7 +93,7 @@ ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
 ork api routes|call|usage [--help]   (explicit direct APIs and usage reports)
 ork routes [--archetype <name>] [--json] [--width 120]
 ork balance set <openai|gemini> <currency> <amount>
-ork quota [--details|--line [--width N]|--json [--openai-since ISO] [--gemini-since ISO]] [--refresh]
+ork quota [--details|--line [--width N]|--json [--no-spending|--spending-only] [--openai-since ISO] [--gemini-since ISO]] [--refresh]
 ork telemetry [--runs-dir <directory>] [--json] [--width 120]
 
 Interactive Horde opens a coordinator conversation alongside its swarm tree (default: Codex).
@@ -373,6 +377,8 @@ async function summaryCommand(argv, stdout) {
     command === "quota"
       ? {
           ...common,
+          "no-spending": { type: "boolean" },
+          "spending-only": { type: "boolean" },
           "pane-cache": { type: "boolean" },
           "openai-since": { type: "string" },
           "gemini-since": { type: "string" },
@@ -408,14 +414,30 @@ async function summaryCommand(argv, stdout) {
         throw new Error("Spending windows require --json and an ISO timestamp");
       }
     }
+    const spendingOnly = values["spending-only"];
+    const skipSpending = values["no-spending"];
+    if (
+      (spendingOnly || skipSpending) &&
+      (!values.json || values["pane-cache"] || (spendingOnly && skipSpending))
+    )
+      throw new Error("Choose one spending mode with --json, without --pane-cache");
+    if (skipSpending && (since.openai || since.gemini))
+      throw new Error("Spending windows cannot be combined with --no-spending");
     const config = loadConfig();
+    if (spendingOnly) {
+      const apiSpendingRows = config.apiSpending
+        ? await apiSpending(config.apiSpending, { since })
+        : [];
+      stdout.write(JSON.stringify({ apiSpending: apiSpendingRows }) + "\n");
+      return apiSpendingRows;
+    }
     if (values["pane-cache"]) {
       if (!values.json || values.refresh)
         throw new Error("--pane-cache requires --json without --refresh");
       const accounts = paneAccounts(config);
-      const { readPeers } = await import("../lib/chief.mjs");
-      const sessions = {};
-      for (const peer of readPeers()) {
+      const { readPeerAccounts } = await import("../lib/chief.mjs");
+      const sessions = Object.create(null);
+      for (const peer of readPeerAccounts()) {
         if (!peer.accountHome) continue;
         const matches = accounts.filter((a) => a.accountHome === peer.accountHome);
         sessions[peer.session] = matches.length === 1 ? matches[0].id : null;
@@ -450,7 +472,7 @@ async function summaryCommand(argv, stdout) {
     let output;
     if (values.json) {
       const snapshot = jsonView(accounts);
-      if (config.apiSpending)
+      if (!skipSpending && config.apiSpending)
         snapshot.apiSpending = await apiSpending(config.apiSpending, { since });
       output = JSON.stringify(snapshot, null, 2);
     } else if (values.line) output = renderLine(accounts, Date.now(), { width: lineWidth });
@@ -711,6 +733,22 @@ export async function main(
   argv = process.argv.slice(2),
   { stdout = process.stdout, runTerminal = terminalCommand, runFast = fastHerdrStatus } = {},
 ) {
+  if (argv[0] === "advisor") {
+    process.exitCode = await runTerminal("advisor.py", argv.slice(1));
+    return;
+  }
+  if (argv[0] === "evidence") {
+    const { routeEvidenceCommand } = await import("../lib/route-evidence.mjs");
+    return routeEvidenceCommand(argv.slice(1), { stdout });
+  }
+  if (argv[0] === "evaluate") {
+    const { evaluateCommand } = await import("../lib/evaluate.mjs");
+    return evaluateCommand(argv.slice(1), { stdout });
+  }
+  if (argv[0] === "work-store") {
+    const { workStoreCommand } = await import("./work-store.mjs");
+    return workStoreCommand(argv.slice(1), { stdout });
+  }
   if (argv[0] === "balance") {
     const { BALANCE_USAGE, setWalletBalance } = await import("../lib/monitor/wallet.mjs");
     if (argv[1] === "--help" || argv[1] === "-h") {

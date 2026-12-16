@@ -176,7 +176,15 @@ class AntigravityWakeTests(unittest.TestCase):
         project.mkdir()
         hooks.mkdir()
         program = self.base.parent / "agy"
-        shutil.copyfile(shutil.which("sleep") or "/bin/sleep", program)
+        if sys.platform == "darwin":
+            # macOS can kill relocated platform executables before lsof can observe their cwd.
+            subprocess.run(
+                ["cc", "-x", "c", "-", "-o", str(program)],
+                input=b"#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n",
+                check=True,
+            )
+        else:
+            shutil.copyfile(shutil.which("sleep") or "/bin/sleep", program)
         program.chmod(0o700)
         process = subprocess.Popen([str(program), "30"], cwd=project)
         try:

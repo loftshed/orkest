@@ -3905,7 +3905,9 @@ describe("Chief TUI actions and notifications", () => {
       tui.type("x");
       tui.type("x");
       await vi.waitFor(() =>
-        expect(tui.text()).toContain("Could not close repo: Room still has running workers"),
+        expect(tui.text()).toContain(
+          "Could not stop tracking repo: Room still has running workers",
+        ),
       );
       expect(close).toHaveBeenCalledTimes(1);
       expect(close).toHaveBeenCalledWith({
@@ -3941,10 +3943,14 @@ describe("Chief TUI actions and notifications", () => {
       await vi.waitFor(() => expect(tui.text()).toContain("repo"));
       tui.type("x");
       tui.type("x");
-      await vi.waitFor(() => expect(tui.text()).toContain("Closed repo"));
+      await vi.waitFor(() => expect(tui.text()).toContain("Stopped tracking repo"));
+      expect(tui.text()).not.toContain("Closed repo");
+      expect(tui.text()).not.toContain("stopped tracking");
       tui.type("x");
       tui.type("x");
-      await vi.waitFor(() => expect(tui.text()).toContain("repo was already closed"));
+      await vi.waitFor(() => expect(tui.text()).toContain("already stopped"));
+      expect(tui.text()).toContain("Stopped tracking repo");
+      expect(tui.text()).not.toContain("was already closed");
       expect(close).toHaveBeenCalledTimes(2);
     } finally {
       await tui.stop();

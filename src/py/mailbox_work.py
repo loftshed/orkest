@@ -7,6 +7,7 @@ recovery decision.
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import peer_mailbox as mailbox
+import work_store
 
 SCHEMA = "orchestrate.workboard.v1"
 MAX_ITEMS = 1024
@@ -87,6 +89,39 @@ def _project(me: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+_REQUIRED_FIELDS = {
+    "id",
+    "project",
+    "creator",
+    "integrator",
+    "owner",
+    "revision",
+    "state",
+    "dependencies",
+    "title",
+    "scope",
+    "acceptance",
+    "createdAt",
+    "updatedAt",
+    "key",
+    "fingerprint",
+}
+
+
+def _validated_items(items: Any) -> dict[str, Any]:
+    if (
+        not isinstance(items, list)
+        or len(items) > MAX_ITEMS
+        or any(
+            not isinstance(i, dict) or not _REQUIRED_FIELDS.issubset(i) or not isinstance(i["id"], str) or not i["id"]
+            for i in items
+        )
+        or len({i["id"] for i in items}) != len(items)
+    ):
+        raise mailbox.MailboxError("workboard records are invalid; inspect storage before retrying")
+    return {"schema": SCHEMA, "items": items}
+
+
 def _read(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"schema": SCHEMA, "items": []}
@@ -95,31 +130,64 @@ def _read(path: Path) -> dict[str, Any]:
     board = mailbox.load(path)
     if not board or board.get("schema") != SCHEMA or not isinstance(board.get("items"), list):
         raise mailbox.MailboxError("workboard is unreadable; inspect storage before retrying")
-    items = board["items"]
-    required = {
-        "id",
-        "project",
-        "creator",
-        "integrator",
-        "owner",
-        "revision",
-        "state",
-        "dependencies",
-        "title",
-        "scope",
-        "acceptance",
-        "createdAt",
-        "updatedAt",
-        "key",
-        "fingerprint",
-    }
-    if (
-        len(items) > MAX_ITEMS
-        or any(not isinstance(i, dict) or not required <= i.keys() for i in items)
-        or len({i["id"] for i in items}) != len(items)
-    ):
-        raise mailbox.MailboxError("workboard records are invalid; inspect storage before retrying")
-    return board
+    return _validated_items(board["items"])
+
+
+def _is_active(base: Path) -> bool:
+    try:
+        return work_store.active(base)
+    except work_store.WorkStoreUnavailable as error:
+        raise mailbox.MailboxError(str(error)) from error
+
+
+def _read_active(base: Path) -> dict[str, Any]:
+    try:
+        items = work_store.list_items(base)
+    except work_store.WorkStoreUnavailable as error:
+        raise mailbox.MailboxError(str(error)) from error
+    return _validated_items(items)
+
+
+def _changes_from(
+    before: dict[str, dict[str, Any]],
+    items: list[dict[str, Any]],
+    action: str,
+    *,
+    event: bool | Callable[[dict[str, Any], dict[str, Any]], bool] = True,
+) -> list[dict[str, Any]]:
+    changes: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        identifier = item["id"]
+        seen.add(identifier)
+        old = before.get(identifier)
+        if old is None:
+            changes.append({"op": "insert", "item": item, "action": action})
+        elif item != old:
+            change: dict[str, Any] = {
+                "op": "update",
+                "item": item,
+                "expectedRevision": old["revision"],
+                "expectedData": old,
+                "action": action,
+            }
+            if callable(event):
+                change["event"] = bool(event(old, item))
+            elif not event:
+                change["event"] = False
+            changes.append(change)
+    if set(before) - seen:
+        raise mailbox.MailboxError("workboard storage refused an unsupported removal")
+    return changes
+
+
+def _apply_changes(base: Path, changes: list[dict[str, Any]]) -> None:
+    if not changes:
+        return
+    try:
+        work_store.apply(base, changes)
+    except work_store.WorkStoreUnavailable as error:
+        raise mailbox.MailboxError(str(error)) from error
 
 
 def _find(board: dict[str, Any], me: dict[str, Any], item: Any) -> dict[str, Any]:
@@ -313,17 +381,37 @@ def snapshot(base: Path, me: dict[str, Any], *, item: str | None = None) -> list
     """Read existing work sources once; no read changes ownership or persistence."""
     _project(me)
     path = base / "work" / "board.json"
-    with mailbox.locked(path):
-        board = _read(path)
-        selected = (
-            []
-            if _external(item)
-            else [_find(board, me, item)]
-            if item is not None
-            else [i for i in board["items"] if mailbox.same_project(me, i["project"])]
-        )
-    states = _states(board)
     presence: dict[str, tuple[dict[str, Any] | None, bool]] = {}
+    if item is not None and not _external(item):
+        with mailbox.locked(path):
+            if _is_active(base):
+                try:
+                    result = work_store.snapshot_item(base, item)
+                except work_store.WorkStoreUnavailable as error:
+                    raise mailbox.MailboxError(str(error)) from error
+                record = result.get("item")
+                if record is None:
+                    raise mailbox.MailboxError("work item not found in this project")
+                _validated_items([record])
+                record = _find({"items": [record]}, me, item)
+                view = _view(base, result["states"], record, presence, _alias_loader(base))
+                return [view]
+            board = _read(path)
+        selected = [_find(board, me, item)]
+        states = _states(board)
+    else:
+        with mailbox.locked(path):
+            if _is_active(base):
+                if item is None:
+                    board = _read_active(base)
+                    states = _states(board)
+                else:
+                    board = None
+                    states = {}
+            else:
+                board = _read(path)
+                states = _states(board)
+        selected = [] if _external(item) else [i for i in board["items"] if mailbox.same_project(me, i["project"])]
     records = [_view(base, states, record, presence, _alias_loader(base)) for record in selected]
     # Other sources have their own writers. Never hold our lock while reading their snapshots.
     if item is None or _external(item):
@@ -336,8 +424,14 @@ def snapshot(base: Path, me: dict[str, Any], *, item: str | None = None) -> list
     return records
 
 
+def _load_board(base: Path) -> dict[str, Any]:
+    if _is_active(base):
+        return _read_active(base)
+    return _read(base / "work" / "board.json")
+
+
 def _owned_records(base: Path, me: dict[str, Any], states: set[str]) -> list[dict[str, Any]]:
-    board = _read(base / "work" / "board.json")
+    board = _load_board(base)
     return [
         item
         for item in board["items"]
@@ -365,7 +459,8 @@ def checkpoint_records(base: Path, me: dict[str, Any]) -> list[dict[str, Any]]:
 def renew_leases(base: Path, me: dict[str, Any], *, force: bool = True) -> int:
     """Extend active claim leases for items owned by this session (or its /clear predecessor)."""
     path = base / "work" / "board.json"
-    if not path.exists():
+    active = _is_active(base)
+    if not active and not path.exists():
         return 0
     try:
         _project(me)
@@ -374,7 +469,11 @@ def renew_leases(base: Path, me: dict[str, Any], *, force: bool = True) -> int:
     renewed = 0
     dirty = False
     with mailbox.locked(path):
-        board = _read(path)
+        active = _is_active(base)
+        if not active and not path.exists():
+            return 0
+        board = _read_active(base) if active else _read(path)
+        before = {record["id"]: copy.deepcopy(record) for record in board["items"]} if active else {}
         stamp = mailbox.stamp()
         current_now = mailbox.now()
         for record in board["items"]:
@@ -405,14 +504,23 @@ def renew_leases(base: Path, me: dict[str, Any], *, force: bool = True) -> int:
                         record["updatedAt"] = stamp
                     dirty = True
         if dirty:
-            mailbox.write(path, board)
+            if active:
+                changes = _changes_from(
+                    before,
+                    board["items"],
+                    "renew",
+                    event=lambda old, new: old["revision"] != new["revision"],
+                )
+                _apply_changes(base, changes)
+            else:
+                mailbox.write(path, board)
     return renewed
 
 
 def shares_active_work(base: Path, first: dict[str, Any], second: dict[str, Any]) -> bool:
     """Whether two peers are paired on an active workboard item (creator, integrator, owner or transfer)."""
     try:
-        board = _read(base / "work" / "board.json")
+        board = _load_board(base)
     except mailbox.MailboxError:
         return False
     pair = {first.get("session"), second.get("session")} - {None}
@@ -460,7 +568,7 @@ def help_board_hint(base: Path, me: dict[str, Any], *, previous: dict[str, Any] 
                 return ""
             if (now - mailbox.parse_stamp(previous["lastSeenAt"])).total_seconds() < HELP_BOARD_IDLE_SECONDS:
                 return ""
-        board = _read(base / "work" / "board.json")
+        board = _load_board(base)
     except (mailbox.MailboxError, OSError, ValueError):
         return ""
     states = _states(board)
@@ -788,7 +896,9 @@ def mutate(
         raise mailbox.MailboxError("work title, scope, acceptance and dependencies are immutable; roles use transfer")
     path = base / "work" / "board.json"
     with mailbox.locked(path):
-        board = _read(path)
+        active = _is_active(base)
+        board = _read_active(base) if active else _read(path)
+        before = {record["id"]: copy.deepcopy(record) for record in board["items"]} if active else {}
         presence: dict[str, Any] = {}
         aliases = _alias_loader(base)
         if action == "create":
@@ -834,5 +944,8 @@ def mutate(
         if not replayed:
             if _size(board) > STORE_BYTES:
                 raise mailbox.MailboxError("workboard capacity is 4 MiB; no records are pruned automatically")
-            mailbox.write(path, board)
+            if active:
+                _apply_changes(base, _changes_from(before, board["items"], action))
+            else:
+                mailbox.write(path, board)
         return result

@@ -492,11 +492,38 @@ def path_is_allowed(path: str, prefixes: list[str]) -> bool:
     return _REPO_PATHS.path_covered_by_prefixes(path, prefixes)
 
 
-def find_scope_violations(delta: dict[str, list[str]], allowed_paths: list[str]) -> list[str]:
+def ignored_metadata(repo: Path) -> dict[str, tuple[int, ...]]:
+    """In-memory only. Do not open ignored files, follow leaf symlinks or serialize the inventory."""
+    paths = _attr("git_output")(repo, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+    snapshot = {}
+    for raw in paths.split(b"\0"):
+        if not raw:
+            continue
+        relative = os.fsdecode(raw)
+        try:
+            info = (repo / relative).lstat()
+        except FileNotFoundError:
+            continue  # Concurrently removed between enumeration and stat.
+        snapshot[relative] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return snapshot
+
+
+def ignored_changes(repo: Path, before: dict[str, tuple[int, ...]] | None, *, after=None) -> list[str]:
+    if before is None:
+        return []
+    if after is None:
+        after = ignored_metadata(repo)
+    return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+
+
+def find_scope_violations(
+    delta: dict[str, list[str]], allowed_paths: list[str], ignored: list[str] | None = None
+) -> list[str]:
+    paths = sorted(set(delta["changed_paths"]).union(ignored or []))
     if not allowed_paths:
-        return list(delta["changed_paths"])
+        return paths
     allowed_fn = _attr("path_is_allowed")
-    return [path for path in delta["changed_paths"] if not allowed_fn(path, allowed_paths)]
+    return [path for path in paths if not allowed_fn(path, allowed_paths)]
 
 
 def prepare_scratch_dir(out_dir: Path) -> Path:

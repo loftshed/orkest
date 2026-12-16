@@ -237,6 +237,9 @@ class SwarmLaunchTests(unittest.TestCase):
                 "    Path(" + repr(str(received)) + ").write_bytes(value)\n"
             )
             binary.chmod(0o755)
+            # A background /usage invocation must never be mistaken for a second coordinator.
+            monitor_config = home / "monitor.json"
+            monitor_config.write_text(json.dumps({"accounts": []}))
             environment = {
                 **os.environ,
                 "AGENT_EXECUTOR_HOME": str(home),
@@ -245,6 +248,8 @@ class SwarmLaunchTests(unittest.TestCase):
                 "PATH": str(home) + os.pathsep + os.environ["PATH"],
                 "TERM": "xterm-256color",
                 "CODEX_HOME": str(home),
+                "ORKEST_TEST_MODE": "1",
+                "MONITOR_CONFIG": str(monitor_config),
                 "MONITOR_CACHE_DIR": str(home / "monitor"),
             }
             for key in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH"):
@@ -383,6 +388,8 @@ class SwarmLaunchTests(unittest.TestCase):
                     server = "orkest-label-" + hashlib.sha256(key.encode()).hexdigest()[:12]
                     subprocess.run(["tmux", "-L", server, "kill-server"], capture_output=True, check=False)
                 for pid, master in clients:
+                    # Release the PTY before waiting. On macOS a child exiting with pending output can block here.
+                    os.close(master)
                     deadline = time.monotonic() + 3
                     while time.monotonic() < deadline:
                         if os.waitpid(pid, os.WNOHANG)[0]:
@@ -391,7 +398,6 @@ class SwarmLaunchTests(unittest.TestCase):
                     else:
                         os.kill(pid, signal.SIGTERM)
                         os.waitpid(pid, 0)
-                    os.close(master)
 
 
 @unittest.skipUnless(shutil.which("node"), "Herdr swarm launch requires Node")

@@ -120,6 +120,21 @@ class BriefRendererTests(unittest.TestCase):
         with self.assertRaisesRegex(RENDERER.BriefSpecError, "repository-relative"):
             RENDERER.render_brief(spec)
 
+    def test_user_scope_limits_effective_scope_and_is_rendered(self) -> None:
+        spec = brief_spec()
+        spec["user_scope"] = ["src/jobs"]
+        validated = RENDERER.validate_spec(spec)
+        self.assertEqual(validated["user_scope"], ["src/jobs"])
+        self.assertEqual(validated["allow_paths"], ["src/jobs"])
+        self.assertEqual(validated["track_paths"], [])
+        self.assertEqual(validated["effective_scope"], ["src/jobs"])
+        rendered = RENDERER.render_brief(spec)
+        self.assertIn("User scope ceiling", rendered)
+        self.assertIn("Git audit limitations", rendered)
+        for invalid in (["../outside"], ["/absolute"], [".git/config"], [""], "src/jobs"):
+            with self.subTest(invalid=invalid), self.assertRaises(RENDERER.BriefSpecError):
+                RENDERER.validate_spec({**brief_spec(), "user_scope": invalid})
+
     def test_worker_owned_scope_allows_repo_root_and_optional_plan(self) -> None:
         spec = brief_spec()
         spec["allow_paths"] = ["."]

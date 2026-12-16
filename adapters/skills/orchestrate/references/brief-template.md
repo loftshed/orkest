@@ -53,6 +53,13 @@ worker-owned full repository scope (excluding `.git`). The runner derives its ef
 from `allow_paths` and `track_paths`, so scope cannot drift from the submitted brief or runner
 enforcement.
 
+## Explicit edit limits
+
+Use `"user_scope": ["src/jobs", "tests/jobs"]` when the user or repository limits changes to those
+two directories. Preserve this ceiling on subsequent assignments. Leave the field out when no such
+restriction applies. Put the conductor’s file suggestions in `scope_hints`. A ceiling alone never
+makes a read-only task writable.
+
 ## Upward delegation and worker-owned scope
 
 When a lower-tier conductor (such as Haiku or Sonnet) dispatches a mutating task to a higher-tier
@@ -64,7 +71,7 @@ model's file list or implementation steps:
 - Even if a lower-tier conductor supplies narrow `allow_paths` and a `plan`, passing
   `"conductor_model"` and `"worker_model"` in the spec (or `--conductor-model` on the runner /
   coordinator CLI, or relying on automatic detection from the active session's peer mailbox record)
-  automatically promotes a mutating run to `scope_owner: "worker"` with `allow_paths: ["."]`, moves
+  automatically promotes a mutating run to `scope_owner: "worker"` within `user_scope` (or the full repository if absent), moves
   the conductor's narrow paths into `scope_hints`, and renders both `plan` and `scope_hints` as
   non-binding starting guidance while keeping `acceptance_criteria` and `--verify-command` gates
   authoritative.

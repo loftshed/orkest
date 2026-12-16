@@ -43,3 +43,58 @@ def path_covered_by_prefixes(path: str, prefixes: list[str], *, exclude_git: boo
     if exclude_git and (path == ".git" or path.startswith(".git/")):
         return False
     return any(prefix == "." or path == prefix or path.startswith(f"{prefix}/") for prefix in prefixes)
+
+
+def check_scoped_paths(repository: Path, paths: list[str]) -> None:
+    """Reject declared aliases. A lexical Git audit cannot follow writes through symlinks."""
+    root = repository.expanduser().resolve()
+    for path in dict.fromkeys(paths):
+        candidate = root / path
+        if candidate.resolve() != candidate:
+            raise ValueError(f"scope path {path!r} traverses a symlink, use its repository-relative target")
+
+
+def intersect_repo_path_prefixes(paths: list[str], ceiling: list[str]) -> list[str]:
+    """Return the lexical intersections of ``paths`` with ``ceiling``, preserving order."""
+    if not paths or not ceiling:
+        return []
+    intersections: list[str] = []
+    for path in paths:
+        for limit in ceiling:
+            if path == ".":
+                candidate = limit
+            elif limit == ".":
+                candidate = path
+            elif path == limit or limit.startswith(f"{path}/"):
+                candidate = limit
+            elif path.startswith(f"{limit}/"):
+                candidate = path
+            else:
+                continue
+            if candidate not in intersections:
+                intersections.append(candidate)
+    if "." in intersections:
+        return ["."]
+    return intersections
+
+
+def check_audit_boundaries(paths: list[str], ceiling: list[str]) -> None:
+    """A directory hash cannot attribute a change to one of its children."""
+    for path in paths:
+        if not path_covered_by_prefixes(path, ceiling) and any(limit.startswith(path + "/") for limit in ceiling):
+            raise ValueError(f"tracked directory {path!r} spans the write boundary. Track individual outputs instead")
+
+
+def recorded_ceiling(*records: object) -> list[str] | None:
+    """Combine every recorded limit, including older manifests when resuming a job."""
+    result = None
+    for value in records:
+        if value is None:
+            continue
+        if not isinstance(value, list) or not value or not all(isinstance(p, str) for p in value):
+            raise ValueError("invalid recorded user_scope")
+        paths = normalize_repo_paths(value, allow_root=True)
+        result = paths if result is None else intersect_repo_path_prefixes(result, paths)
+        if not result:
+            raise ValueError("recorded user_scope boundaries conflict")
+    return result

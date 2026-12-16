@@ -160,13 +160,15 @@ def audit(
     runner: Any,
     support: Any,
     lease: int,
+    ignored_before: dict[str, tuple[int, ...]] | None = None,
 ) -> dict[str, Any]:
     repository = Path(state["repository"])
     folder = Path(run["result_path"]).parent
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     spec = json.loads((folder.parent / "task-spec.json").read_text())
     before, identity = ready["git_before"], ready["git_identity_before"]
-    after_executor = runner.git_state(repository, spec["track_paths"])
+    audit_paths = ready.get("audit_paths", spec.get("audit_paths", spec["track_paths"]))
+    after_executor = runner.git_state(repository, audit_paths)
     identity_executor = runner.git_identity(repository)
     delta = runner.state_delta(before, after_executor)
     abandoned = packet.get("abandoned") is True
@@ -183,7 +185,10 @@ def audit(
         consultation = support.consultation_from_report(raw, outcome)
     if consultation["status"] == "invalid":
         violations.append("invalid_consultation_request")
+    user_scope = spec.get("user_scope") if isinstance(spec.get("user_scope"), list) and spec.get("user_scope") else None
     allowed = list(dict.fromkeys(spec["allow_paths"] + spec["track_paths"]))
+    if user_scope:
+        allowed = support.intersect_repo_scope(allowed, user_scope)
 
     def changed_gates() -> list[str]:
         return [
@@ -198,16 +203,19 @@ def audit(
 
     # Checked before any gate runs, so a gate program the worker changed is never executed.
     gate_violations = changed_gates()
+    ignored_executor = runner.ignored_metadata(repository) if ignored_before is not None else None
+    ignored_attempt = runner.ignored_changes(repository, ignored_before, after=ignored_executor)
     status, code = runner.classify_result(
         history_violations=runner.find_history_violations(identity, identity_executor),
-        scope_violations=[*runner.find_scope_violations(delta, allowed), *gate_violations],
+        scope_violations=[*runner.find_scope_violations(delta, allowed, ignored_attempt), *gate_violations],
         timed_out=runner.deadline_remaining(state["deadline"]) <= 0,
         executor_exit_code=0 if packet.get("tool_status") == "completed" else 1,
         stdout_present=bool(report.strip()),
         report_extracted=extracted,
         expect_changes=bool(allowed),
         # A correction is judged with its implementation: the task as a whole must change something.
-        workspace_changed=ready.get("task_git_before", before)["fingerprint"] != after_executor["fingerprint"],
+        workspace_changed=ready.get("task_git_before", before)["fingerprint"] != after_executor["fingerprint"]
+        or bool(ignored_attempt),
         reported_outcome=outcome,
         report_contract_valid=not violations,
     )
@@ -223,16 +231,25 @@ def audit(
             deadline=state["deadline"],
             lease=lease,
         )
-    after, after_identity = runner.git_state(repository, spec["track_paths"]), runner.git_identity(repository)
+    after, after_identity = (
+        runner.git_state(repository, audit_paths),
+        runner.git_identity(repository),
+    )
     history = runner.find_history_violations(identity, after_identity)
     delta = runner.state_delta(before, after)
-    scope = runner.find_scope_violations(delta, allowed)
+    ignored_after = (
+        runner.ignored_metadata(repository)
+        if ignored_before is not None and verification["completed_count"]
+        else ignored_executor
+    )
+    ignored_final = runner.ignored_changes(repository, ignored_before, after=ignored_after)
+    scope = runner.find_scope_violations(delta, allowed, ignored_final)
     scope = [*scope, *dict.fromkeys([*gate_violations, *changed_gates()])]
     if history:
         status, code = "history_violation", 21
     elif scope:
         status, code = "scope_violation", 22
-    elif after["fingerprint"] != after_executor["fingerprint"]:
+    elif after["fingerprint"] != after_executor["fingerprint"] or ignored_after != ignored_executor:
         status, code = "verification_mutation", 26
     elif verification["status"] in {"failed", "timed_out"}:
         status, code = "verification_failed", 25
@@ -288,6 +305,7 @@ def audit(
         "billing_mode": run["billing_mode"],
         "session_id": packet.get("native_handle"),
         "native_event_id": packet["event_id"],
+        "resume_token": run["run_id"],
         "transport": "native",
         "mailbox": run.get("mailbox"),
         "git_before": before,
@@ -297,11 +315,13 @@ def audit(
         "git_after": after,
         "git_identity_after": after_identity,
         "run_delta": delta,
-        "workspace_changed": bool(delta.get("changed", delta.get("changed_paths"))),
+        "workspace_changed": bool(delta.get("changed", delta.get("changed_paths")) or ignored_final),
         "scope_violations": scope,
         "history_violations": history,
         "tracked_paths": spec["track_paths"],
+        "audit_paths": audit_paths,
         "allowed_paths": allowed,
+        **({"user_scope": list(user_scope)} if user_scope else {}),
         "verification_commands": run["verification_commands"],
         "verification": verification,
         "report_extracted": bool(raw),
@@ -333,25 +353,50 @@ def main() -> None:
     folder = directory / "runs" / run_id
     repository = Path(state["repository"])
     task = json.loads((folder / "task-spec.json").read_text())
-    with support.workspace_lease(
-        repository, runner.default_agent_cache_dir(), read_only=not (task["allow_paths"] or task["track_paths"])
-    ) as lease:
-        if not run.get("resume_result") and (task["allow_paths"] or task["track_paths"]):
+    task_scope = task.get("user_scope") if isinstance(task.get("user_scope"), list) and task.get("user_scope") else None
+    planned_scope = list(dict.fromkeys(task["allow_paths"] + task["track_paths"]))
+    if task_scope:
+        planned_scope = support.intersect_repo_scope(planned_scope, task_scope)
+    with support.workspace_lease(repository, runner.default_agent_cache_dir(), read_only=not planned_scope) as lease:
+        if not run.get("resume_result") and planned_scope:
             runner.bundled_module("repo_env").bootstrap_worktree_env(repository, overwrite=False)
-        before, identity = runner.git_state(repository, task["track_paths"]), runner.git_identity(repository)
-        previous = None
+        identity = runner.git_identity(repository)
+        audit_paths = task.get("audit_paths", task["track_paths"])
+        baseline = previous = None
         if run.get("resume_result"):
-            previous = json.loads(Path(run["resume_result"]).read_text())
+            baseline = previous = json.loads(Path(run["resume_result"]).read_text())
+            support.validate_resume(
+                previous,
+                {
+                    "repository": str(repository),
+                    "session_id": run["required_native_handle"],
+                    "engine": run["engine"],
+                    "model": run["model"],
+                    "user_scope": task_scope,
+                },
+            )
+            if planned_scope and not previous.get("allowed_paths"):
+                raise ValueError("a read-only session cannot resume with write access")
             if (
                 previous["git_after"]["fingerprint"]
-                != runner.git_state(repository, previous["tracked_paths"])["fingerprint"]
+                != runner.git_state(repository, previous.get("audit_paths", previous["tracked_paths"]))["fingerprint"]
                 or previous["git_identity_after"] != identity
             ):
                 raise ValueError("native correction workspace differs from the prior audited result")
         # A continue resumes the session, but starts its own scope, gates and change baseline.
         if run["kind"] == "continue":
             previous = None
+        elif previous:
+            audit_paths = list(dict.fromkeys([*previous.get("audit_paths", previous["tracked_paths"]), *audit_paths]))
+        if task_scope:
+            paths = runner.bundled_module("repo_paths")
+            paths.check_audit_boundaries(audit_paths, task_scope)
+            paths.check_scoped_paths(repository, audit_paths)
+        runner.bundled_module("repo_paths").check_audit_boundaries(audit_paths, planned_scope)
+        before = runner.git_state(repository, audit_paths)
+        ignored_before = runner.ignored_metadata(repository) if task_scope else None
         ready = {
+            "audit_paths": audit_paths,
             "run_id": run_id,
             "git_before": before,
             "git_identity_before": identity,
@@ -394,7 +439,9 @@ def main() -> None:
                 else runner.gate_fingerprint(repository / path)
                 for path in ready["gate_files"]
             }
-        runner.write_json_atomic(folder / "ready.json", ready)
+        ready_path = folder / "ready.json"
+        with runner.resume_handoff(baseline, ready=ready_path):
+            runner.write_json_atomic(ready_path, ready)
         while not (folder / "completion.json").exists():
             if runner.deadline_remaining(state["deadline"]) <= 0 and not (folder / "deadline.json").exists():
                 runner.write_json_atomic(
@@ -403,7 +450,7 @@ def main() -> None:
                 )
             time.sleep(0.2)
         packet = json.loads((folder / "completion.json").read_text())
-        result = audit(state, run, ready, packet, runner, support, lease)
+        result = audit(state, run, ready, packet, runner, support, lease, ignored_before)
         runner.write_run_result(Path(run["result_path"]), result)
 
 

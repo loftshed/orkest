@@ -1,10 +1,11 @@
-import { hc, run, spaces, terminalRows } from "herdr";
+import { appHome, hc, home, run, spaces, terminalRows } from "herdr";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   paneUsage,
   taskCaption,
   taskLinks,
+  terminalUsage,
 } from "../../../adapters/herdr-app/mods/orkest-pane/main.js";
 import OrkestMod from "../../../adapters/herdr-app/mods/orkest/main.js";
 import {
@@ -16,6 +17,7 @@ import {
   formatApproxRss,
   monitorRows,
   nextPollDelayMs,
+  walletBalance,
 } from "../../../adapters/herdr-app/mods/orkest/model.js";
 
 vi.mock("gpui-kit", () => ({ View: class {} }));
@@ -29,6 +31,8 @@ vi.mock("herdr", () => ({
   spaces: vi.fn(() => []),
   agents: () => [],
   focused: () => null,
+  home: vi.fn(() => "/tmp/orkest-test-home"),
+  appHome: vi.fn(() => "/tmp/orkest-test-app-home"),
   setBadge: vi.fn(),
 }));
 
@@ -177,30 +181,60 @@ describe("desktop interactions", () => {
     resolve(null);
     await Promise.all(pending);
     expect(dock.quotaFailed).toBe(true);
+    expect(dock.spendingFailed).toBe(true);
     await dock.refreshAll(cx);
-    expect(pending).toHaveLength(1);
+    expect(pending).toHaveLength(2);
     expect(dock.quotaAccounts[0].fiveHour).toBe(21);
   });
 
-  it("keeps the last successful reading and estimate inputs on failure and clears the warning on recovery", async () => {
+  it("keeps quota and spending readings independently on separate failures and recovery", async () => {
     const dock = new OrkestMod();
-    const previous = [{ label: "Test", amount: 2 }];
+    const priorAccounts = [{ id: "old", label: "Old", provider: "codex", fiveHour: 12 }];
+    const previousSpending = [{ label: "OpenAI API", amount: 2, unit: "USD" }];
+    const previousUsage = [{ label: "prior", amount: "USD 2.00" }];
+    let isFailQuota = false;
+    let isFailSpending = true;
+    const quotaResponse = {
+      sections: [{ label: "5h", entries: [{ accountId: "new", pool: "codex", pct: 33 }] }],
+      accounts: [
+        {
+          id: "new",
+          provider: "codex",
+          fetchedAt: new Date().toISOString(),
+          apiUsage: { unit: "USD", amount: 4 },
+        },
+      ],
+    };
+    const spendingResponse = {
+      apiSpending: [
+        {
+          label: "OpenAI API",
+          amount: 7,
+          unit: "USD",
+          start: "2026-12-01T00:00:00Z",
+          end: new Date().toISOString(),
+          sinceReading: { at: "2026-12-01T10:00:00Z", amount: 1, unit: "USD" },
+        },
+      ],
+    };
     Object.assign(dock, {
       mode: "usage",
       quotaUpdatedAt: "12:30",
+      spendingUpdatedAt: "",
       quotaFetchedAtMs: 0,
-      apiSpending: previous,
-      apiUsage: previous,
-      quotaAccounts: previous,
+      spendingFetchedAtMs: 0,
+      apiSpending: previousSpending,
+      apiUsage: previousUsage,
+      quotaAccounts: priorAccounts,
       refreshBalances: vi.fn(),
       walletReading: () => null,
       directory: () => ({ rows: [] }),
-      runOrkJson: vi
-        .fn()
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({ sections: [], accounts: [] }),
+      runOrkJson: vi.fn(async (args) => {
+        if (args[0] === "chief") return { rooms: [] };
+        if (args.includes("--spending-only")) return isFailSpending ? null : spendingResponse;
+        if (args.includes("--no-spending")) return isFailQuota ? null : quotaResponse;
+        return null;
+      }),
     });
     const pending = [];
     const cx = {
@@ -211,23 +245,555 @@ describe("desktop interactions", () => {
     };
     await dock.refreshAll(cx);
     await Promise.all(pending);
-    expect(dock).toMatchObject({
-      quotaUpdatedAt: "12:30",
-      quotaFailed: true,
-      apiSpending: previous,
-      apiUsage: previous,
-      quotaAccounts: previous,
-    });
-    expect(dock.quotaRetryAt).toBeGreaterThan(Date.now());
+    expect(dock.quotaFailed).toBe(false);
+    expect(dock.spendingFailed).toBe(true);
+    expect(dock.quotaAccounts[0].fiveHour).toBe(33);
+    expect(dock.apiSpending).toEqual(previousSpending);
+    expect(dock.apiUsage).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ label: "OpenAI API", amount: "USD 2.00", stale: "Stale" }),
+        expect.objectContaining({ label: "new", amount: "USD 4.00" }),
+      ]),
+    );
+    expect(dock.spendingUpdatedAt).toBe("");
+    expect(dock.spendingRetryAt).toBeGreaterThan(Date.now());
+
+    isFailQuota = true;
+    isFailSpending = false;
+    const quotaUpdatedAt = dock.quotaUpdatedAt;
+    const quotaAccounts = dock.quotaAccounts;
+    pending.length = 0;
     await dock.refreshAll(cx, { forceQuota: true });
     await Promise.all(pending);
-    expect(dock).toMatchObject({
-      quotaFailed: false,
+    expect(dock.quotaFailed).toBe(true);
+    expect(dock.spendingFailed).toBe(false);
+    expect(dock.quotaAccounts).toBe(quotaAccounts);
+    expect(dock.quotaAccounts[0].fiveHour).toBe(33);
+    expect(dock.quotaUpdatedAt).toBe(quotaUpdatedAt);
+    expect(dock.apiSpending).toEqual(spendingResponse.apiSpending);
+    expect(dock.spendingUpdatedAt).not.toBe("");
+    expect(dock.apiUsage).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ label: "OpenAI API", amount: "USD 7.00" }),
+        expect.objectContaining({ label: "new", amount: "USD 4.00" }),
+      ]),
+    );
+  });
+
+  it("refreshes quota and spending concurrently with exact wallet timestamps", async () => {
+    const quotaPending = Promise.withResolvers();
+    const spendingPending = Promise.withResolvers();
+    const dock = Object.assign(new OrkestMod(), {
+      mode: "usage",
+      quotaUpdatedAt: "",
+      quotaFetchedAtMs: 0,
+      spendingFetchedAtMs: 0,
+      cacheChecked: Date.now(),
+      quotaAccounts: [],
       apiSpending: [],
       apiUsage: [],
-      quotaAccounts: [],
+      refreshBalances: vi.fn(),
+      walletReading: (id) =>
+        id === "openai"
+          ? { at: "2026-12-01T10:00:00Z", amount: "USD 5" }
+          : { date: "2026-12-01", amount: "CAD 10" },
+      directory: () => ({ rows: [] }),
+      runOrkJson: vi.fn(async (args) => {
+        if (args[0] === "chief") return { rooms: [] };
+        if (args.includes("--no-spending")) return quotaPending.promise;
+        if (args.includes("--spending-only")) return spendingPending.promise;
+        return null;
+      }),
     });
-    expect(dock.quotaFetchedAtMs).toBeGreaterThan(0);
+    const pending = [];
+    const cx = {
+      notify: vi.fn(),
+      spawn: (fn) => {
+        pending.push(fn(cx));
+      },
+    };
+    await dock.refreshAll(cx);
+    expect(pending).toHaveLength(2);
+    expect(dock.isFetchingQuota).toBe(true);
+    expect(dock.isFetchingSpending).toBe(true);
+    const calls = dock.runOrkJson.mock.calls.map(([args]) => args);
+    expect(calls).toContainEqual(["quota", "--json", "--no-spending"]);
+    expect(calls).toContainEqual([
+      "quota",
+      "--json",
+      "--spending-only",
+      "--openai-since",
+      "2026-12-01T10:00:00Z",
+    ]);
+    expect(dock.runOrkJson).toHaveBeenCalledWith(["quota", "--json", "--no-spending"], 45_000);
+    expect(dock.runOrkJson).toHaveBeenCalledWith(
+      ["quota", "--json", "--spending-only", "--openai-since", "2026-12-01T10:00:00Z"],
+      45_000,
+    );
+    quotaPending.resolve({
+      sections: [{ label: "5h", entries: [{ accountId: "new", pool: "codex", pct: 44 }] }],
+      accounts: [{ id: "new", provider: "codex", fetchedAt: new Date().toISOString() }],
+    });
+    await vi.waitFor(() => expect(dock.quotaAccounts[0].fiveHour).toBe(44));
+    expect(dock.isFetchingSpending).toBe(true);
+    spendingPending.resolve({
+      apiSpending: [
+        {
+          label: "OpenAI API",
+          amount: 1,
+          unit: "USD",
+          start: "2026-12-01T00:00:00Z",
+          end: new Date().toISOString(),
+        },
+      ],
+    });
+    await Promise.all(pending);
+    expect(dock.isFetchingQuota).toBe(false);
+    expect(dock.isFetchingSpending).toBe(false);
+    expect(dock.apiSpending).toHaveLength(1);
+    expect(dock.spendingFailed).toBe(false);
+  });
+
+  it("coalesces identical reads and keeps an overlapping explicit force result", async () => {
+    const older = Promise.withResolvers();
+    const forcedQuota = Promise.withResolvers();
+    const forcedSpending = Promise.withResolvers();
+    const dock = new OrkestMod();
+    dock.orkBin = "synthetic-ork";
+    const run = vi.fn(async (args) => {
+      if (args[0] === "chief") return { rooms: [] };
+      if (args.includes("--spending-only")) {
+        return args.includes("--refresh") ? forcedSpending.promise : older.promise;
+      }
+      if (args.includes("--no-spending")) {
+        return args.includes("--refresh") ? forcedQuota.promise : older.promise;
+      }
+      return null;
+    });
+    dock.runOrkJson = run;
+    dock.mode = "usage";
+    dock.quotaFetchedAtMs = 0;
+    dock.spendingFetchedAtMs = 0;
+    dock.quotaUpdatedAt = "";
+    dock.spendingUpdatedAt = "";
+    dock.cacheChecked = Date.now();
+    dock.quotaAccounts = [];
+    dock.apiSpending = [];
+    dock.apiUsage = [];
+    dock.refreshBalances = vi.fn();
+    dock.walletReading = () => null;
+    dock.directory = () => ({ rows: [] });
+    const pending = [];
+    const cx = {
+      notify: vi.fn(),
+      spawn: (fn) => {
+        pending.push(fn(cx));
+      },
+    };
+    await dock.refreshAll(cx);
+    const identical = dock.runCoalescedUsage(["quota", "--json", "--no-spending"], 45_000);
+    const identicalAgain = dock.runCoalescedUsage(["quota", "--json", "--no-spending"], 45_000);
+    expect(identicalAgain).toBe(identical);
+    expect(run.mock.calls.filter(([args]) => args.includes("--no-spending"))).toHaveLength(1);
+    await dock.refreshAll(cx, { forceQuota: true });
+    const forcedQuotaCall = run.mock.calls.find(
+      ([args]) => args.includes("--no-spending") && args.includes("--refresh"),
+    );
+    expect(forcedQuotaCall?.[0]).toEqual(["quota", "--json", "--no-spending", "--refresh"]);
+    expect(run.mock.calls).toContainEqual([
+      ["quota", "--json", "--spending-only", "--refresh"],
+      45_000,
+    ]);
+    forcedQuota.resolve({
+      sections: [{ label: "5h", entries: [{ accountId: "new", pool: "codex", pct: 90 }] }],
+      accounts: [{ id: "new", provider: "codex", fetchedAt: new Date().toISOString() }],
+    });
+    forcedSpending.resolve({ apiSpending: [] });
+    await vi.waitFor(() => expect(dock.quotaAccounts[0]?.fiveHour).toBe(90));
+    older.resolve({
+      sections: [{ label: "5h", entries: [{ accountId: "new", pool: "codex", pct: 10 }] }],
+      accounts: [{ id: "new", provider: "codex", fetchedAt: new Date().toISOString() }],
+    });
+    await Promise.all([...pending, identical, identicalAgain]);
+    expect(dock.quotaAccounts[0].fiveHour).toBe(90);
+    expect(dock.quotaFailed).toBe(false);
+  });
+
+  it("falls back to the legacy combined CLI and remembers the runtime", async () => {
+    const legacySnapshot = {
+      sections: [{ label: "5h", entries: [{ accountId: "new", pool: "codex", pct: 21 }] }],
+      accounts: [{ id: "new", provider: "codex", fetchedAt: new Date().toISOString() }],
+      apiSpending: [
+        {
+          label: "OpenAI API",
+          amount: 3,
+          unit: "USD",
+          start: "2026-12-01T00:00:00Z",
+          end: new Date().toISOString(),
+        },
+      ],
+    };
+    const dock = new OrkestMod();
+    dock.mode = "usage";
+    dock.quotaFetchedAtMs = 0;
+    dock.spendingFetchedAtMs = 0;
+    dock.quotaUpdatedAt = "";
+    dock.spendingUpdatedAt = "";
+    dock.cacheChecked = Date.now();
+    dock.quotaAccounts = [];
+    dock.apiSpending = [];
+    dock.apiUsage = [];
+    dock.refreshBalances = vi.fn();
+    dock.walletReading = (id) =>
+      id === "openai" ? { at: "2026-12-01T10:00:00Z", amount: "USD 5" } : null;
+    dock.directory = () => ({ rows: [] });
+    dock.splitFlagsRejected = () => true;
+    dock.runOrkJson = vi.fn(async (args) => {
+      if (args[0] === "chief") return { rooms: [] };
+      if (
+        args.includes("--no-spending") ||
+        args.includes("--spending-only") ||
+        args.includes("--pane-cache")
+      )
+        return null;
+      return legacySnapshot;
+    });
+    const pending = [];
+    const cx = {
+      notify: vi.fn(),
+      spawn: (fn) => {
+        pending.push(fn(cx));
+      },
+    };
+    await dock.refreshAll(cx);
+    await Promise.all(pending);
+    expect(dock.quotaAccounts[0].fiveHour).toBe(21);
+    expect(dock.apiSpending).toHaveLength(1);
+    expect(dock.quotaFailed).toBe(false);
+    expect(dock.spendingFailed).toBe(false);
+    expect(dock.usageRuntimeLegacy()).toBe(true);
+    dock.runOrkJson.mockClear();
+    dock.quotaFetchedAtMs = 0;
+    dock.spendingFetchedAtMs = 0;
+    pending.length = 0;
+    await dock.refreshAll(cx);
+    await Promise.all(pending);
+    const calls = dock.runOrkJson.mock.calls.map(([args]) => args);
+    expect(calls.some((args) => args.includes("--no-spending"))).toBe(false);
+    expect(calls.some((args) => args.includes("--spending-only"))).toBe(false);
+    expect(calls).toContainEqual(["quota", "--json", "--openai-since", "2026-12-01T10:00:00Z"]);
+  });
+
+  it("retains a confirmed provider reading as stale when a later response is unavailable", () => {
+    const dock = new OrkestMod();
+    const at = "2026-12-01T10:00:00Z";
+    const start = "2026-12-01T00:00:00.000Z";
+    dock.walletReading = () => ({ at, amount: "USD 5" });
+    dock.apiSpending = [];
+    dock.spendingFailed = false;
+    dock.spendingFetchedAtMs = 0;
+    dock.spendingUpdatedAt = "";
+    const firstAt = Date.parse("2026-12-10T00:00:00Z");
+    const secondAt = Date.parse("2026-12-11T00:00:00Z");
+    dock.applySpendingResponse(
+      {
+        apiSpending: [
+          {
+            label: "OpenAI API",
+            sourceId: "billing-acct-a",
+            amount: 1.25,
+            unit: "USD",
+            start,
+            end: new Date(firstAt).toISOString(),
+            sinceReading: { at, amount: 0.5, unit: "USD" },
+          },
+        ],
+      },
+      { at: firstAt, sinceKey: dock.walletSinceKey() },
+    );
+    const updated = dock.spendingUpdatedAt;
+    dock.applySpendingResponse(
+      {
+        apiSpending: [
+          {
+            label: "OpenAI API",
+            sourceId: "billing-acct-a",
+            start,
+            end: new Date(secondAt).toISOString(),
+            unavailable: true,
+          },
+        ],
+      },
+      { at: secondAt, sinceKey: dock.walletSinceKey() },
+    );
+    expect(dock.apiSpending[0]).toMatchObject({
+      label: "OpenAI API",
+      sourceId: "billing-acct-a",
+      amount: 1.25,
+      unit: "USD",
+      unavailable: true,
+      stale: true,
+    });
+    expect(dock.apiUsage).toContainEqual(
+      expect.objectContaining({ label: "OpenAI API", amount: "USD 1.25", stale: "Stale" }),
+    );
+    expect(dock.spendingFailed).toBe(true);
+    expect(dock.spendingFetchedAtMs).toBe(firstAt);
+    expect(dock.spendingUpdatedAt).toBe(updated);
+    expect(dock.spendingRetryAt).toBeGreaterThan(Date.now());
+  });
+
+  it("only retains stale spending for the same opaque source and billing period", () => {
+    const dock = new OrkestMod();
+    const start = "2026-12-01T00:00:00.000Z";
+    const prior = {
+      label: "OpenAI API",
+      sourceId: "billing-acct-a",
+      amount: 1.25,
+      unit: "USD",
+      start,
+      end: "2026-12-10T00:00:00.000Z",
+      sinceReading: { at: "2026-12-01T10:00:00Z", amount: 0.5, unit: "USD" },
+    };
+    const unavailable = (extra = {}) => ({
+      label: "OpenAI API",
+      start,
+      end: "2026-12-11T00:00:00.000Z",
+      unavailable: true,
+      ...extra,
+    });
+    const at = Date.parse("2026-12-11T00:00:00Z");
+    for (const incoming of [
+      unavailable({ sourceId: "billing-acct-b" }),
+      unavailable({ sourceId: "billing-acct-a", start: "2026-11-01T00:00:00.000Z" }),
+      unavailable(),
+    ]) {
+      dock.apiSpending = [{ ...prior }];
+      dock.applySpendingResponse({ apiSpending: [incoming] }, { at });
+      expect(dock.apiSpending[0]).toEqual(incoming);
+      expect(dock.apiSpending[0]).not.toHaveProperty("amount");
+    }
+    dock.apiSpending = [{ ...prior, sourceId: undefined }];
+    const unmatched = unavailable({ sourceId: "billing-acct-a" });
+    dock.applySpendingResponse({ apiSpending: [unmatched] }, { at });
+    expect(dock.apiSpending[0]).toEqual(unmatched);
+  });
+
+  it("never estimates from stale, unavailable or superseded costs", () => {
+    const reading = { amount: "USD 25", at: "2026-12-01T10:00:00Z", date: "2026-12-01" };
+    const costs = { at: reading.at, amount: 5, unit: "USD" };
+    expect(walletBalance(reading, { sinceReading: costs }).amount).toBe("USD 20.00");
+    for (const source of [
+      { sinceReading: costs, stale: true },
+      { sinceReading: { ...costs, stale: true } },
+      { sinceReading: costs, unavailable: true },
+      { sinceReading: { ...costs, unavailable: true } },
+      { sinceReading: costs, stale: true, unavailable: true },
+    ]) {
+      expect(walletBalance(reading, source)).toMatchObject({ status: "Manual", amount: "USD 25" });
+    }
+    const dock = new OrkestMod();
+    dock.apiSpending = [{ label: "OpenAI API", amount: 5, unit: "USD", sinceReading: costs }];
+    dock.spendingFailed = true;
+    expect(walletBalance(reading, dock.walletSpendingSource("OpenAI API"))).toMatchObject({
+      status: "Manual",
+      amount: "USD 25",
+    });
+    dock.spendingFailed = false;
+    expect(walletBalance(reading, dock.walletSpendingSource("OpenAI API")).amount).toBe(
+      "USD 20.00",
+    );
+  });
+
+  it("discards spending responses from superseded wallet confirmations", () => {
+    const dock = new OrkestMod();
+    let current = { at: "2026-12-01T10:00:00Z", amount: "USD 5" };
+    dock.walletReading = () => current;
+    dock.apiSpending = [
+      {
+        label: "OpenAI API",
+        sourceId: "billing-acct-a",
+        amount: 1,
+        unit: "USD",
+        start: "2026-12-01T00:00:00Z",
+        end: "2026-12-10T00:00:00Z",
+      },
+    ];
+    dock.spendingFailed = false;
+    dock.spendingFetchedAtMs = 123;
+    dock.spendingUpdatedAt = "old";
+    const sinceKey = dock.walletSinceKey();
+    current = { at: "2026-12-02T10:00:00Z", amount: "USD 7" };
+    const result = dock.applySpendingResponse(
+      { apiSpending: [{ label: "OpenAI API", amount: 9, unit: "USD" }] },
+      { at: Date.parse("2026-12-11T00:00:00Z"), sinceKey },
+    );
+    expect(result).toBe("superseded");
+    expect(dock.apiSpending[0].amount).toBe(1);
+    expect(dock.spendingUpdatedAt).toBe("old");
+    expect(dock.spendingFailed).toBe(false);
+    expect(dock.spendingFetchedAtMs).toBe(0);
+  });
+
+  it("discards legacy spending when the wallet changed before the snapshot returned", () => {
+    const dock = new OrkestMod();
+    let wallet = { at: "2026-12-01T10:00:00Z", amount: "USD 5" };
+    dock.walletReading = () => wallet;
+    dock.apiSpending = [
+      {
+        label: "OpenAI API",
+        sourceId: "billing-acct-a",
+        amount: 2,
+        unit: "USD",
+        start: "2026-12-01T00:00:00Z",
+        end: "2026-12-10T00:00:00Z",
+      },
+    ];
+    dock.spendingUpdatedAt = "old";
+    dock.quotaAccounts = [];
+    dock.accountApiUsage = [];
+    const sinceKey = dock.walletSinceKey();
+    wallet = { at: "2026-12-02T10:00:00Z", amount: "USD 5" };
+    dock.applyQuotaSnapshot(
+      {
+        sections: [{ label: "5h", entries: [{ accountId: "new", pool: "codex", pct: 44 }] }],
+        accounts: [],
+        apiSpending: [{ label: "OpenAI API", amount: 9, unit: "USD" }],
+      },
+      Date.parse("2026-12-11T00:00:00Z"),
+      { legacy: true, sinceKey },
+    );
+    expect(dock.quotaAccounts[0].fiveHour).toBe(44);
+    expect(dock.apiSpending[0].amount).toBe(2);
+    expect(dock.spendingUpdatedAt).toBe("old");
+    expect(dock.spendingFetchedAtMs).toBe(0);
+  });
+
+  it("coalesces in-flight reads across compatible desktop instances without grouping unsafe reads", async () => {
+    const pending = Promise.withResolvers();
+    const runRead = vi.fn(() => pending.promise);
+    const dock = Object.assign(new OrkestMod(), {
+      orkBin: "synthetic-ork",
+      runOrkJson: runRead,
+    });
+    const popout = Object.assign(new OrkestMod(), {
+      orkBin: "synthetic-ork",
+      runOrkJson: runRead,
+    });
+    home.mockReturnValue("/tmp/orkest-profile-a");
+    appHome.mockReturnValue("/tmp/orkest-app-a");
+    const first = dock.readPaneCache();
+    const second = popout.readPaneCache();
+    expect(runRead).toHaveBeenCalledTimes(1);
+    const cache = { accounts: [], sessions: {} };
+    pending.resolve(cache);
+    await Promise.all([first, second]);
+    expect(dock.paneCache).toEqual(cache);
+    expect(popout.paneCache).toEqual(cache);
+
+    const pendingUsage = Promise.withResolvers();
+    const runUsage = vi.fn(() => pendingUsage.promise);
+    const usageA = Object.assign(new OrkestMod(), {
+      orkBin: "synthetic-ork",
+      runOrkJson: runUsage,
+    });
+    const usageB = Object.assign(new OrkestMod(), {
+      orkBin: "synthetic-ork",
+      runOrkJson: runUsage,
+    });
+    const readA = usageA.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000);
+    const readB = usageB.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000);
+    expect(runUsage).toHaveBeenCalledTimes(1);
+    pendingUsage.resolve({ sections: [], accounts: [] });
+    await Promise.all([readA, readB]);
+
+    const isolated = vi.fn(async () => ({ sections: [], accounts: [] }));
+    const binA = Object.assign(new OrkestMod(), { orkBin: "bin-a", runOrkJson: isolated });
+    const binB = Object.assign(new OrkestMod(), { orkBin: "bin-b", runOrkJson: isolated });
+    await Promise.all([
+      binA.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000),
+      binB.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000),
+    ]);
+    expect(isolated).toHaveBeenCalledTimes(2);
+
+    const runtimeLegacy = Object.assign(new OrkestMod(), {
+      orkBin: "bin-runtime",
+      usageModes: new Map([["bin-runtime", "legacy"]]),
+      runOrkJson: isolated,
+    });
+    const runtimeSplit = Object.assign(new OrkestMod(), {
+      orkBin: "bin-runtime",
+      usageModes: new Map([["bin-runtime", "split"]]),
+      runOrkJson: isolated,
+    });
+    await Promise.all([
+      runtimeLegacy.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000),
+      runtimeSplit.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000),
+    ]);
+    expect(isolated).toHaveBeenCalledTimes(4);
+
+    const profileRun = vi.fn(async () => ({ sections: [], accounts: [] }));
+    const profileDock = Object.assign(new OrkestMod(), {
+      orkBin: "bin-profile",
+      runOrkJson: profileRun,
+    });
+    home.mockReturnValue("/tmp/orkest-profile-b");
+    const profileRead = profileDock.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000);
+    home.mockReturnValue("/tmp/orkest-profile-a");
+    const profileReadAgain = profileDock.runCoalescedUsage(
+      ["quota", "--json", "--no-spending"],
+      1000,
+    );
+    await Promise.all([profileRead, profileReadAgain]);
+    expect(profileRun).toHaveBeenCalledTimes(2);
+
+    const mutationRun = vi.fn(async () => ({ ok: true }));
+    const mutationA = Object.assign(new OrkestMod(), {
+      orkBin: "synthetic-ork",
+      runOrkJson: mutationRun,
+    });
+    const mutationB = Object.assign(new OrkestMod(), {
+      orkBin: "synthetic-ork",
+      runOrkJson: mutationRun,
+    });
+    const mutationArgs = ["chief", "send", "--to", "session", "--", "hello"];
+    await Promise.all([
+      mutationA.runCoalescedUsage(mutationArgs, 1000),
+      mutationB.runCoalescedUsage(mutationArgs, 1000),
+    ]);
+    expect(mutationRun).toHaveBeenCalledTimes(2);
+  });
+
+  it("bounds unknown-flag detection to split calls without retaining raw outputs", async () => {
+    const dock = new OrkestMod();
+    dock.execOrk = vi.fn(async (args) => {
+      if (args.includes("--bad")) {
+        return { code: 2, stdout: "", stderr: "error: unknown option '--no-spending'" };
+      }
+      if (args.includes("--no-spending")) {
+        return { code: 1, stdout: "", stderr: "provider failed" };
+      }
+      return { code: 0, stdout: JSON.stringify({ okay: true }), stderr: "" };
+    });
+    expect(dock.splitFlagsRejected(["quota", "--json", "--no-spending"])).toBe(false);
+    expect(await dock.runOrkJson(["quota", "--json", "--no-spending", "--bad"])).toBeNull();
+    expect(dock.splitFlagsRejected(["quota", "--json", "--no-spending", "--bad"])).toBe(true);
+    await dock.runOrkJson(["quota", "--json", "--no-spending"]);
+    expect(dock.splitFlagsRejected(["quota", "--json", "--no-spending"])).toBe(false);
+    for (let i = 0; i < 20; i += 1) {
+      await dock.runOrkJson([
+        "quota",
+        "--json",
+        "--spending-only",
+        "--openai-since",
+        `2026-12-01T00:00:0${i % 10}.000Z`,
+      ]);
+    }
+    expect(dock.splitFlagChecks.size).toBeLessThanOrEqual(8);
+    expect(dock.orkResults).toBeUndefined();
+    await dock.runOrkJson(["chief", "status", "--json"]);
+    expect(dock.splitFlagChecks.size).toBeLessThanOrEqual(8);
+    expect(dock.splitFlagsRejected(["chief", "status", "--json"])).toBe(false);
   });
 
   it("only condenses exact links with a visible destination", () => {
@@ -646,6 +1212,7 @@ describe("monitor idle clarity, cleanup review and adaptive polling", () => {
     const dock = Object.assign(new OrkestMod(), {
       mode: "agents",
       quotaFetchedAtMs: Date.now(),
+      spendingFetchedAtMs: Date.now(),
       refreshBalances: vi.fn(),
       directory: () => ({ rows, rooms: [] }),
       runOrkJson: vi.fn().mockResolvedValue({ rooms: [], standalone: [] }),
@@ -751,4 +1318,47 @@ it("does not substitute local quota for a remote agent and keeps stale windows s
   expect(activeUsage(term, cache, 1100).label).toBe("5h 20% left · 7d —");
   term.address = "another/t1";
   expect(activeUsage(term, cache, 1100).label).toContain("Remote");
+});
+
+it("uses only the remote session's cached allowance, weekly first", () => {
+  const now = 1_800_000_000_000;
+  const labels = { "orkest.session": "r1", "orkest.harness": "claude", "orkest.model": "opus-5-5" };
+  const term = { address: "remote/t4", labels };
+  const read = (row, at = now) => {
+    labels["orkest.quota"] = JSON.stringify([
+      "r1",
+      "claude",
+      "opus-5-5",
+      { at: now, stale: false, ...row },
+    ]);
+    return activeUsage(term, undefined, at);
+  };
+  const telemetry = {
+    fuelStrip: [{ provider: "Claude", fetchedAt: Date.now(), pct: 99, windowLabel: "7d" }],
+  };
+  const pane = () =>
+    terminalUsage(telemetry, term.address, term, "claude", "opus-5-5", false).label;
+  expect(pane()).toBe("Remote · unavailable");
+  telemetry.byTerminal = { [term.address]: read({ "7d": 47 }) };
+  expect(pane()).toBe("7d 47% left");
+  labels["orkest.session"] = "another";
+  expect(pane()).toBe("Remote · unavailable");
+  labels["orkest.session"] = "r1";
+  expect(read({ "7d": 47 }).label).toBe("7d 47% left");
+  expect(read({ "7d": 0, "5h": 92 })).toMatchObject({
+    label: "7d 0% · 5h 92% left",
+    warning: true,
+  });
+  expect(read({ "7d": 47 }, now + 300_000).label).toBe("Stale · 7d 47% left");
+  expect(read({ "7d": 47, stale: true }).warning).toBe(true);
+  expect(read({ "7d": 47, "7dReset": now + 1, "5h": 92 }, now + 2).label).toBe(
+    "7d stale · 5h 92% left",
+  );
+  expect(read({ "7d": 47, "7dReset": now }).label).toBe("7d stale");
+  expect(read({ "7d": 47 }, now + 3_600_000).label).toBe("Remote · unavailable");
+  expect(read({ "7d": 101 }).label).toBe("Remote · unavailable");
+  labels["orkest.quota"] = "bad";
+  expect(activeUsage(term, {}, now).label).toBe("Remote · unavailable");
+  labels["orkest.session"] = "r2";
+  expect(read({ "7d": 47 }).label).toBe("Remote · unavailable");
 });

@@ -69,6 +69,30 @@ class NativeProtectionParityTests(unittest.TestCase):
         run = self.dispatch_native("correction", request, "--review-id", str(proof), *extra)
         return run
 
+    def test_native_correction_keeps_ignored_output_monitored(self):
+        self.coordinator.directory = self.fixture.external_path / "narrow-task"
+        self.coordinator.spec_path.write_text(
+            json.dumps({**self.coordinator.spec, "track_paths": ["plans/private.txt"], "user_scope": ["allowed"]})
+        )
+        self.assertEqual(
+            self.coordinator.call("init", "--task-spec", str(self.coordinator.spec_path), "--host", "claude")[0], 0
+        )
+        run = self.dispatch_native("implementation", "scope-first", "--verify-command", "test -f allowed/fixed.txt")
+        first = self.native_round(run, "scope-first", {"allowed/start.txt": "start"}, "allowed/start.txt")
+        result = self.result(first)
+        self.assertEqual(result["tracked_paths"], [])
+        self.assertEqual(result["audit_paths"], ["plans/private.txt"])
+        self.assertEqual(result["status"], "verification_failed")
+        correction = self.correction("scope-second")
+        second = self.native_round(
+            correction,
+            "scope-second",
+            {"plans/private.txt": "outside"},
+            "plans/private.txt",
+            handle=result["session_id"],
+        )
+        self.assertIn("plans/private.txt", self.result(second)["scope_violations"])
+
     def test_protected_file_first_turn_edit_is_seen_by_the_following_native_correction(self):
         protection.seed(
             self.fixture,

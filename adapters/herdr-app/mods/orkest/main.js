@@ -79,7 +79,49 @@ const API_WALLETS = [
 
 const POLL_MS = 5000;
 
+const MAX_SPLIT_CHECKS = 8;
+
+const SPLIT_USAGE_FLAGS = new Set(["--no-spending", "--spending-only"]);
+
+const readFlights = new Map();
+
+function isSplitUsageArgs(args) {
+  return (
+    Array.isArray(args) && args[0] === "quota" && args.some((arg) => SPLIT_USAGE_FLAGS.has(arg))
+  );
+}
+
+function isCoalescibleRead(args) {
+  return Array.isArray(args) && args[0] === "quota" && args.includes("--json");
+}
+
+function flagRejected(result) {
+  const text = `${result?.stderr || ""}\n${result?.stdout || ""}`;
+  return /unknown (?:option|flag)|unexpected option|invalid option|ERR_PARSE_ARGS/iu.test(text);
+}
+
+function isAvailableSpending(item) {
+  return (
+    item?.unavailable !== true &&
+    item?.stale !== true &&
+    Number.isFinite(item?.amount) &&
+    Boolean(item?.unit)
+  );
+}
+
+function spendingKey(item) {
+  const source = typeof item?.sourceId === "string" ? item.sourceId.trim() : "";
+  const start = Date.parse(item?.start);
+  if (!source || !Number.isFinite(start)) return "";
+  const period = new Date(start);
+  return `${source}\0${period.getUTCFullYear()}-${period.getUTCMonth() + 1}`;
+}
+
 const QUOTA_TTL_MS = 45_000;
+
+const QUOTA_TIMEOUT_MS = 45_000;
+
+const SPENDING_TIMEOUT_MS = 45_000;
 
 function parseJsonSafe(raw) {
   if (typeof raw !== "string" || !raw.trim()) return null;
@@ -88,6 +130,17 @@ function parseJsonSafe(raw) {
   } catch {
     return null;
   }
+}
+
+function isQuotaSnapshot(data) {
+  return (
+    Boolean(data) &&
+    (Array.isArray(data) || Array.isArray(data.sections) || Array.isArray(data.accounts))
+  );
+}
+
+function isSpendingResponse(data) {
+  return Boolean(data) && Array.isArray(data.apiSpending);
 }
 
 function repoBasename(dir) {
@@ -156,11 +209,26 @@ export default class OrkestMod extends View {
     this.chiefStatus = null;
     this.peers = [];
     this.quotaAccounts = [];
+    this.accountApiUsage = [];
     this.apiUsage = [];
     this.apiSpending = [];
     this.quotaFetchedAtMs = 0;
     this.quotaUpdatedAt = "";
     this.quotaFailed = false;
+    this.quotaRetryAt = 0;
+    this.spendingFetchedAtMs = 0;
+    this.spendingUpdatedAt = "";
+    this.spendingFailed = false;
+    this.spendingRetryAt = 0;
+    this.isFetchingSpending = false;
+    this.quotaActive = 0;
+    this.spendingActive = 0;
+    this.quotaReadSeq = 0;
+    this.spendingReadSeq = 0;
+    this.quotaAppliedSeq = 0;
+    this.spendingAppliedSeq = 0;
+    this.usageModes = new Map();
+    this.splitFlagChecks = new Map();
     this.showScreen = false;
     this.screenLines = [];
     this.screenTerminal = "";
@@ -233,12 +301,12 @@ export default class OrkestMod extends View {
     });
   }
 
-  refreshSoon(cx, { forceQuota = false } = {}) {
+  refreshSoon(cx, { forceQuota = false, forceSpending = forceQuota } = {}) {
     this.pollBackoffStep = 0;
     this.pollChanged = false;
 
     cx.spawn(async (asyncCx) => {
-      await this.refreshAll(asyncCx, { forceQuota });
+      await this.refreshAll(asyncCx, { forceQuota, forceSpending });
     });
   }
 
@@ -288,7 +356,7 @@ export default class OrkestMod extends View {
         this.pollBackoffStep = 0;
         this.pollChanged = false;
 
-        await this.refreshAll(asyncCx);
+        await this.refreshAll(asyncCx, { forceQuota: this.mode === "usage" });
         return;
       }
       default: {
@@ -326,14 +394,21 @@ export default class OrkestMod extends View {
 
   async runOrkJson(args, timeout = 7000) {
     const result = await this.execOrk(args, timeout);
-    if (result.code !== 0) return null;
-    return parseJsonSafe(result.stdout);
+    if (isSplitUsageArgs(args)) {
+      const checks = (this.splitFlagChecks ||= new Map());
+      const key = JSON.stringify(args);
+      checks.delete(key);
+      checks.set(key, flagRejected(result));
+      while (checks.size > MAX_SPLIT_CHECKS) checks.delete(checks.keys().next().value);
+    }
+    if (result?.code !== 0) return null;
+    return parseJsonSafe(result?.stdout);
   }
 
   async readPaneCache() {
     this.cacheChecked = Date.now();
     try {
-      const data = await this.runOrkJson(["quota", "--json", "--pane-cache"]);
+      const data = await this.runCoalescedUsage(["quota", "--json", "--pane-cache"], 7000);
       if (!Array.isArray(data?.accounts) || !data.sessions) throw new Error("Cache unavailable");
       this.paneCache = data;
       if (!this.quotaUpdatedAt && Array.isArray(data.sections)) {
@@ -354,6 +429,7 @@ export default class OrkestMod extends View {
   publishTelemetry() {
     const snapshot = buildTelemetrySnapshot(this.chiefStatus, this.quotaAccounts);
     snapshot.quotaFailed = this.quotaFailed;
+    snapshot.spendingFailed = this.spendingFailed;
     snapshot.byTerminal = Object.fromEntries(
       terminals().map((term) => [term.address, activeUsage(term, this.paneCache)]),
     );
@@ -363,11 +439,303 @@ export default class OrkestMod extends View {
     setShared("orkest.telemetry", snapshot);
   }
 
-  async refreshAll(cx, { forceQuota = false } = {}) {
-    if (this.isRefreshing || this.isDisposed) return;
+  usageStamp(ms) {
+    const stamp = new Date(ms);
+    return `${stamp.getMonth() + 1}/${stamp.getDate()} · ${String(stamp.getHours()).padStart(2, "0")}:${String(stamp.getMinutes()).padStart(2, "0")}`;
+  }
+
+  usageRuntimeLegacy() {
+    const modes = (this.usageModes ||= new Map());
+    return modes.get(this.orkBin || "") === "legacy";
+  }
+
+  setUsageRuntimeLegacy(legacy) {
+    const modes = (this.usageModes ||= new Map());
+    modes.set(this.orkBin || "", legacy ? "legacy" : "split");
+  }
+
+  usageRuntimeSplit() {
+    const modes = this.usageModes;
+    return (modes instanceof Map ? modes.get(this.orkBin || "") : undefined) === "split";
+  }
+
+  walletSinceArgs() {
+    const args = [];
+    for (const wallet of API_WALLETS) {
+      const reading = this.walletReading(wallet.id);
+      if (Number.isFinite(Date.parse(reading?.at))) {
+        args.push(`--${wallet.id}-since`, reading.at);
+      }
+    }
+    return args;
+  }
+
+  walletSinceKey() {
+    return JSON.stringify(
+      API_WALLETS.map((wallet) => {
+        const reading = this.walletReading(wallet.id);
+        return Number.isFinite(Date.parse(reading?.at)) ? reading.at : "";
+      }),
+    );
+  }
+
+  legacyUsageArgs(force) {
+    const args = ["quota", "--json", ...this.walletSinceArgs()];
+    if (force) args.push("--refresh");
+    return args;
+  }
+
+  usageRuntimeKey() {
+    if (this.usageRuntimeLegacy()) return "legacy";
+    if (this.usageRuntimeSplit()) return "split";
+    return "";
+  }
+
+  // Identical quota reads share one CLI process within compatible desktop
+  // views (same runtime, binary and account context). Forced reads have
+  // different args and therefore stay distinct from ordinary refreshes.
+  runCoalescedUsage(args, timeout) {
+    if (!isCoalescibleRead(args)) return this.runOrkJson(args, timeout);
+    const key = JSON.stringify([
+      this.orkBin || "",
+      this.usageRuntimeKey(),
+      home(),
+      appHome(),
+      args,
+    ]);
+    const existing = readFlights.get(key);
+    if (existing) return existing;
+    let promise;
+    promise = (async () => {
+      try {
+        return await this.runOrkJson(args, timeout);
+      } finally {
+        if (readFlights.get(key) === promise) readFlights.delete(key);
+      }
+    })();
+    readFlights.set(key, promise);
+    return promise;
+  }
+
+  // An older CLI rejects the split flags. Only lock compatibility to that
+  // runtime when its response proves the flags were unknown.
+  splitFlagsRejected(args) {
+    if (!isSplitUsageArgs(args)) return false;
+    const checks = this.splitFlagChecks;
+    if (!(checks instanceof Map)) return false;
+    return checks.get(JSON.stringify(args)) === true;
+  }
+
+  rebuildApiUsage() {
+    const accountUsage = Array.isArray(this.accountApiUsage) ? this.accountApiUsage : [];
+    const spendingUsage = normalizeApiUsage(
+      { apiSpending: Array.isArray(this.apiSpending) ? this.apiSpending : [] },
+      { stale: Boolean(this.spendingFailed) },
+    );
+    this.apiUsage = [...accountUsage, ...spendingUsage];
+  }
+
+  applyApiSpending(items, at) {
+    const list = Array.isArray(items) ? items : [];
+    const priorByKey = new Map();
+    const previous = Array.isArray(this.apiSpending) ? this.apiSpending : [];
+    for (const item of previous) {
+      const key = spendingKey(item);
+      if (key) priorByKey.set(key, item);
+    }
+    this.apiSpending = list.map((item) => {
+      if (item?.unavailable !== true) return item;
+      const key = spendingKey(item);
+      const prior = key ? priorByKey.get(key) : null;
+      if (
+        prior &&
+        Number.isFinite(prior.amount) &&
+        prior.unit &&
+        (prior.unavailable !== true || prior.stale === true)
+      ) {
+        return { ...prior, unavailable: true, stale: true };
+      }
+      return item;
+    });
+    if (list.length > 0 && !list.some(isAvailableSpending)) {
+      this.markSpendingFailure();
+      return false;
+    }
+    this.spendingFailed = false;
+    this.spendingRetryAt = 0;
+    this.spendingFetchedAtMs = at;
+    this.spendingUpdatedAt = this.usageStamp(at);
+    this.rebuildApiUsage();
+    return true;
+  }
+
+  applyQuotaSnapshot(quotaData, at, { legacy = false, sinceKey } = {}) {
+    this.quotaAccounts = normalizeQuotaAccounts(quotaData);
+    this.accountApiUsage = normalizeApiUsage(quotaData, { includeSpending: false });
+    this.showingCache = false;
+    this.quotaFailed = false;
+    this.quotaRetryAt = 0;
+    this.quotaFetchedAtMs = at;
+    this.quotaUpdatedAt = this.usageStamp(at);
+    if (legacy && sinceKey !== undefined && sinceKey !== this.walletSinceKey()) {
+      this.spendingFetchedAtMs = 0;
+      this.rebuildApiUsage();
+    } else if (legacy) {
+      this.applyApiSpending(Array.isArray(quotaData.apiSpending) ? quotaData.apiSpending : [], at);
+    } else {
+      this.rebuildApiUsage();
+    }
+  }
+
+  applySpendingResponse(spendingData, { at = Date.now(), sinceKey } = {}) {
+    if (!Array.isArray(spendingData?.apiSpending)) {
+      this.markSpendingFailure();
+      return "failed";
+    }
+    if (sinceKey !== undefined && sinceKey !== this.walletSinceKey()) {
+      this.spendingFetchedAtMs = 0;
+      return "superseded";
+    }
+    return this.applyApiSpending(spendingData.apiSpending, at) ? "applied" : "failed";
+  }
+
+  markQuotaFailure() {
+    this.quotaFailed = true;
+    this.quotaRetryAt = Date.now() + QUOTA_TTL_MS;
+  }
+
+  markSpendingFailure() {
+    this.spendingFailed = true;
+    this.spendingRetryAt = Date.now() + QUOTA_TTL_MS;
+    this.rebuildApiUsage();
+  }
+
+  spawnQuotaRefresh(cx, { force = false, legacy = false } = {}) {
+    const seq = (this.quotaReadSeq = (this.quotaReadSeq || 0) + 1);
+    this.isFetchingQuota = true;
+    this.quotaActive = (this.quotaActive || 0) + 1;
+    if (legacy) {
+      this.isFetchingSpending = true;
+      this.spendingActive = (this.spendingActive || 0) + 1;
+    }
+    cx.spawn(async (quotaCx) => {
+      try {
+        let splitArgs = null;
+        let data;
+        let usedLegacy = legacy;
+        let sinceKey = this.walletSinceKey();
+        if (legacy) {
+          data = await this.runCoalescedUsage(this.legacyUsageArgs(force), QUOTA_TIMEOUT_MS);
+        } else {
+          splitArgs = ["quota", "--json", "--no-spending"];
+          if (force) splitArgs.push("--refresh");
+          data = await this.runCoalescedUsage(splitArgs, QUOTA_TIMEOUT_MS);
+          if (this.isDisposed) return;
+          if (isQuotaSnapshot(data) && Array.isArray(data.apiSpending)) {
+            usedLegacy = true;
+            this.setUsageRuntimeLegacy(true);
+          } else if (isQuotaSnapshot(data)) {
+            this.setUsageRuntimeLegacy(false);
+          } else if (!this.usageRuntimeSplit() && this.splitFlagsRejected(splitArgs)) {
+            sinceKey = this.walletSinceKey();
+            data = await this.runCoalescedUsage(this.legacyUsageArgs(force), QUOTA_TIMEOUT_MS);
+            if (this.isDisposed) return;
+            if (isQuotaSnapshot(data)) {
+              usedLegacy = true;
+              if (this.splitFlagsRejected(splitArgs)) this.setUsageRuntimeLegacy(true);
+            }
+          }
+        }
+        if (this.isDisposed || seq < (this.quotaAppliedSeq || 0)) return;
+        this.quotaAppliedSeq = seq;
+        if (isQuotaSnapshot(data)) {
+          this.applyQuotaSnapshot(data, Date.now(), { legacy: usedLegacy, sinceKey });
+          await this.readPaneCache();
+        } else {
+          this.markQuotaFailure();
+          if (legacy || usedLegacy) this.markSpendingFailure();
+        }
+        if (!checking() && !this.isDisposed) this.publishTelemetry();
+      } catch {
+        if (!this.isDisposed && seq >= (this.quotaAppliedSeq || 0)) {
+          this.quotaAppliedSeq = seq;
+          this.markQuotaFailure();
+          if (legacy) this.markSpendingFailure();
+          if (!checking()) this.publishTelemetry();
+        }
+      } finally {
+        this.quotaActive = Math.max(0, (this.quotaActive || 1) - 1);
+        this.isFetchingQuota = this.quotaActive > 0;
+        if (legacy) {
+          this.spendingActive = Math.max(0, (this.spendingActive || 1) - 1);
+          this.isFetchingSpending = this.spendingActive > 0;
+        }
+        if (!this.isDisposed) quotaCx.notify();
+      }
+    });
+  }
+
+  spawnSpendingRefresh(cx, { force = false } = {}) {
+    const seq = (this.spendingReadSeq = (this.spendingReadSeq || 0) + 1);
+    let sinceKey = this.walletSinceKey();
+    this.isFetchingSpending = true;
+    this.spendingActive = (this.spendingActive || 0) + 1;
+    cx.spawn(async (spendingCx) => {
+      try {
+        const args = ["quota", "--json", "--spending-only", ...this.walletSinceArgs()];
+        if (force) args.push("--refresh");
+        let data = await this.runCoalescedUsage(args, SPENDING_TIMEOUT_MS);
+        if (this.isDisposed) return;
+        if (
+          !isSpendingResponse(data) &&
+          !this.usageRuntimeSplit() &&
+          this.splitFlagsRejected(args)
+        ) {
+          sinceKey = this.walletSinceKey();
+          const legacyData = await this.runCoalescedUsage(
+            this.legacyUsageArgs(force),
+            SPENDING_TIMEOUT_MS,
+          );
+          if (this.isDisposed) return;
+          if (isQuotaSnapshot(legacyData)) {
+            data = {
+              apiSpending: Array.isArray(legacyData.apiSpending) ? legacyData.apiSpending : [],
+            };
+            if (this.splitFlagsRejected(args)) this.setUsageRuntimeLegacy(true);
+          } else {
+            data = null;
+          }
+        }
+        if (this.isDisposed || seq < (this.spendingAppliedSeq || 0)) return;
+        this.spendingAppliedSeq = seq;
+        const outcome = this.applySpendingResponse(data, { at: Date.now(), sinceKey });
+        if (outcome !== "superseded" && !checking() && !this.isDisposed) {
+          this.publishTelemetry();
+        }
+      } catch {
+        if (!this.isDisposed && seq >= (this.spendingAppliedSeq || 0)) {
+          this.spendingAppliedSeq = seq;
+          this.markSpendingFailure();
+          if (!checking()) this.publishTelemetry();
+        }
+      } finally {
+        this.spendingActive = Math.max(0, (this.spendingActive || 1) - 1);
+        this.isFetchingSpending = this.spendingActive > 0;
+        if (!this.isDisposed) spendingCx.notify();
+      }
+    });
+  }
+
+  async refreshAll(cx, { forceQuota = false, forceSpending = forceQuota } = {}) {
+    if (this.isDisposed) return;
+    if (this.isRefreshing) {
+      if (forceQuota) this.pendingForceQuota = true;
+      if (forceSpending) this.pendingForceSpending = true;
+      return;
+    }
     const nowStarted = Date.now();
     this.isRefreshing = true;
-    if (forceQuota) {
+    if (forceQuota || forceSpending) {
       this.pollBackoffStep = 0;
       this.pollChanged = false;
     }
@@ -376,18 +744,27 @@ export default class OrkestMod extends View {
       if (this.mode === "usage") await this.refreshBalances();
       if (this.isDisposed) return;
       const now = Date.now();
+      const quotaFetched = this.quotaFetchedAtMs || 0;
+      const spendingFetched = this.spendingFetchedAtMs || 0;
       const shouldFetchQuota =
         forceQuota ||
         (this.mode === "usage" &&
-          (!this.quotaRetryAt || now >= this.quotaRetryAt) &&
-          (this.quotaFetchedAtMs === 0 || now - this.quotaFetchedAtMs >= QUOTA_TTL_MS));
+          now >= (this.quotaRetryAt || 0) &&
+          (quotaFetched === 0 || now - quotaFetched >= QUOTA_TTL_MS));
+      const shouldFetchSpending =
+        forceSpending ||
+        (this.mode === "usage" &&
+          now >= (this.spendingRetryAt || 0) &&
+          (spendingFetched === 0 || now - spendingFetched >= QUOTA_TTL_MS));
 
       if (
         (!this.cacheChecked && !this.quotaUpdatedAt) ||
         (this.cacheChecked &&
           now - this.cacheChecked >= QUOTA_TTL_MS &&
           !this.isFetchingQuota &&
-          !shouldFetchQuota)
+          !this.isFetchingSpending &&
+          !shouldFetchQuota &&
+          !shouldFetchSpending)
       ) {
         await this.readPaneCache();
         cx.notify();
@@ -406,50 +783,20 @@ export default class OrkestMod extends View {
         this.publishTelemetry();
       }
 
-      if (shouldFetchQuota && !this.isFetchingQuota) {
-        this.isFetchingQuota = true;
-        cx.spawn(async (quotaCx) => {
-          try {
-            const args = ["quota", "--json"];
-            for (const wallet of API_WALLETS) {
-              const reading = this.walletReading(wallet.id);
-              if (Number.isFinite(Date.parse(reading?.at))) {
-                args.push(`--${wallet.id}-since`, reading.at);
-              }
-            }
-            if (forceQuota) args.push("--refresh");
-            const quotaData = await this.runOrkJson(args, 45_000);
-            if (this.isDisposed) return;
-            if (
-              !Array.isArray(quotaData?.sections) &&
-              !Array.isArray(quotaData?.accounts) &&
-              !Array.isArray(quotaData)
-            ) {
-              this.quotaFailed = true;
-              return;
-            }
-            const accounts = normalizeQuotaAccounts(quotaData);
-            const usage = normalizeApiUsage(quotaData);
-            this.apiSpending = Array.isArray(quotaData.apiSpending) ? quotaData.apiSpending : [];
-            this.showingCache = false;
-            this.quotaAccounts = accounts;
-            this.apiUsage = usage;
-            this.quotaFailed = false;
-            this.quotaFetchedAtMs = Date.now();
-            const stamp = new Date(this.quotaFetchedAtMs);
-            this.quotaUpdatedAt = `${stamp.getMonth() + 1}/${stamp.getDate()} · ${String(stamp.getHours()).padStart(2, "0")}:${String(stamp.getMinutes()).padStart(2, "0")}`;
-            await this.readPaneCache();
-            if (!checking() && !this.isDisposed) this.publishTelemetry();
-          } catch {
-            this.quotaFailed = true;
-          } finally {
-            this.quotaRetryAt = this.quotaFailed ? Date.now() + QUOTA_TTL_MS : 0;
-            this.isFetchingQuota = false;
-
-            if (this.quotaFailed && !this.isDisposed && !checking()) this.publishTelemetry();
-            if (!this.isDisposed) quotaCx.notify();
-          }
-        });
+      if (this.usageRuntimeLegacy()) {
+        if (
+          (shouldFetchQuota || shouldFetchSpending) &&
+          (forceQuota || forceSpending || !this.isFetchingQuota)
+        ) {
+          this.spawnQuotaRefresh(cx, { force: forceQuota || forceSpending, legacy: true });
+        }
+      } else {
+        if (shouldFetchQuota && (forceQuota || !this.isFetchingQuota)) {
+          this.spawnQuotaRefresh(cx, { force: forceQuota });
+        }
+        if (shouldFetchSpending && (forceSpending || !this.isFetchingSpending)) {
+          this.spawnSpendingRefresh(cx, { force: forceSpending });
+        }
       }
 
       const { rows } = this.directory(true);
@@ -471,7 +818,7 @@ export default class OrkestMod extends View {
       this.pollChanged = isChanged;
       const counts = summarizeCounts(rows);
       const hasActive = counts.working > 0 || counts.blocked > 0;
-      if (isChanged || hasActive || this.mode === "usage" || forceQuota) {
+      if (isChanged || hasActive || this.mode === "usage" || forceQuota || forceSpending) {
         this.pollBackoffStep = 0;
       } else {
         this.pollBackoffStep = Math.min(4, (this.pollBackoffStep || 0) + 1);
@@ -509,6 +856,18 @@ export default class OrkestMod extends View {
       this.nextPollAt = nowStarted + this.pollDelayMs();
       this.isRefreshing = false;
       cx.notify();
+      if (!this.isDisposed && (this.pendingForceQuota || this.pendingForceSpending)) {
+        const isForceQuota = Boolean(this.pendingForceQuota);
+        const isForceSpending = Boolean(this.pendingForceSpending);
+        this.pendingForceQuota = false;
+        this.pendingForceSpending = false;
+        cx.spawn(async (forceCx) => {
+          await this.refreshAll(forceCx, {
+            forceQuota: isForceQuota,
+            forceSpending: isForceSpending,
+          });
+        });
+      }
     }
   }
 
@@ -795,11 +1154,18 @@ export default class OrkestMod extends View {
     this.drawerFocus.focus();
 
     cx.notify();
+    const now = Date.now();
+    const spendingMs = this.spendingFetchedAtMs;
+    const spendingStale =
+      spendingMs === 0 ||
+      this.spendingFailed ||
+      (Number.isFinite(spendingMs) && now - spendingMs >= QUOTA_TTL_MS);
     if (
       open &&
       (!this.quotaFetchedAtMs ||
         this.quotaFailed ||
-        Date.now() - this.quotaFetchedAtMs >= QUOTA_TTL_MS)
+        now - this.quotaFetchedAtMs >= QUOTA_TTL_MS ||
+        spendingStale)
     ) {
       this.refreshSoon(cx);
     }
@@ -2399,9 +2765,13 @@ export default class OrkestMod extends View {
       const previous = this.walletReading(id);
       this.externalBalances.set(id, parseJsonSafe(raw));
       const current = this.walletReading(id);
-      if (previous?.at !== current?.at || previous?.amount !== current?.amount) {
-        this.quotaFetchedAtMs = 0;
+      if (previous?.at === current?.at && previous?.amount === current?.amount) {
+        continue;
       }
+
+      this.quotaFetchedAtMs = 0;
+      this.spendingFetchedAtMs = 0;
+      this.spendingRetryAt = 0;
     }
   }
 
@@ -2419,17 +2789,21 @@ export default class OrkestMod extends View {
     this.editingWallet = null;
     this.focusHandle.focus();
     this.quotaFetchedAtMs = 0;
+    this.spendingFetchedAtMs = 0;
+    this.spendingRetryAt = 0;
     this.bannerText = "";
     cx.notify();
+  }
+
+  walletSpendingSource(label) {
+    const source = (this.apiSpending || []).find((item) => item.label === label);
+    return source && this.spendingFailed ? { ...source, stale: true } : source;
   }
 
   renderApiWallet(wallet, t) {
     const key = `orkest.balance.${wallet.id}`;
     const reading = this.walletReading(wallet.id);
-    const balance = walletBalance(
-      reading,
-      this.apiSpending.find((item) => item.label === wallet.label),
-    );
+    const balance = walletBalance(reading, this.walletSpendingSource(wallet.label));
     const isEditing = this.editingWallet === key;
     const action = balance ? "Edit" : "Set balance";
     return v_flex()
@@ -2587,13 +2961,34 @@ export default class OrkestMod extends View {
       );
     const spending = column()
       .child(heading("API spending"))
+      .when(Boolean(this.spendingFailed), (el) =>
+        el.child(
+          div()
+            .px(GUTTER)
+            .pb(6)
+            .text_size(TYPE.meta)
+            .text_color(t.blocked)
+            .child(
+              this.spendingUpdatedAt || (this.apiSpending || []).length > 0
+                ? "Spending refresh failed · showing stale data"
+                : "Spending refresh failed · try again",
+            ),
+        ),
+      )
       .when(usage.length === 0, (el) =>
         el.child(div().p(12).text_size(TYPE.body).text_color(t.muted).child("No spending reports")),
       )
       .children(
         usage.map((acc) =>
           this.renderAmount(acc, acc.amount, t.working, t, mono, [
-            [acc.source, formatRelativeAge(acc.fetchedAt), acc.period].filter(Boolean).join(" · "),
+            [
+              acc.source,
+              formatRelativeAge(acc.fetchedAt),
+              acc.period,
+              acc.stale || (this.spendingFailed ? "Stale" : ""),
+            ]
+              .filter(Boolean)
+              .join(" · "),
           ]),
         ),
       );
@@ -2620,7 +3015,7 @@ export default class OrkestMod extends View {
                   : cacheLabel,
               ),
           )
-          .when(this.isFetchingQuota, (el) =>
+          .when(this.isFetchingQuota || this.isFetchingSpending, (el) =>
             el.child(div().text_size(TYPE.meta).text_color(t.working).child("Updating…")),
           ),
       )
@@ -2634,8 +3029,8 @@ export default class OrkestMod extends View {
             .text_color(t.blocked)
             .child(
               this.quotaUpdatedAt || this.showingCache
-                ? "Refresh failed · showing stale data"
-                : "Refresh failed · try again",
+                ? "Quota refresh failed · showing stale data"
+                : "Quota refresh failed · try again",
             ),
         ),
       )

@@ -87,7 +87,7 @@ def capture(state: dict[str, Any], directory: Path, args: Any, runner: Any, supp
     elif args.command:
         with support.workspace_lease(repository, runner.default_agent_cache_dir()) as lease:
             before, identity = (
-                runner.git_state(repository, state["task_spec"]["track_paths"]),
+                runner.git_state(repository, state["task_spec"].get("audit_paths", state["task_spec"]["track_paths"])),
                 runner.git_identity(repository),
             )
             result = runner.run_verification_commands(
@@ -99,7 +99,7 @@ def capture(state: dict[str, Any], directory: Path, args: Any, runner: Any, supp
                 lease=lease,
             )
             after, after_identity = (
-                runner.git_state(repository, state["task_spec"]["track_paths"]),
+                runner.git_state(repository, state["task_spec"].get("audit_paths", state["task_spec"]["track_paths"])),
                 runner.git_identity(repository),
             )
         record.update(
@@ -161,7 +161,9 @@ def validate_source(source: dict[str, Any], state: dict[str, Any], runner: Any) 
                     raise ValueError("actual check output changed")
         repository = Path(state["repository"])
         if (
-            runner.git_state(repository, state["task_spec"]["track_paths"])["fingerprint"]
+            runner.git_state(repository, state["task_spec"].get("audit_paths", state["task_spec"]["track_paths"]))[
+                "fingerprint"
+            ]
             != source["workspace_fingerprint"]
             or runner.git_identity(repository) != source["git_identity"]
         ):

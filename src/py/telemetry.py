@@ -18,6 +18,19 @@ from typing import Any
 Z_95 = 1.959963984540054
 FAILURE_STATUSES = {"FAILED", "FAILURE", "VERIFICATION_FAILED", "PARTIAL"}
 NON_QUALITY_OUTCOMES = {"dry_run", "native_handoff", "not_run", "preflight_failed", "provider_quota_exhausted"}
+COMPLETION_STATUSES = {"COMPLETE", "COMPLETED"}
+ACCEPTANCE_STATUSES = {"ACCEPTED", "ACCEPT"}
+VERIFICATION_PASS_STATUSES = {"PASSED", "PASS", "SUCCESS", "SUCCEEDED"}
+KNOWN_FAILURE_OUTCOMES = FAILURE_STATUSES | {
+    "BLOCKED",
+    "CANCELLED",
+    "ERROR",
+    "HISTORY_VIOLATION",
+    "REJECTED",
+    "SCOPE_VIOLATION",
+    "TIMED_OUT",
+    "VERIFICATION_MUTATION",
+}
 WINDOW_14D_SECONDS = 14 * 86400
 DEGRADATION_MIN_QUALITY_RUNS = 5
 DEGRADATION_MIN_DROP = 0.15
@@ -53,7 +66,13 @@ def _mapping(value: Any) -> dict[str, Any]:
 
 
 def _field(result: dict[str, Any], key: str) -> Any:
-    for source in (result, _mapping(result.get("route")), _mapping(result.get("request"))):
+    for source in (
+        result,
+        _mapping(result.get("route")),
+        _mapping(result.get("request")),
+        _mapping(result.get("metadata")),
+        _mapping(result.get("task_spec")),
+    ):
         value = source.get(key)
         if value is not None:
             return value
@@ -69,11 +88,26 @@ def _label(value: Any) -> str:
 
 
 def _task_archetype(result: dict[str, Any]) -> str:
-    for key in ("task_archetype", "role"):
+    for key in ("task_archetype", "task_category", "category", "role"):
         value = _field(result, key)
         if value is not None and str(value).strip():
             return str(value).strip()
     return "unspecified"
+
+
+def _task_category(result: dict[str, Any]) -> str | None:
+    for source in (
+        result,
+        _mapping(result.get("task_spec")),
+        _mapping(result.get("metadata")),
+        _mapping(result.get("route")),
+        _mapping(result.get("request")),
+    ):
+        for key in ("task_category", "run_category", "category"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
 
 
 def _requested_model(result: dict[str, Any]) -> str | None:
@@ -116,6 +150,69 @@ def _verification_failed(result: dict[str, Any]) -> bool:
         if isinstance(status, str) and status.strip().upper() in FAILURE_STATUSES:
             return True
     return False
+
+
+def _outcome_values(result: dict[str, Any]) -> tuple[Any, ...]:
+    review = _mapping(result.get("review"))
+    return review.get("task_outcome"), result.get("task_outcome"), review.get("status"), result.get("status")
+
+
+def _completed_run(result: dict[str, Any]) -> bool:
+    """Raw run completion, kept distinct from external verification and explicit acceptance."""
+    if not _is_quality_run(result):
+        return False
+    return any(
+        isinstance(value, str) and value.strip().upper() in COMPLETION_STATUSES for value in _outcome_values(result)
+    )
+
+
+def _explicitly_accepted(result: dict[str, Any]) -> bool:
+    """Only an explicit acceptance signal counts; raw completion never implies acceptance."""
+    if not _is_quality_run(result):
+        return False
+    if any(
+        isinstance(value, str) and value.strip().upper() in ACCEPTANCE_STATUSES for value in _outcome_values(result)
+    ):
+        return True
+    if result.get("accepted") is True:
+        return True
+    review = _mapping(result.get("review"))
+    for decision in (review.get("decision"), result.get("decision")):
+        if isinstance(decision, str) and decision.strip().upper() in ACCEPTANCE_STATUSES:
+            return True
+    return False
+
+
+def _verification_state(result: dict[str, Any]) -> str:
+    """External verification status: passed, failed, or unknown when the receipt carries no verdict."""
+    review = _mapping(result.get("review"))
+    passed = False
+    for verification in (result.get("verification"), review.get("verification")):
+        if verification is True:
+            passed = True
+        elif isinstance(verification, dict):
+            if verification.get("passed") is True:
+                passed = True
+            status = verification.get("status")
+            if isinstance(status, str) and status.strip().upper() in VERIFICATION_PASS_STATUSES:
+                passed = True
+        elif isinstance(verification, str) and verification.strip().upper() in VERIFICATION_PASS_STATUSES:
+            passed = True
+    if _verification_failed(result):
+        return "failed"
+    return "passed" if passed else "unknown"
+
+
+def _unknown_outcome(result: dict[str, Any]) -> bool:
+    if not _is_quality_run(result):
+        return False
+    if _completed_run(result) or _explicitly_accepted(result):
+        return False
+    if _verification_state(result) in {"passed", "failed"}:
+        return False
+    return not any(
+        isinstance(value, str) and value.strip().upper() in KNOWN_FAILURE_OUTCOMES for value in _outcome_values(result)
+    )
 
 
 def _attempt_count(result: dict[str, Any]) -> int | None:
@@ -258,9 +355,20 @@ def summarize_runs(
         quality_run_count = len(quality_values)
         accepted_count = sum(_accepted(value) for value in quality_values)
         first_pass_count = sum(_first_pass(value, _accepted(value)) for value in quality_values)
+        completed_count = sum(_completed_run(value) for value in quality_values)
+        explicitly_accepted_count = sum(_explicitly_accepted(value) for value in quality_values)
+        verification_states = [_verification_state(value) for value in quality_values]
+        verified_count = sum(state == "passed" for state in verification_states)
+        verification_failed_count = sum(state == "failed" for state in verification_states)
+        verification_unknown_count = sum(state == "unknown" for state in verification_states)
+        unknown_count = sum(_unknown_outcome(value) for value in quality_values)
+        task_categories = sorted({category for value in values if (category := _task_category(value)) is not None})
         durations = [duration for value in values if (duration := _duration_ms(value)) is not None]
         first_pass_rate = round(first_pass_count / quality_run_count, 6) if quality_run_count else 0.0
         accepted_rate = round(accepted_count / quality_run_count, 6) if quality_run_count else 0.0
+        completion_rate = round(completed_count / quality_run_count, 6) if quality_run_count else 0.0
+        explicit_acceptance_rate = round(explicitly_accepted_count / quality_run_count, 6) if quality_run_count else 0.0
+        verification_rate = round(verified_count / quality_run_count, 6) if quality_run_count else 0.0
         bound = wilson_lower_bound(accepted_count, quality_run_count)
 
         quality_14d = [
@@ -294,6 +402,8 @@ def summarize_runs(
         rows.append(
             {
                 "task_archetype": archetype,
+                "task_category": task_categories[0] if len(task_categories) == 1 else None,
+                "task_categories": task_categories,
                 "engine": engine,
                 "model": model,
                 "effort": effort,
@@ -303,6 +413,15 @@ def summarize_runs(
                 "first_pass_runs": first_pass_count,
                 "first_pass_rate": first_pass_rate,
                 "accepted_rate": accepted_rate,
+                "completed_runs": completed_count,
+                "completion_rate": completion_rate,
+                "externally_verified_runs": verified_count,
+                "verification_failed_runs": verification_failed_count,
+                "verification_unknown_runs": verification_unknown_count,
+                "external_verification_rate": verification_rate,
+                "explicitly_accepted_runs": explicitly_accepted_count,
+                "explicit_acceptance_rate": explicit_acceptance_rate,
+                "unknown_runs": unknown_count,
                 "wilson_lb_95": round(bound, 6) if bound is not None else None,
                 "rolling_14d_runs": rolling_14d_runs,
                 "rolling_14d_success_rate": rolling_14d_rate,

@@ -1,15 +1,20 @@
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 
 import { expandHome } from "./exec.mjs";
 
-async function openAiCosts(key, start, end, request) {
+function opaqueSourceId(...parts) {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+async function openAiCosts(key, start, end, request, timeoutMs) {
   if (!key) throw new Error("Missing admin key");
   const url = new URL("https://api.openai.com/v1/organization/costs");
   url.searchParams.set("start_time", String(start));
   url.searchParams.set("end_time", String(end));
   url.searchParams.set("limit", "31");
-  const signal = AbortSignal.timeout(10_000);
+  const signal = AbortSignal.timeout(timeoutMs);
   const cursors = new Set();
   let amount = 0;
   for (;;) {
@@ -89,28 +94,51 @@ async function geminiCosts({ file, projectId, serviceId }, start, end, since) {
 
 export async function apiSpending(
   config,
-  { now = new Date(), env = process.env, request = fetch, since = {} } = {},
+  { now = new Date(), env = process.env, request = fetch, since = {}, timeoutMs = 10_000 } = {},
 ) {
   const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1000;
   const end = Math.floor(now.getTime() / 1000);
+  const readTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10_000;
   const sources = [];
-  if (config?.openai === true) sources.push(["openai", "OpenAI API"]);
-  if (config?.gemini) sources.push(["gemini", "Gemini API"]);
+  if (config?.openai === true) sources.push(["openai", "OpenAI API", ""]);
+  if (config?.gemini) {
+    const { projectId, serviceId } = config.gemini;
+    const sourceId = projectId && serviceId ? opaqueSourceId("gemini", projectId, serviceId) : "";
+    sources.push(["gemini", "Gemini API", sourceId]);
+  }
   return Promise.all(
-    sources.map(async ([id, label]) => {
-      const period = { label, start: new Date(start * 1000).toISOString(), end: now.toISOString() };
+    sources.map(async ([id, label, sourceId]) => {
+      const period = {
+        label,
+        ...(sourceId && { sourceId }),
+        start: new Date(start * 1000).toISOString(),
+        end: now.toISOString(),
+      };
       // Round up so a charge from before the reading is never included.
-      const from = Math.ceil(Date.parse(since[id]) / 1000);
+      const from = Math.ceil(Date.parse(since?.[id]) / 1000);
       const isValid = from > 0 && from < end;
       try {
         let costs;
         if (id === "openai") {
-          const read = async (timestamp) => {
-            try {
-              return await openAiCosts(env.OPENAI_ADMIN_KEY, timestamp, end, request);
-            } catch {
-              return { unavailable: true };
+          const reads = new Map();
+          const read = (timestamp) => {
+            if (!reads.has(timestamp)) {
+              const pending = (async () => {
+                try {
+                  return await openAiCosts(
+                    env.OPENAI_ADMIN_KEY,
+                    timestamp,
+                    end,
+                    request,
+                    readTimeout,
+                  );
+                } catch {
+                  return { unavailable: true };
+                }
+              })();
+              reads.set(timestamp, pending);
             }
+            return reads.get(timestamp);
           };
           costs = await Promise.all([read(start), isValid && read(from)]);
         } else {

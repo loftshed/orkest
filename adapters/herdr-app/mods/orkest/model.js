@@ -1111,7 +1111,15 @@ export function walletBalance(reading, source) {
   if (!reading.at) return { ...manual, detail: `${reading.date} · Save again to estimate` };
   if (!source) return { ...manual, detail: `${reading.date} · Spending not configured` };
   const costs = source.sinceReading;
-  if (!costs || costs.at !== reading.at || costs.unavailable || !Number.isFinite(costs.amount)) {
+  if (
+    source.unavailable === true ||
+    source.stale === true ||
+    !costs ||
+    costs.at !== reading.at ||
+    costs.stale === true ||
+    costs.unavailable ||
+    !Number.isFinite(costs.amount)
+  ) {
     return { ...manual, detail: `${reading.date} · Awaiting costs` };
   }
   const [unit, value] = amount.split(" ", 2);
@@ -1127,7 +1135,7 @@ export function walletBalance(reading, source) {
 }
 
 // Spend is cumulative and belongs to the account, independently of its wallet and limits.
-export function normalizeApiUsage(payload) {
+export function normalizeApiUsage(payload, { includeSpending = true, stale = false } = {}) {
   const accounts = Array.isArray(payload?.accounts) ? payload.accounts : [];
   const usage = accounts
     .filter(
@@ -1143,9 +1151,16 @@ export function normalizeApiUsage(payload) {
       source: "Provider API",
       fetchedAt: Date.parse(account.fetchedAt),
     }));
-  if (!Array.isArray(payload?.apiSpending)) return usage;
+  if (!includeSpending || !Array.isArray(payload?.apiSpending)) return usage;
   for (const item of payload.apiSpending) {
-    const isAvailable = !item.unavailable && Number.isFinite(item.amount) && Boolean(item.unit);
+    // A retained prior reading remains visible, but is marked stale and unusable as an estimate.
+    const isRetained =
+      item.unavailable === true &&
+      item.stale === true &&
+      Number.isFinite(item.amount) &&
+      Boolean(item.unit);
+    const isAvailable =
+      isRetained || (!item.unavailable && Number.isFinite(item.amount) && Boolean(item.unit));
     const since = item.start ? `Since ${item.start.slice(0, 10)} UTC` : "Period unavailable";
     const period = item.latestUsage
       ? `Month to date · net · latest usage ${item.latestUsage.slice(0, 10)}`
@@ -1154,6 +1169,7 @@ export function normalizeApiUsage(payload) {
       label: item.label,
       provider: item.label.split(" ", 1)[0],
       amount: isAvailable ? `${item.unit} ${item.amount.toFixed(2)}` : "Unavailable",
+      stale: item.stale === true || stale ? "Stale" : "",
       source: item.label.startsWith("Gemini") ? "Cloud export" : "Costs API",
       fetchedAt: Date.parse(item.end),
       period,
@@ -1656,17 +1672,34 @@ export function quotaWindow(percent, remaining, reset, resetAt, now = Date.now()
 
 // The closed drawer only summarizes the last snapshot. Never add provider polling here.
 export function usageSummary(
-  { quotaAccounts, quotaFailed, quotaUpdatedAt, quotaFetchedAtMs, isFetchingQuota, apiUsage },
+  {
+    quotaAccounts,
+    quotaFailed,
+    quotaUpdatedAt,
+    quotaFetchedAtMs,
+    isFetchingQuota,
+    apiUsage,
+    spendingFailed = false,
+    spendingUpdatedAt = "",
+    spendingFetchedAtMs = 0,
+  },
   now = Date.now(),
 ) {
   if (quotaFailed) return { label: "Refresh failed", warning: true };
   if (isFetchingQuota) return { label: "Updating…" };
-  if (!quotaUpdatedAt) return { label: "Quotas & balances" };
+  if (spendingFailed) return { label: "Spending refresh failed", warning: true };
+  if (!quotaUpdatedAt && !spendingUpdatedAt) return { label: "Quotas & balances" };
   if (quotaFetchedAtMs && now - quotaFetchedAtMs >= 300_000)
     return {
       label: "Cached · " + formatRelativeAge(quotaFetchedAtMs, now) + " ago",
       warning: true,
     };
+  if (spendingFetchedAtMs && now - spendingFetchedAtMs >= 300_000)
+    return {
+      label: "Spending cached · " + formatRelativeAge(spendingFetchedAtMs, now) + " ago",
+      warning: true,
+    };
+  if (!quotaUpdatedAt) return { label: "Balances & spend" };
   let lowest;
   let isMissing = false;
   for (const row of quotaAccounts) {
@@ -1699,6 +1732,65 @@ export function usageSummary(
   return { label: "No quota data", warning: true };
 }
 
+// Never infer remote percentages from local accounts.
+function remoteUsage(labels, now) {
+  const raw = labels["orkest.quota"];
+  if (!raw || (labels["orkest.planner"] && labels["orkest.executor"])) return;
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!Array.isArray(data)) return;
+  const [session, harness, model, row] = data;
+  if (
+    !session ||
+    session !== labels["orkest.session"] ||
+    !["claude", "codex", "gemini"].includes(harness) ||
+    harness !== labels["orkest.harness"] ||
+    !model ||
+    model !== labels["orkest.model"] ||
+    !Number.isSafeInteger(row?.at) ||
+    typeof row.stale !== "boolean" ||
+    row.at > now ||
+    now - row.at >= 3_600_000
+  )
+    return;
+  const stale = row.stale || now - row.at >= (harness === "gemini" ? 660_000 : 300_000);
+  const parts = [];
+  const resets = [];
+  let warning = stale;
+  for (const period of ["7d", "5h"]) {
+    const pct = row[period];
+    const at = row[period + "Reset"];
+    if (at != null && (!Number.isSafeInteger(at) || at <= now)) {
+      warning = true;
+      parts.push(period + " stale");
+      continue;
+    }
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) continue;
+    parts.push(period + " " + Math.floor(pct) + "%");
+    resets.push(period + " " + quotaWindow(pct, true, "", at, now).reset);
+    warning ||= pct <= 15;
+  }
+  if (parts.length === 0 && !stale) return;
+  const lastValue = parts.findLastIndex((part) => part.endsWith("%"));
+  if (lastValue !== -1) parts[lastValue] += " left";
+  const label = (stale ? "Stale · " : "") + (parts.join(" · ") || "Remote");
+  return {
+    remoteSnapshot: { raw, session, harness, model },
+    label,
+    warning,
+    hint: [
+      "Remote · " + model,
+      label,
+      ...resets,
+      "Recorded " + formatRelativeAge(row.at, now),
+    ].join("\n"),
+  };
+}
+
 // The active terminal, not the selected card, owns the collapsed reading.
 export function activeUsage(term, cache, now = Date.now()) {
   const labels = term?.labels || {};
@@ -1708,7 +1800,8 @@ export function activeUsage(term, cache, now = Date.now()) {
     .replace("claude-code", "claude");
   const name = compactModelLabel(model) || harnessLabel(harness);
   const state = (text) => ({ label: text, hint: name + " · " + text, warning: text === "Stale" });
-  if (term?.machine || term?.address?.includes("/")) return state("Remote · unavailable");
+  if (term?.machine || term?.address?.includes("/"))
+    return remoteUsage(labels, now) ?? state("Remote · unavailable");
   if (cache === undefined) return state("Loading…");
   if (!cache || !term || (labels["orkest.planner"] && labels["orkest.executor"]))
     return state("Unavailable");

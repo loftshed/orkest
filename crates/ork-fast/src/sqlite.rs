@@ -351,6 +351,22 @@ pub fn invoke_room_store_bridge(
         }
         cmd.arg(id);
     }
+    invoke_store(cmd, stdin_payload)
+}
+
+pub(crate) fn invoke_work_store_bridge(
+    base: &Path,
+    operation: &str,
+    request: Option<&Value>,
+) -> Option<Value> {
+    let mut cmd = Command::new(paths::node_binary());
+    cmd.arg(plugin_bin_path("work-store.mjs")?)
+        .arg(operation)
+        .arg(base);
+    invoke_store(cmd, request)
+}
+
+fn invoke_store(mut cmd: Command, stdin_payload: Option<&Value>) -> Option<Value> {
     if stdin_payload.is_some() {
         cmd.stdin(std::process::Stdio::piped());
     } else {

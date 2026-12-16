@@ -1594,6 +1594,18 @@ fn bind_hc(
     }
 
     if changed && let Some(ref bin) = ctx.binary {
+        // Send only the bound session's passive percentage reading. Clear it on reuse.
+        let quota = if matches!(harness_str.as_str(), "claude" | "codex" | "gemini")
+            && peer["session"] == session
+            && peer["harness"] == harness_str
+            && (planner.is_empty() || executor.is_empty())
+        {
+            crate::quota_line::peer_usage(peer, &model_str)
+                .map(|reading| json!([session, harness_str, model_str, reading]).to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let mut cmd = Command::new(bin);
         cmd.args([
             "label",
@@ -1610,6 +1622,7 @@ fn bind_hc(
             &format!("orkest.task={task_str}"),
             &format!("orkest.room={matched_room_id}"),
             &format!("orkest.session={session}"),
+            &format!("orkest.quota={quota}"),
             "--json",
         ])
         .env("HC_TERMINAL_SOCKET", &ctx.socket)
@@ -2183,6 +2196,22 @@ mod tests {
         peer["herdrPaneId"] = json!("w1:p9");
         peer["orcaPaneKey"] = json!("orca-1");
         peer["terminalServer"] = json!("orkest-label-0123456789ab");
+        guard.set("MONITOR_CACHE_DIR", dir.path.to_str().unwrap());
+        guard.set(
+            "MONITOR_CONFIG",
+            dir.path.join("config.json").to_str().unwrap(),
+        );
+        peer["accountHome"] = json!("/synthetic/profile");
+        std::fs::write(
+            dir.path.join("snapshot.json"),
+            json!({"accounts":{"fixture":{
+                "provider":"claude","accountHome":"/synthetic/profile","ok":true,
+                "fetchedAt":(now_epoch_f64()*1000.0) as i64,
+                "windows":[{"id":"week","windowMins":10080,"remainingPct":47}]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
         save_peer(&base, &peer);
 
         guard.remove("HERDR_ENV");
@@ -2226,6 +2255,13 @@ mod tests {
         assert!(logged.contains("orkest.goal="), "{logged}");
         assert!(logged.contains("orkest.executor="), "{logged}");
 
+        assert!(
+            logged.contains(r#"orkest.quota=["hc-session-1","claude","sonnet-4","#),
+            "{logged}"
+        );
+        assert!(logged.contains(r#""7d":47"#), "{logged}");
+        assert!(!logged.contains("/synthetic/profile"));
+
         // Second bind with identical state should not re-spawn `hc label`.
         assert!(bind_terminal(
             &base,
@@ -2238,5 +2274,19 @@ mod tests {
             std::fs::read_to_string(&log_path).unwrap().lines().count(),
             1
         );
+        // An ambiguous account must actively clear a previously displayed allowance.
+        let mut ambiguous = stored;
+        ambiguous["accountHome"] = Value::Null;
+        save_peer(&base, &ambiguous);
+        assert!(bind_terminal(
+            &base,
+            "hc-session-1".to_string(),
+            Some("claude"),
+            &json!({"model":"sonnet-4", "effort":"high"}),
+            true,
+        ));
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.lines().last().unwrap().contains("orkest.quota= --json"));
     }
 }

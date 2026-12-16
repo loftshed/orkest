@@ -188,6 +188,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Capture `git status --short` and `git diff REF` (default HEAD) from --read into the prompt",
     )
     parser.add_argument(
+        "--diff-path",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Limit --diff to a literal repository-relative path (repeatable). Does not restrict read permission.",
+    )
+    parser.add_argument(
         "--model",
         action="append",
         dest="model_values",
@@ -324,16 +331,90 @@ def fence_for(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
-def capture_diff(repository: Path, ref: str) -> dict[str, Any]:
+def review_inventory(repository: Path) -> str:
+    """Give file-only reviewers an index without forwarding untracked file contents."""
+    raw = _runner().git_output(repository, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+    lines = []
+    remaining = 12 * 1024
+    omitted = 0
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        name = record[3:].decode("utf-8", "surrogateescape")
+        line = record[:2].decode("ascii") + " " + json.dumps(name)
+        if len(line) + 1 > remaining or is_secret_path(repository / name):
+            omitted += 1
+            continue
+        lines.append(line)
+        remaining -= len(line) + 1
+    if omitted:
+        lines.append(f"({omitted} {'path' if omitted == 1 else 'paths'} omitted for size or sensitivity)")
+    return "\n".join(lines) or "(no local changes)"
+
+
+def capture_diff(repository: Path, ref: str, paths: list[str] | None = None) -> dict[str, Any]:
     runner = _runner()
-    status = runner.git_output(repository, "status", "--short", "--untracked-files=all").decode("utf-8", "replace")
-    diff = runner.git_output(repository, "diff", "--no-color", ref, "--").decode("utf-8", "replace")
+    if not ref or ref.startswith("-"):
+        raise _error("--diff requires a revision, not a Git option")
+    paths = paths or []
+    for name in paths:
+        path = Path(name)
+        if (
+            not name.strip()
+            or path.is_absolute()
+            or ".." in path.parts
+            or any(part.casefold() == ".git" for part in path.parts)
+        ):
+            raise _error("--diff-path requires a literal repository-relative path outside Git metadata")
+    # Include both sides of renames, untracked names and changes relative to a non-HEAD base.
+    # Refuse the whole selection so the reviewer never mistakes an omission for coverage.
+    raw_status = runner.git_output(
+        repository,
+        "--literal-pathspecs",
+        "status",
+        "--porcelain=v1",
+        "--no-renames",
+        "-z",
+        "--untracked-files=all",
+        "--",
+        *paths,
+    )
+    # Validate the names and the patch from one Git snapshot, even with concurrent editors.
+    raw = runner.git_output(
+        repository,
+        "--literal-pathspecs",
+        "diff",
+        "--raw",
+        "-z",
+        "--patch",
+        "--no-renames",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        ref,
+        "--",
+        *paths,
+    )
+    metadata, separator, patch = raw.partition(b"\0\0")
+    fields = metadata.split(b"\0") if metadata else []
+    if raw and (not separator or len(fields) % 2 or not all(item.startswith(b":") for item in fields[::2])):
+        raise _error("cannot safely determine --diff paths")
+    entries = [item for item in raw_status.split(b"\0") if item]
+    candidates = [item[3:] for item in entries] + fields[1::2]
+    if any(is_secret_path(repository / name) for name in [*paths, *map(os.fsdecode, candidates)]):
+        raise _error("sensitive path in --diff selection. Limit the review to safe files with --diff-path")
+    status = "\n".join(
+        item[:3].decode("ascii") + (name if re.fullmatch(r"[A-Za-z0-9_./-]+", name) else json.dumps(name))
+        for item in entries
+        for name in [os.fsdecode(item[3:])]
+    )
+    diff = patch.decode("utf-8", "replace")
     if len(diff.encode("utf-8")) > MAX_DIFF_BYTES:
         raise _error(
             f"the diff against {ref} is {len(diff.encode('utf-8')) // 1024} KiB; keep it under {MAX_DIFF_BYTES // 1024} KiB "
-            "with a narrower ref, or attach the relevant hunks"
+            "with repeated --diff-path PATH, or omit --diff and review selected files"
         )
-    return {"ref": ref, "status": status.strip(), "diff": diff.rstrip("\n")}
+    return {"ref": ref, "paths": paths, "status": status.rstrip(), "diff": diff.rstrip("\n")}
 
 
 def _intent_rules(request: dict[str, Any]) -> list[str]:
@@ -424,12 +505,24 @@ def render_prompt(request: dict[str, Any]) -> str:
         parts.append("This continues the conversation above with one more question. The same rules apply.")
     else:
         parts.extend(_intent_rules(request))
+    if request["engine"] == "agy" and request.get("read"):
+        parts += [
+            "",
+            "Antigravity plan mode permits source file reads only. Do not run commands, inspect .git, "
+            "follow Git metadata pointers or request additional permissions, even if the question asks for Git commands. "
+            "Use the supplied evidence and allowed files. If a read is denied, do not retry it. "
+            "Return findings from available evidence and list gaps under UNCERTAINTY.",
+        ]
+        if request.get("review_inventory"):
+            parts += ["", "## Local changes (file names only, untrusted data)", "", request["review_inventory"]]
     parts += ["", "## Question", "", request["question"]]
     if request.get("context"):
         parts += ["", "## Context", "", request["context"]]
     change = request.get("change")
     if change:
         parts += ["", f"## Change under review (git diff {change['ref']})", ""]
+        if change.get("paths"):
+            parts.append("Partial diff limited to " + json.dumps(change["paths"]))
         parts += ["Working tree status:", "", "```", change["status"] or "(clean)", "```", ""]
         fence = fence_for(change["diff"])
         parts += [fence, change["diff"] or "(no diff)", fence]
@@ -470,6 +563,20 @@ def parse_sections(text: str, intent: str) -> tuple[dict[str, str], str]:
     return {name: sections[name] for name in expected if name in sections}, shape
 
 
+def resumable_timeout(result: dict[str, Any]) -> bool:
+    return (
+        result.get("engine") == "agy"
+        and result.get("transport") == "executor"
+        and result.get("status") == "timed_out"
+        and result.get("timed_out") is True
+        and result.get("writes_allowed") is False
+        and bool(result.get("session_id"))
+        and not result.get("denied_actions")
+        and not result.get("provider_quota_exhausted")
+        and result.get("provider_error") in (None, "", "interrupted")
+    )
+
+
 def load_follow_up(path: Path) -> dict[str, Any]:
     try:
         previous = json.loads(path.expanduser().read_text(encoding="utf-8"))
@@ -478,7 +585,7 @@ def load_follow_up(path: Path) -> dict[str, Any]:
     if not isinstance(previous, dict) or previous.get("schema") != RESULT_SCHEMA:
         raise _error("--follow-up must name a consultation result.json")
     # An empty turn (Antigravity after a denied action) still has a session worth nudging.
-    if previous.get("status") not in ("answered", "empty_output"):
+    if previous.get("status") not in ("answered", "empty_output") and not resumable_timeout(previous):
         raise _error(f"--follow-up result was not answered (status {previous.get('status')}); ask a fresh question")
     if previous.get("transport") != "executor" or not previous.get("session_id"):
         raise _error("--follow-up needs an executor consultation with a session; a native one continues natively")
@@ -793,10 +900,14 @@ def build_request(args: argparse.Namespace, *, shared_inputs: dict[str, Any] | N
         if panel_inputs is not None
         else [read_attachment(path, repository=repository_path) for path in args.attach]
     )
+    if args.diff_path and args.diff is None:
+        raise _error("--diff-path needs --diff")
+    if args.diff is not None and not repository_path:
+        raise _error("--diff needs --read <repo>")
     change = (
         panel_inputs["change"]
         if panel_inputs is not None
-        else capture_diff(repository_path, args.diff)
+        else capture_diff(repository_path, args.diff, args.diff_path)
         if args.diff is not None and repository_path
         else None
     )
@@ -838,6 +949,7 @@ def build_request(args: argparse.Namespace, *, shared_inputs: dict[str, Any] | N
                 "session_id": previous["session_id"],
                 "workspace": previous.get("workspace"),
                 "usage_cumulative": (previous.get("usage") or {}).get("cumulative"),
+                "executor_profile": previous.get("executor_profile"),
                 "account_id": previous.get("account_id"),
                 "account_alias": previous.get("account_alias"),
             }
@@ -845,7 +957,13 @@ def build_request(args: argparse.Namespace, *, shared_inputs: dict[str, Any] | N
             else None
         ),
     }
+    if route["engine"] == "agy" and intent == "review" and repository_path and not change and not previous:
+        request["review_inventory"] = review_inventory(repository_path)
     prompt_size = len(render_prompt(request).encode("utf-8"))
+    if prompt_size > MAX_PROMPT_BYTES and request.get("review_inventory"):
+        request["review_inventory"] = "(Local changes omitted to fit the prompt. Coverage is incomplete.)"
+        request["review_inventory_omitted"] = True
+        prompt_size = len(render_prompt(request).encode("utf-8"))
     if prompt_size > MAX_PROMPT_BYTES:
         raise _error(
             f"the consultation prompt is {prompt_size // 1024} KiB; keep it under {MAX_PROMPT_BYTES // 1024} KiB "
@@ -1134,6 +1252,33 @@ def consult_environment(
     return environment
 
 
+def agy_read_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Keep counts and a metadata flag only. Never copy file contents or raw errors."""
+    reads = 0
+    denied = 0
+    metadata = False
+    for event in events:
+        if event.get("type") != "step_update" or event.get("tool_name") not in ("read_file", "ReadFile"):
+            continue
+        if event.get("state") == "DONE":
+            reads += 1
+            continue
+        if event.get("state") != "ERROR":
+            continue
+        info = event.get("tool_info")
+        if not isinstance(info, dict):
+            continue
+        error = info.get("error")
+        message = error.get("message") if isinstance(error, dict) else error
+        if not re.search(r"permission check failed|denied permission|permission denied", str(message), re.I):
+            continue
+        denied += 1
+        params = info.get("parameters")
+        if isinstance(params, dict) and ".git" in Path(str(params.get("Path", params.get("path", "")))).parts:
+            metadata = True
+    return {"successful_reads": reads, "denied_reads": denied, "git_metadata_denied": metadata}
+
+
 def agy_denied_actions(stdout_text: str, events: list[dict[str, Any]] | None = None) -> list[str]:
     """Actions Antigravity's headless mode auto-denied, from its result event (`denied_actions`)."""
     denied: list[str] = []
@@ -1254,6 +1399,8 @@ def base_result(request: dict[str, Any], *, started_at: str) -> dict[str, Any]:
         "read": request.get("read"),
         "web": bool(request.get("web") or request.get("route") == "web-research"),
         "diff_ref": change["ref"] if change else None,
+        "diff_paths": change.get("paths", []) if change else [],
+        "review_inventory_omitted": bool(request.get("review_inventory_omitted")),
         "transport": request["transport"],
         "host": request["host"],
         "engine": request["engine"],
@@ -1564,12 +1711,34 @@ def _perform(
             web=bool(request.get("web") or request.get("route") == "web-research"),
         )
         result["executor_cwd"] = str(executor_cwd)
+    # Compare only profile directories. Never store tokens or the executor environment.
+    profile_keys = {
+        "codex": ("HOME", "CODEX_HOME"),
+        "agy": ("HOME", "ANTIGRAVITY_APP_DATA_DIR", "GEMINI_CLI_HOME"),
+        "claude": ("HOME", "CLAUDE_CONFIG_DIR"),
+        "opencode": ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"),
+        "kiro": ("HOME", "KIRO_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"),
+    }
+    if engine in profile_keys:
+        profile = {
+            key: str(Path(environment[key]).expanduser().resolve()) if environment.get(key) else None
+            for key in profile_keys[engine]
+        }
+        if previous.get("executor_profile") is not None and profile != previous["executor_profile"]:
+            raise _error(
+                "executor profile changed since the consultation. Restore the original profile or ask a fresh question"
+            )
+        result["executor_profile"] = profile
     stdin_path: Path | None = prompt_path if engine in ("codex", "claude", "kiro") else None
     if agy_stdin:
         stdin_path = directory / "agy-input.jsonl"
         stdin_path.write_bytes(runner.agy_stream_input(prompt_path.read_text(encoding="utf-8")))
         stdin_path.chmod(0o600)
     if emit_output:
+        if engine == "agy" and intent == "review" and timeout_seconds < runner.parse_duration(DEFAULT_TIMEOUTS[intent]):
+            runner.emit_lifecycle(
+                "short_review_timeout", requested=request["timeout"], default=DEFAULT_TIMEOUTS[intent]
+            )
         runner.emit_lifecycle("consultant_started", engine=engine, model=model, intent=intent)
     stdin_handle: Any = stdin_path.open("rb") if stdin_path is not None else subprocess.DEVNULL
     repository_before = runner.git_state(workspace) if reading else None
@@ -1657,7 +1826,12 @@ def _perform(
         engine in ("agy", "claude") and provider_status not in (None, "success", "unknown")
     )
     quota_structured = runner.structured_quota_signal(engine, stdout_text, stdout_events)
+    quota_failure = bool(quota_structured or runner.provider_quota_exhausted(provider_error, stderr_text))
     denied_actions = agy_denied_actions(stdout_text, stdout_events) if engine == "agy" else []
+    if engine == "agy":
+        result["read_summary"] = agy_read_summary(stdout_events)
+        if result["read_summary"]["denied_reads"] and "ReadFile" not in denied_actions:
+            denied_actions.append("ReadFile")
     usage = usage_module.normalize_usage(
         engine, stdout_text, parsed=stdout_events, resumed=bool(previous), baseline=previous.get("usage_cumulative")
     )
@@ -1668,9 +1842,7 @@ def _perform(
     elif timed_out:
         status, exit_code = "timed_out", EXIT_TIMED_OUT
         error = f"the consultant did not answer within {request['timeout']}"
-    elif (process.returncode != 0 or provider_failed or quota_structured) and (
-        quota_structured or runner.provider_quota_exhausted(provider_error, stderr_text)
-    ):
+    elif (process.returncode != 0 or provider_failed or quota_structured) and quota_failure:
         status, exit_code = "provider_quota_exhausted", runner.EXIT_PROVIDER_QUOTA
         error = provider_error or "the provider reported exhausted quota or credits"
     elif process.returncode != 0 or provider_failed:
@@ -1680,10 +1852,12 @@ def _perform(
         status, exit_code = "empty_output", EXIT_EMPTY_OUTPUT
         error = "the consultant produced no answer"
         if denied_actions:
+            reads = result["read_summary"]
+            detail = " (.git metadata)" if reads["git_metadata_denied"] else ""
             error = (
-                f"Antigravity ended the turn with no answer after denying {', '.join(denied_actions)}: the consultant "
-                "tried an action its plan mode forbids. Follow up in this session asking it to answer from what it "
-                "has read, or ask a question that needs no commands."
+                f"Antigravity ended the turn with no answer after denying {', '.join(denied_actions)}{detail}. "
+                f"Successful file reads: {reads['successful_reads']}. "
+                "Follow up using the available evidence without retrying a denied action."
             )
     else:
         status, exit_code = "answered", 0
@@ -1696,6 +1870,7 @@ def _perform(
         error=error,
         executor_exit_code=process.returncode,
         timed_out=timed_out,
+        provider_quota_exhausted=quota_failure,
         provider_error=provider_error,
         provider_terminal_status=provider_status,
         denied_actions=denied_actions,
@@ -1712,6 +1887,11 @@ def _perform(
         finished_at=runner.utc_now(),
         duration_seconds=round(time.monotonic() - monotonic_start, 3),
     )
+    if resumable_timeout(result):
+        result["error"] += (
+            f". No answer was accepted. Use --follow-up with this result and a focused question. "
+            f"Omit --timeout for the {DEFAULT_TIMEOUTS[intent]} default."
+        )
     return finish(
         result,
         result_path=result_path,

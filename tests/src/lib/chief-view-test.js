@@ -514,7 +514,7 @@ describe("chief compose line", () => {
     typeText(chief, "x");
     expect(chief.handleKey("\u{1B}")).toBe(true);
     expect(chief.prompt).toBeNull();
-    expect(chief.notice).toBe("Reply cancelled.");
+    expect(chief.notice).toBe("Reply cancelled; nothing was sent.");
   });
 
   it("filters terminal control characters out of typed text", () => {
@@ -689,6 +689,7 @@ describe("chief room close arming", () => {
     chief.handleKey("\u{1B}[B");
     expect(chief.selectedKey).toBe("room:room-docs");
     expect(chief.handleKey("x")).toBe(true);
+    expect(chief.notice).toContain("stop tracking");
     expect(chief.notice).toContain("Press x again");
     nowMs += 2000;
     expect(chief.handleKey("x")).toEqual({ type: "chief-close-room", roomId: "room-docs" });
@@ -715,6 +716,8 @@ describe("chief room close arming", () => {
     const chief = view();
     chief.handleKey("x");
     expect(chief.notice).toContain("still working");
+    expect(chief.notice).toContain("stopping tracking");
+    expect(chief.notice).toContain("archived");
     expect(chief.roomClose).toBeUndefined();
     chief.handleKey("x");
     expect(chief.roomClose).toBeUndefined();
@@ -795,6 +798,8 @@ describe("chief compose and drawer rendering", () => {
     expect(output).toContain("tail-marker");
     expect(output).toContain("question");
     expect(output).toContain("Enter sends");
+    expect(output).toContain("quiet update");
+    expect(output).toContain("no wake");
   });
 
   it("keeps the selection and the prompt visible at a short height with long CJK names", () => {
@@ -817,9 +822,10 @@ describe("chief compose and drawer rendering", () => {
     const chief = view();
     chief.handleKey("?");
     const help = text(chief.render(48));
-    for (const word of ["Filter", "attention", "Reply", "Chief desk", "Close the selected"]) {
+    for (const word of ["Filter", "attention", "Reply", "Chief desk", "Stop tracking"]) {
       expect(help).toContain(word);
     }
+    expect(help).toContain("archive");
   });
 
   it("hit-tests the rerendered frame after a resize", () => {

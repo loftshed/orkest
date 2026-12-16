@@ -69,6 +69,13 @@ class WorkTests(unittest.TestCase):
             item, actor or self.worker, "submit", evidence="commit abc123", verification="6 focused tests pass"
         )
 
+    def test_invalid_item_with_optional_keys_is_rejected_before_indexing(self):
+        item = self.create()
+        item.pop("id")
+        for malformed in (item, {**item, "id": []}, {**item, "id": ""}):
+            with self.assertRaises(mailbox.MailboxError):
+                work._validated_items([malformed])
+
     def test_only_one_simultaneous_claim_wins(self):
         item = self.create()
         context = multiprocessing.get_context("spawn")

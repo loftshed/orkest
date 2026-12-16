@@ -106,7 +106,11 @@ describe("ork side (side missions)", () => {
       expect(parsed.options.engine).toBe("codex");
       expect(parsed.options.model).toBe("gpt-5.6-sol");
       expect(parsed.options.allowPaths).toEqual(["src", "tests"]);
+      expect(parsed.options.allowPathsExplicit).toBe(true);
       expect(parsed.rawIdea).toBe("refactor parser");
+      const implicit = parseSideArgs(["fix parser"]);
+      expect(implicit.options.allowPaths).toEqual(["."]);
+      expect(implicit.options.allowPathsExplicit).toBe(false);
     });
   });
 
@@ -119,6 +123,32 @@ describe("ork side (side missions)", () => {
       expect(res.status).toBe("help");
       expect(printed).toContain("Usage: ork side");
       expect(res.help).toBe(SIDE_HELP);
+    });
+
+    it("never treats status, dry-run or other flags as work", async () => {
+      const calls = [];
+      for (const args of [
+        ["status", "--issue"],
+        ["status", "--execute"],
+        ["run", "--prompt", "--dry-run"],
+        ["--engine", "--dry-run", "fix it"],
+        ["run", "--status", "fix it"],
+      ]) {
+        await expect(
+          sideCommand(args, {
+            cwd: repoDir,
+            mailboxDir,
+            cacheDir,
+            runCommand: (...argv) => {
+              calls.push(argv);
+            },
+          }),
+        ).rejects.toMatchObject({ exitCode: 2 });
+      }
+      expect(calls).toHaveLength(0);
+      const parsed = parseSideArgs(["run", "--investigate", "--prompt=--literal"]);
+      expect(parsed.rawIdea).toBe("--literal");
+      expect(parsed.action).toBe("run");
     });
 
     it("supports --dry-run without running external commands", async () => {
@@ -1531,6 +1561,402 @@ describe("ork side (side missions)", () => {
           env: { PATH: process.env.PATH, HOME: callerHome, MONITOR_CONFIG: badMonitorCfg },
         }),
       ).toThrow(/Failed to parse policy JSON/);
+    });
+  });
+
+  describe("side write scope ceiling", () => {
+    function syntheticRunner(calls) {
+      return (cmd, args, opts) => {
+        calls.push({ cmd, args, cwd: opts.cwd });
+        if (cmd === "git" && args[0] === "rev-parse") {
+          return { status: 0, stdout: `${repoDir}\n`, stderr: "" };
+        }
+        if (cmd === "git" && args[0] === "worktree" && args[1] === "add") {
+          fs.mkdirSync(args[4], { recursive: true });
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "python3" && args.includes("init")) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({ status: "active", task_id: "task-synthetic" }),
+            stderr: "",
+          };
+        }
+        if (cmd === "python3" && args.includes("dispatch")) {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              run_id: "run-synthetic",
+              engine: "codex",
+              model: "gpt:sol",
+            }),
+            stderr: "",
+          };
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      };
+    }
+
+    function readSideSpec(shortId) {
+      return JSON.parse(
+        fs.readFileSync(path.join(cacheDir, "side-missions", `side-${shortId}-spec.json`), "utf8"),
+      );
+    }
+
+    it("emits user_scope alongside allow_paths for explicit execute --allow-paths", async () => {
+      const calls = [];
+      const res = await sideCommand(
+        ["--execute", "--allow-paths", "src,tests", "--json", "fix the parser"],
+        {
+          cwd: repoDir,
+          mailboxDir,
+          cacheDir,
+          shortId: "scope01",
+          runCommand: syntheticRunner(calls),
+        },
+      );
+      expect(res.status).toBe("dispatched");
+      const spec = readSideSpec("scope01");
+      expect(spec.scope_owner).toBe("worker");
+      expect(spec.allow_paths).toEqual(["src", "tests"]);
+      expect(spec.user_scope).toEqual(["src", "tests"]);
+    });
+
+    it("keeps the unrestricted default when --allow-paths is omitted", async () => {
+      const calls = [];
+      const res = await sideCommand(["--execute", "--json", "fix the parser"], {
+        cwd: repoDir,
+        mailboxDir,
+        cacheDir,
+        shortId: "scope02",
+        runCommand: syntheticRunner(calls),
+      });
+      expect(res.status).toBe("dispatched");
+      const spec = readSideSpec("scope02");
+      expect(spec.scope_owner).toBe("worker");
+      expect(spec.allow_paths).toEqual(["."]);
+      expect(spec).not.toHaveProperty("user_scope");
+    });
+
+    it("keeps investigate read-only even when --allow-paths is supplied", async () => {
+      const calls = [];
+      const res = await sideCommand(
+        ["--investigate", "--allow-paths", "src,tests", "--json", "trace the parser"],
+        {
+          cwd: repoDir,
+          mailboxDir,
+          cacheDir,
+          shortId: "scope03",
+          runCommand: syntheticRunner(calls),
+        },
+      );
+      expect(res.status).toBe("dispatched");
+      const spec = readSideSpec("scope03");
+      expect(spec.scope_owner).toBe("conductor");
+      expect(spec.allow_paths).toEqual([]);
+      expect(spec).not.toHaveProperty("user_scope");
+      expect(calls.some((call) => call.args.includes("worktree"))).toBe(false);
+      expect(fs.existsSync(path.join(repoDir, ".worktrees"))).toBe(false);
+    });
+
+    it.each([
+      ["empty value", ["--execute", "--allow-paths", "", "fix the parser"]],
+      ["whitespace value", ["--execute", "--allow-paths=   ", "fix the parser"]],
+      ["empty entry", ["--execute", "--allow-paths", "src,,tests", "fix the parser"]],
+      ["trailing comma", ["--execute", "--allow-paths=src,", "fix the parser"]],
+      ["missing value at end", ["--execute", "--allow-paths"]],
+      ["missing value before option", ["--execute", "--allow-paths", "--json", "fix the parser"]],
+      ["parent escape", ["--execute", "--allow-paths", "../outside", "fix the parser"]],
+      ["nested escape", ["--execute", "--allow-paths", "src/../../etc", "fix the parser"]],
+      ["absolute path", ["--execute", "--allow-paths", "/etc", "fix the parser"]],
+      ["git directory", ["--execute", "--allow-paths", ".git/hooks", "fix the parser"]],
+      [
+        "backslash escape",
+        ["--execute", "--allow-paths", String.raw`..\outside`, "fix the parser"],
+      ],
+    ])("rejects %s before creating a workspace", async (_label, argv) => {
+      const calls = [];
+      await expect(
+        sideCommand([...argv, "--json"], {
+          cwd: repoDir,
+          mailboxDir,
+          cacheDir,
+          shortId: "scope-bad",
+          runCommand: (cmd, args) => {
+            calls.push([cmd, args]);
+            throw new Error("validation must run before any command");
+          },
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      expect(calls).toHaveLength(0);
+      expect(fs.existsSync(path.join(repoDir, ".worktrees"))).toBe(false);
+    });
+  });
+
+  describe("side status and explicit run/prompt contract", () => {
+    function writeMissionHandle(sideId, taskStatus = "active") {
+      const sideBase = path.join(cacheDir, "side-missions");
+      const missionDir = path.join(sideBase, sideId);
+      fs.mkdirSync(missionDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(sideBase, `${sideId}-spec.json`),
+        JSON.stringify({
+          objective: "[Side Mission] Trace token retry",
+          current_state:
+            "Side mission dispatched via ork side (investigate mode): trace token retry",
+          repository_root: repoDir,
+        }),
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(missionDir, "task.json"),
+        JSON.stringify({
+          schema: "agent-executor.task.v1",
+          task_id: `task-${sideId}`,
+          repository: repoDir,
+          status: taskStatus,
+          task_spec: {
+            objective: "[Side Mission] Trace token retry",
+            current_state:
+              "Side mission dispatched via ork side (investigate mode): trace token retry",
+            repository_root: repoDir,
+          },
+          runs: [
+            {
+              run_id: `run-${sideId}`,
+              request_id: `${sideId}-run-1`,
+              kind: "investigation",
+              status: taskStatus,
+              engine: "codex",
+              model: "gpt:sol",
+            },
+          ],
+        }),
+        "utf8",
+      );
+      return missionDir;
+    }
+
+    it("distinguishes a finished worker from pending collection and rejects a different request", async () => {
+      const id = "side-finished";
+      const directory = writeMissionHandle(id);
+      const file = path.join(directory, "task.json");
+      const state = JSON.parse(fs.readFileSync(file, "utf8"));
+      const result = path.join(directory, "result.json");
+      fs.writeFileSync(result, JSON.stringify({ status: "completed" }));
+      state.runs[0].result_path = result;
+      fs.writeFileSync(file, JSON.stringify(state));
+      const inspect = () => sideCommand(["status", id, "--json"], { cacheDir, cwd: repoDir });
+      expect((await inspect()).mission).toMatchObject({ status: "completed", runStatus: "active" });
+      state.runs[0].request_id = "another-request";
+      fs.writeFileSync(file, JSON.stringify(state));
+      expect((await inspect()).mission.status).toBe("unreadable");
+    });
+
+    it("reports existing local task handles read-only for bare and explicit status", async () => {
+      const missionDir = writeMissionHandle("side-status01");
+      const before = fs
+        .readdirSync(path.join(cacheDir, "side-missions"))
+        .sort((a, b) => a.localeCompare(b));
+
+      const bare = await sideCommand(["--json"], {
+        cacheDir,
+        cwd: repoDir,
+        runCommand: () => {
+          throw new Error("status must not execute commands");
+        },
+      });
+      expect(bare).toMatchObject({
+        schema: "ork.side.v1",
+        action: "status",
+        mode: "status",
+        readOnly: true,
+        count: 1,
+      });
+      expect(bare.missions[0]).toMatchObject({
+        sideId: "side-status01",
+        status: "active",
+        mode: "investigate",
+        title: "Trace token retry",
+        taskId: "task-side-status01",
+        runId: "run-side-status01",
+        taskDir: missionDir,
+      });
+
+      const explicit = await sideCommand(["status", "side-status01", "--json"], {
+        cacheDir,
+        cwd: repoDir,
+      });
+      expect(explicit.mission).toMatchObject({ sideId: "side-status01", status: "active" });
+      const byTaskDir = await sideCommand(["status", "--task-dir", missionDir, "--json"], {
+        cacheDir,
+        cwd: repoDir,
+      });
+      expect(byTaskDir.missions.map((mission) => mission.sideId)).toEqual(["side-status01"]);
+      expect(
+        fs.readdirSync(path.join(cacheDir, "side-missions")).sort((a, b) => a.localeCompare(b)),
+      ).toEqual(before);
+    });
+
+    it("refuses unknown or ambiguous status selectors instead of acting elsewhere", async () => {
+      writeMissionHandle("side-select01");
+      await expect(
+        sideCommand(["status", "side-missing", "--json"], { cacheDir, cwd: repoDir }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        sideCommand(["status", "--task-dir", path.join(tmpDir, "other-task"), "--json"], {
+          cacheDir,
+          cwd: repoDir,
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+    });
+
+    it("accepts explicit run and --prompt syntax while refusing bare run and ambiguous tokens", async () => {
+      const runDry = await sideCommand(
+        ["run", "--prompt", "fix the parser", "--dry-run", "--json"],
+        { cwd: repoDir, mailboxDir, cacheDir },
+      );
+      expect(runDry).toMatchObject({
+        status: "dry_run",
+        mode: "execute",
+        idea: "fix the parser",
+      });
+
+      const promptDry = await sideCommand(
+        ["--prompt", "why does token refresh retry twice?", "--dry-run", "--json"],
+        { cwd: repoDir, mailboxDir, cacheDir },
+      );
+      expect(promptDry).toMatchObject({ status: "dry_run", mode: "investigate" });
+
+      await expect(
+        sideCommand(["run", "--json"], {
+          cwd: repoDir,
+          mailboxDir,
+          cacheDir,
+          runCommand: () => {
+            throw new Error("bare run must not dispatch");
+          },
+        }),
+      ).rejects.toThrow(/Missing side-mission idea/u);
+      await expect(
+        sideCommand(["inspect"], {
+          cwd: repoDir,
+          mailboxDir,
+          cacheDir,
+          runCommand: () => {
+            throw new Error("bare inspection token must not dispatch");
+          },
+        }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+      await expect(
+        sideCommand(["status", "--prompt", "fix the parser", "--json"], { cacheDir, cwd: repoDir }),
+      ).rejects.toMatchObject({ exitCode: 2 });
+
+      expect(classifySideMode("inspect the retry flow").mode).toBe("investigate");
+      expect(classifySideMode("maybe refactor the retry helper").mode).toBe("park");
+    });
+
+    it("refuses a missing explicit room instead of claiming a room", async () => {
+      await expect(
+        sideCommand(["--room", "missing-room", "--dry-run", "--json", "audit auth"], {
+          cwd: repoDir,
+          mailboxDir,
+          cacheDir,
+        }),
+      ).rejects.toThrow(/Room missing-room was not found/u);
+    });
+
+    it("keeps a stable local handle on standalone success and registration failure", async () => {
+      const dispatchRunner = (cmd, args) => {
+        if (cmd === "git" && args[0] === "rev-parse")
+          return { status: 0, stdout: `${repoDir}\n`, stderr: "" };
+        if (cmd === "python3" && args.includes("init"))
+          return { status: 0, stdout: JSON.stringify({ task_id: "task-standalone" }), stderr: "" };
+        if (cmd === "python3" && args.includes("dispatch")) {
+          const requestId = args[args.indexOf("--request-id") + 1];
+          const short = requestId.split("-run-", 1)[0].replace(/^side-/u, "");
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              run_id: `run-${short}`,
+              engine: "codex",
+              model: "gpt:sol",
+            }),
+            stderr: "",
+          };
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      };
+
+      const standalone = await sideCommand(["--investigate", "--json", "trace auth"], {
+        cwd: repoDir,
+        mailboxDir,
+        cacheDir,
+        shortId: "standalone",
+        runCommand: dispatchRunner,
+      });
+      expect(standalone).toMatchObject({
+        status: "dispatched",
+        roomId: null,
+        sideId: "side-standalone",
+        runId: "run-standalone",
+        taskDir: path.join(cacheDir, "side-missions", "side-standalone"),
+      });
+      expect(standalone.handle).toMatchObject({
+        sideId: "side-standalone",
+        taskDir: standalone.taskDir,
+        runId: "run-standalone",
+      });
+      expect(standalone.summary).not.toContain("visible in");
+      const statusAfter = await sideCommand(["status", "--json"], { cacheDir, cwd: repoDir });
+      expect(statusAfter.missions.map((mission) => mission.sideId)).toContain("side-standalone");
+
+      const agents = Array.from({ length: 64 }, (_, index) => ({
+        id: `existing-${index + 1}`,
+        engine: "codex",
+        model: "gpt:sol",
+        role: "worker",
+      }));
+      writeRoom("room-full", { agents });
+      const calls = [];
+      let error;
+      try {
+        await sideCommand(["--room", "room-full", "--investigate", "--json", "trace billing"], {
+          cwd: repoDir,
+          mailboxDir,
+          cacheDir,
+          shortId: "regfail",
+          runCommand: (cmd, args) => {
+            calls.push(args);
+            return dispatchRunner(cmd, args);
+          },
+        });
+      } catch (error_) {
+        error = error_;
+      }
+      expect(calls.some((args) => args.includes("dispatch"))).toBe(true);
+      expect(error).toBeDefined();
+      expect(error.message).toContain("side-regfail");
+      expect(error.message).toContain("run-regfail");
+      expect(error.message).toContain("ork side status side-regfail");
+      expect(error).toMatchObject({
+        sideId: "side-regfail",
+        runId: "run-regfail",
+        taskDir: path.join(cacheDir, "side-missions", "side-regfail"),
+      });
+      expect(fs.existsSync(path.join(cacheDir, "side-missions", "side-regfail-handle.json"))).toBe(
+        true,
+      );
+      const recovered = await sideCommand(["status", "side-regfail", "--json"], {
+        cacheDir,
+        cwd: repoDir,
+      });
+      expect(recovered.mission).toMatchObject({
+        sideId: "side-regfail",
+        status: "dispatched_unregistered",
+        runId: "run-regfail",
+      });
+      expect(recovered.mission.registrationError).toBeTruthy();
     });
   });
 });

@@ -606,6 +606,22 @@ enum MissingReading {
     Ambiguous,
 }
 
+fn monitor_home<'a>(account: &'a Value, provider: &str) -> Option<&'a str> {
+    if provider == "antigravity" {
+        if let Some(home) = account["geminiCliHome"].as_str().filter(|s| !s.is_empty()) {
+            return Some(home);
+        }
+        if let Some(dir) = account["appDataDir"].as_str().filter(|s| !s.is_empty()) {
+            let path = Path::new(dir);
+            if path.file_name()?.to_str()?.starts_with("antigravity") {
+                return path.parent()?.to_str();
+            }
+            return Some(dir);
+        }
+    }
+    account["accountHome"].as_str()
+}
+
 fn matched_account<'a>(
     snapshot: &'a Value,
     config: Option<&Value>,
@@ -619,7 +635,8 @@ fn matched_account<'a>(
     let configured = config.and_then(|c| c["accounts"].as_array());
     let mut matches = accounts.iter().filter(|(id, account)| {
         account["provider"] == provider
-            && (provider == "openrouter" || home.is_some_and(|h| account["accountHome"] == h))
+            && (provider == "openrouter"
+                || home.is_some_and(|h| monitor_home(account, provider) == Some(h)))
             && configured.is_none_or(|list| {
                 list.iter()
                     .any(|entry| entry["id"].as_str() == Some(id) && entry["provider"] == provider)
@@ -671,7 +688,7 @@ fn footer_reading(
         });
         return (credit, refresh);
     }
-    let (pct, rollover) = remaining(account, provider, model, now, 10080.0);
+    let (pct, rollover, _) = remaining(account, provider, model, now, 10080.0);
     mark_stale |= rollover;
     refresh |= rollover;
     let badge = pct.map(|pct| {
@@ -687,7 +704,7 @@ fn remaining(
     model: &str,
     now: i64,
     mins: f64,
-) -> (Option<f64>, bool) {
+) -> (Option<f64>, bool, Option<i64>) {
     let model = model.to_ascii_lowercase();
     let agy_family = if model.contains("orchestrator") || model.contains("gemini") {
         "gemini"
@@ -734,16 +751,21 @@ fn remaining(
                     _ => false,
                 }
         });
+    // Even a less restrictive window can reset while a remote terminal sits idle.
     let mut rollover = false;
+    let mut reset: Option<i64> = None;
     let pct = applicable
         .filter_map(|window| {
-            if window["resetsAt"].as_i64().is_some_and(|at| at <= now) {
-                rollover = true;
+            if let Some(at) = window["resetsAt"].as_i64() {
+                reset = Some(reset.map_or(at, |prior| prior.min(at)));
+                rollover |= at <= now;
             }
-            number(window.get("remainingPct"))
+            let value = number(window.get("remainingPct")).filter(|v| (0.0..=100.0).contains(v));
+            rollover |= window["resetAwaitingRefresh"] == true || value.is_none();
+            value
         })
         .min_by(f64::total_cmp);
-    (pct, rollover)
+    (pct, rollover, reset)
 }
 
 fn agent_account(peer: &Value) -> Option<(&str, Option<String>)> {
@@ -783,13 +805,17 @@ pub(crate) fn desktop_usage(session: &str, terminal: &str, model: &str) -> Optio
     if terminal.is_empty() || peer["hcTerminalId"] != terminal || peer["session"] != session {
         return None;
     }
+    peer_usage(&peer, model)
+}
+
+pub(crate) fn peer_usage(peer: &Value, model: &str) -> Option<Value> {
     // Never assign the Desktop process's default profile to an unidentified peer.
     if !matches!(peer["harness"].as_str(), Some("opencode" | "kiro"))
         && peer["accountHome"].as_str().is_none_or(str::is_empty)
     {
         return None;
     }
-    let (provider, home) = agent_account(&peer)?;
+    let (provider, home) = agent_account(peer)?;
     let snapshot = paths::read_json_file(&monitor_cache_dir().join("snapshot.json"))?;
     let config = paths::read_json_file(&monitor_config_path());
     let now = now_ms();
@@ -807,7 +833,10 @@ fn desktop_reading(account: &Value, provider: &str, model: &str, now: i64, expir
         }
     } else {
         for (key, mins) in [("5h", 300.0), ("7d", 10080.0)] {
-            let (pct, rollover) = remaining(account, provider, model, now, mins);
+            let (pct, rollover, reset) = remaining(account, provider, model, now, mins);
+            if let Some(at) = reset {
+                result[format!("{key}Reset")] = at.into();
+            }
             if rollover {
                 result["stale"] = Value::Bool(true);
             } else if let Some(value) = pct {
@@ -869,6 +898,21 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_matching_uses_the_same_profile_as_mailbox_identity() {
+        let mut snapshot = serde_json::json!({"accounts":{"one":{"provider":"antigravity","accountHome":"/profile/antigravity-cli",
+            "appDataDir":"/profile/antigravity-cli","fetchedAt":100}}});
+        assert!(matched_account(&snapshot, None, "antigravity", Some("/profile"), 120).is_ok());
+        snapshot["accounts"]["two"] =
+            serde_json::json!({"provider":"antigravity","accountHome":"/profile","fetchedAt":100});
+        assert!(matches!(
+            matched_account(&snapshot, None, "antigravity", Some("/profile"), 120),
+            Err(MissingReading::Ambiguous)
+        ));
+        snapshot["accounts"]["one"]["geminiCliHome"] = serde_json::json!("/override");
+        assert!(matched_account(&snapshot, None, "antigravity", Some("/override"), 120).is_ok());
+    }
+
+    #[test]
     fn footer_reads_only_the_active_accounts_applicable_week_and_marks_rollovers() {
         let snapshot = serde_json::json!({"accounts":{
             "work":{"provider":"claude","accountHome":"/work/.claude","ok":true,"fetchedAt":100,
@@ -891,6 +935,9 @@ mod tests {
             bar,
             serde_json::json!({"at":100,"stale":false,"5h":2,"7d":28})
         );
+        let live = desktop_reading(work, "claude", "opus", 200, false);
+        assert_eq!(live["7dReset"], 250);
+        assert_eq!(live["7d"], 7);
         let reset = desktop_reading(work, "claude", "opus", 300, false);
         assert!(reset["7d"].is_null());
         assert_eq!(reset["stale"], true);

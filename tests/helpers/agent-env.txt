@@ -27,5 +27,6 @@ GEMINI_*
 
 # Terminal multiplexers.
 HERDR_*
+HC_*
 TMUX
 TMUX_PANE

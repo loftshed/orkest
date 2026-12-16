@@ -137,6 +137,7 @@ if "--version" in sys.argv:
     print("agy test 1.3.0")
 elif len(sys.argv) > 1 and sys.argv[1] == "models":
     print("gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)")
+    print("gemini-4-carbon-high\tGemini 4 Carbon (High)")
 else:
     stream_input = [json.loads(line) for line in sys.stdin.read().splitlines() if line.strip()]
     log_index = sys.argv.index("--log-file") + 1
@@ -144,6 +145,8 @@ else:
     capture({"stream_input": stream_input})
     model = sys.argv[sys.argv.index("--model") + 1]
     print(json.dumps({"type": "init", "conversation_id": "22222222-2222-2222-2222-222222222222", "model": model}))
+    for event in json.loads(os.environ.get("FAKE_AGY_STEPS", "[]")):
+        print(json.dumps(event))
     print(json.dumps({"type": "result", "status": os.environ.get("FAKE_AGY_STATUS", "success"), "conversation_id": "22222222-2222-2222-2222-222222222222", "response": response(), "error": os.environ.get("FAKE_AGY_ERROR", ""), "usage": {"input_tokens": 50, "output_tokens": 9, "cache_read_tokens": 0, "total_tokens": 59}, "denied_actions": json.loads(os.environ.get("FAKE_AGY_DENIED", "[]"))}))
     finish()
 """
@@ -444,6 +447,62 @@ class ConsultTests(unittest.TestCase):
         )
         self.assertEqual(code, 17)
         self.assertIn("--engine claude", result["error"])
+
+    def test_changed_opencode_profile_blocks_follow_up(self):
+        code, result, _ = self.consult(
+            "--question", "Check", "--model", "glm:flash", env=self.environment(XDG_CONFIG_HOME=str(self.root / "a"))
+        )
+        self.assertEqual(code, 0, result.get("error"))
+        code, failed, _ = self.consult(
+            "--question",
+            "Again",
+            "--follow-up",
+            result["result_path"],
+            env=self.environment(XDG_CONFIG_HOME=str(self.root / "b")),
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("profile", failed["error"])
+
+    def test_large_review_inventory_discloses_omission(self):
+        with mock.patch.object(CONSULT, "review_inventory", return_value="a" * CONSULT.MAX_PROMPT_BYTES):
+            code, result, _ = self.consult(
+                "--question",
+                "Review",
+                "--model",
+                "gemini-4-carbon-high",
+                "--intent",
+                "review",
+                "--read",
+                str(self.repository),
+                env=self.environment(FAKE_RESPONSE=FINDINGS),
+            )
+        self.assertEqual(code, 0, result.get("error"))
+        self.assertTrue(result["review_inventory_omitted"])
+        self.assertIn("Coverage is incomplete", self.capture()["stream_input"][0]["message"]["content"])
+
+    def test_alternate_read_event_spelling(self):
+        event = dict(
+            type="step_update",
+            tool_name="ReadFile",
+            state="ERROR",
+            tool_info=dict(parameters={"path": ".git/config"}, error="permission denied"),
+        )
+        self.assertTrue(CONSULT.agy_read_summary([event])["git_metadata_denied"])
+
+    def test_changed_implicit_codex_home_blocks_follow_up(self):
+        homes = [self.root / "one", self.root / "two"]
+        for home in homes:
+            home.mkdir()
+        code, result, _ = self.consult(
+            "--question", "Why?", "--model", "gpt-5.6-luna", env=self.environment(CODEX_HOME=str(homes[0]))
+        )
+        self.assertEqual(code, 0, result.get("error"))
+        self.assertEqual(result["executor_profile"]["CODEX_HOME"], str(homes[0].resolve()))
+        code, failed, _ = self.consult(
+            "--question", "Why?", "--follow-up", result["result_path"], env=self.environment(CODEX_HOME=str(homes[1]))
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("profile", failed["error"])
 
     def test_follow_up_resumes_the_session_and_pins_what_answered(self) -> None:
         code, first, _summary = self.consult("--question", "Which lock?", "--model", "gpt-5.6-luna", "--effort", "low")
@@ -1149,6 +1208,153 @@ class ConsultTests(unittest.TestCase):
             )
         self.assertEqual(code, 27)
         self.assertIn("another executor owns the worktree", result["error"])
+
+    def test_agy_review_lists_changes_without_contents_or_sensitive_names(self) -> None:
+        (self.repository / "lock.py").write_text("private tracked body")
+        (self.repository / "new module.py").write_text("private new body")
+        (self.repository / ".env.local").write_text("private environment")
+        code, result, _ = self.consult(
+            "--intent",
+            "review",
+            "--model",
+            "gemini-4-carbon-high",
+            "--read",
+            str(self.repository),
+            "--question",
+            "Review the changes",
+            env=self.environment(FAKE_RESPONSE=FINDINGS),
+        )
+        self.assertEqual(code, 0, result.get("error"))
+        self.assertEqual(result["timeout"], "20m")
+        prompt = self.capture()["stream_input"][0]["message"]["content"]
+        self.assertIn(' M "lock.py"', prompt)
+        self.assertIn('?? "new module.py"', prompt)
+        self.assertIn("inspect .git", prompt)
+        self.assertIn("1 path omitted", prompt)
+        self.assertNotIn(".env.local", prompt)
+        self.assertNotIn("private new body", prompt)
+        self.assertNotIn("private tracked body", prompt)
+
+    def test_diff_excludes_sensitive_paths_before_dispatch(self):
+        (self.repository / ".env").write_text("synthetic only")
+        for staged in [False, True]:
+            if staged:
+                self.git("add", ".env")
+            for paths in ([], [".env"], ["."]):
+                with self.assertRaisesRegex(RUNNER.RunnerError, "sensitive path"):
+                    CONSULT.capture_diff(self.repository, "HEAD", paths)
+            safe = CONSULT.capture_diff(self.repository, "HEAD", ["lock.py"])
+            self.assertNotIn(".env", str(safe))
+
+    def test_diff_path_limits_status_and_diff_and_rejects_escapes(self) -> None:
+        (self.repository / "lock.py").write_text("selected change")
+        (self.repository / "large.py").write_text("large unrelated change" * 10000)
+        self.git("add", "large.py")
+        args = [
+            "--model",
+            "gemini-4-carbon-high",
+            "--intent",
+            "review",
+            "--question",
+            "Check",
+            "--read",
+            str(self.repository),
+        ]
+        code, result, _ = self.consult(*args, "--diff")
+        self.assertNotEqual(code, 0)
+        self.assertIn("--diff-path", result["error"])
+        for name in ("../outside", ".git/config", ".GIT/config", "/absolute"):
+            code, result, _ = self.consult(*args, "--diff", "--diff-path", name)
+            self.assertNotEqual(code, 0)
+            self.assertIn("--diff-path", result["error"])
+        code, result, _ = self.consult(
+            *args, "--diff", "--diff-path", "lock.py", env=self.environment(FAKE_RESPONSE=FINDINGS)
+        )
+        self.assertEqual(code, 0, result.get("error"))
+        self.assertEqual(result["diff_paths"], ["lock.py"])
+        prompt = self.capture()["stream_input"][0]["message"]["content"]
+        self.assertIn("Partial diff", prompt)
+        self.assertIn("selected change", prompt)
+        self.assertNotIn("large.py", prompt)
+
+    def test_agy_read_diagnostics_distinguish_metadata_and_missing_files(self) -> None:
+        def event(path, error=None):
+            return {
+                "event": "step_update",
+                "step_update": {
+                    "tool_name": "read_file",
+                    "state": "DONE" if not error else "ERROR",
+                    "tool_info": {"parameters": {"Path": path}, "error": {"message": error}},
+                },
+            }
+
+        events = [
+            event("docs/design.md"),
+            event("AGENTS.md", "file does not exist"),
+            event("/private/project/.git", "permission check failed"),
+        ]
+        code, result, _ = self.consult(
+            "--model",
+            "gemini-4-carbon-high",
+            "--read",
+            str(self.repository),
+            "--question",
+            "Review",
+            env=self.environment(FAKE_AGY_STEPS=json.dumps(events), FAKE_RESPONSE=""),
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(
+            result["read_summary"], {"successful_reads": 1, "denied_reads": 1, "git_metadata_denied": True}
+        )
+        self.assertEqual(result["denied_actions"], ["ReadFile"])
+        self.assertIn(".git metadata", result["error"])
+        self.assertNotIn("/private/project", result["error"])
+
+    def test_agy_interrupted_review_allows_only_explicit_pinned_follow_up(self) -> None:
+        def interrupt(process, **kwargs):
+            process.wait(timeout=5)
+            return True
+
+        with mock.patch.object(RUNNER, "wait_with_heartbeats", side_effect=interrupt):
+            code, result, output = self.consult(
+                "--intent",
+                "review",
+                "--model",
+                "gemini-4-carbon-high",
+                "--read",
+                str(self.repository),
+                "--question",
+                "Review",
+                "--timeout",
+                "90s",
+                env=self.environment(FAKE_RESPONSE="", FAKE_AGY_STATUS="error", FAKE_AGY_ERROR="interrupted"),
+            )
+        self.assertEqual(code, 12, result.get("error"))
+        self.assertEqual(result["timeout"], "90s")
+        self.assertIsNone(result["answer"])
+        self.assertIn("--follow-up", result["error"])
+        self.assertIn("short_review_timeout", output)
+        for extra in (
+            {"engine": "codex"},
+            {"writes_allowed": True},
+            {"denied_actions": ["ReadFile"]},
+            {"session_id": None},
+            {"provider_quota_exhausted": True},
+            {"provider_error": "access denied"},
+        ):
+            self.assertFalse(CONSULT.resumable_timeout({**result, **extra}))
+        code, resumed, _ = self.consult(
+            "--follow-up",
+            result["result_path"],
+            "--question",
+            "Finish with the evidence available.",
+            env=self.environment(FAKE_RESPONSE=FINDINGS),
+        )
+        self.assertEqual(code, 0, resumed.get("error"))
+        self.assertEqual(resumed["timeout"], "20m")
+        self.assertEqual(self.capture()["argv"][:2], ["--conversation", result["session_id"]])
+        for key in ("model", "engine", "read", "workspace", "intent", "session_id"):
+            self.assertEqual(result[key], resumed[key])
 
     def test_antigravity_denied_action_is_explained_and_the_session_can_be_nudged(self) -> None:
         env = self.environment(

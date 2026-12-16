@@ -35,19 +35,25 @@ const SCRIPTS_DIR = path.resolve(__dirname, "../py");
 const COORDINATOR_PY = path.join(SCRIPTS_DIR, "coordinator.py");
 const PEER_MAILBOX_PY = path.join(SCRIPTS_DIR, "peer_mailbox.py");
 
-export const SIDE_HELP = `Usage: ork side [options] "<idea>"
+export const SIDE_HELP = `Usage: ork side [run|status] [options] [--prompt <text>] ["<idea>"]
 
-Launch or park a side mission without derailing the active session
+Launch, park or inspect a side mission without derailing the active session
 or polluting the parent agent's mailbox inbox / context window.
+
+Commands:
+  run                   Launch or park a mission (default for <idea>)
+  status                Read-only report of existing local side-mission handles
+                        (default when no idea is given); accepts [<sideId>] [--task-dir <dir>]
 
 Modes:
   --execute             Isolated git worktree + background worker (default)
-  --investigate         Read-only background scout (also triggered by trailing '?' or 'ask:'/'check:')
+  --investigate         Read-only background scout (also triggered by trailing '?' or inspection verbs)
   --later, --park       Park on the Peer Mailbox workboard (0 tokens, 0 background processes)
   --issue               File a GitHub issue with label agent:raw
   --mode <mode>         Explicit mode: auto | execute | investigate | park | issue
 
 Options:
+  --prompt <text>       Explicit mission prompt for run (instead of a positional idea)
   --engine <engine>     Engine or account alias override (codex, claude, agy, opencode, or account alias)
   --account <id>        Account ID or alias override (from monitor config)
   --model <model>       Model override
@@ -64,9 +70,20 @@ Options:
 
 const ISSUE_PREFIX_RE = /^issue:\s*(.+)$/is;
 const PARK_PREFIX_RE = /^(?:later|todo|park):\s*(.+)$/is;
-const INVESTIGATE_PREFIX_RE = /^(?:ask|check|investigate):\s*(.+)$/is;
+const TENTATIVE_PREFIX_RE = /^(?:maybe|perhaps)\b[:\s,-]+(.+)$/is;
+const CAPTURE_PREFIX_RE = /^(?:capture|note):\s*(.+)$/is;
+const INVESTIGATE_PREFIX_RE = /^(?:ask|check|investigate|inspect):\s*(.+)$/is;
 const QUESTION_LEAD_RE =
-  /^(?:why|how|what|where|when|who|which|is|are|can|does|do|should|find\s+out)\b/i;
+  /^(?:why|how|what|where|when|who|which|is|are|can|does|do|should|find\s+out|inspect|show|list|status)\b/i;
+const AMBIGUOUS_BARE_RE =
+  /^(?:execute|investigate|inspect|inspection|capture|park|later|maybe|perhaps)$/i;
+
+function sideUsageError(message, code = "usage") {
+  const error = new Error(message);
+  error.exitCode = 2;
+  error.code = code;
+  return error;
+}
 
 /**
  * Classify a side-mission idea into one of: "execute" | "investigate" | "park" | "issue"
@@ -81,6 +98,8 @@ export function classifySideMode(rawInput = "", options = {}) {
 
   const issueMatch = idea.match(ISSUE_PREFIX_RE);
   const parkMatch = idea.match(PARK_PREFIX_RE);
+  const tentativeMatch = idea.match(TENTATIVE_PREFIX_RE);
+  const captureMatch = idea.match(CAPTURE_PREFIX_RE);
   const investigateMatch = idea.match(INVESTIGATE_PREFIX_RE);
 
   if (issueMatch) {
@@ -88,6 +107,12 @@ export function classifySideMode(rawInput = "", options = {}) {
     if (!mode) mode = "issue";
   } else if (parkMatch) {
     idea = parkMatch[1].trim();
+    if (!mode) mode = "park";
+  } else if (tentativeMatch) {
+    idea = tentativeMatch[1].trim();
+    if (!mode) mode = "park";
+  } else if (captureMatch) {
+    idea = captureMatch[1].trim();
     if (!mode) mode = "park";
   } else if (investigateMatch) {
     idea = investigateMatch[1].trim();
@@ -118,6 +143,42 @@ export function classifySideMode(rawInput = "", options = {}) {
     idea,
     title: title || "Side mission",
   };
+}
+
+function parseSideAllowPaths(rawValue) {
+  const raw = String(rawValue ?? "");
+  if (!raw.trim()) {
+    throw sideUsageError(
+      "--allow-paths requires a non-empty comma-separated list of repository-relative paths",
+    );
+  }
+  const normalized = [];
+  for (const rawEntry of raw.split(",")) {
+    const entry = rawEntry.trim();
+    if (!entry) {
+      throw sideUsageError("--allow-paths contains an empty path");
+    }
+    if (entry.includes("\0") || entry.includes("\\")) {
+      throw sideUsageError(`--allow-paths entry "${entry}" must be a repository-relative path`);
+    }
+    if (entry.startsWith("/") || /^[A-Za-z]:/u.test(entry)) {
+      throw sideUsageError(`--allow-paths entry "${entry}" must be repository-relative`);
+    }
+    const parts = [];
+    for (const segment of entry.split("/")) {
+      if (segment === "" || segment === ".") continue;
+      if (segment === "..") {
+        throw sideUsageError(`--allow-paths entry "${entry}" escapes the repository`);
+      }
+      parts.push(segment);
+    }
+    if (parts[0] === ".git") {
+      throw sideUsageError(`--allow-paths entry "${entry}" may not target .git`);
+    }
+    const clean = parts.length > 0 ? parts.join("/") : ".";
+    if (!normalized.includes(clean)) normalized.push(clean);
+  }
+  return normalized;
 }
 
 function applyBooleanSideFlag(token, options) {
@@ -175,11 +236,15 @@ export function parseSideArgs(argv = []) {
     later: false,
     park: false,
     issue: false,
+    status: false,
+    prompt: null,
+    taskDir: null,
     engine: null,
     account: null,
     model: null,
     effort: null,
     allowPaths: ["."],
+    allowPathsExplicit: false,
     claudeConfigDir: null,
     room: null,
     session: null,
@@ -198,6 +263,36 @@ export function parseSideArgs(argv = []) {
       break;
     }
     if (applyBooleanSideFlag(token, options)) {
+      continue;
+    }
+    if (token === "--status") {
+      options.status = true;
+      continue;
+    }
+    if (
+      /^--(?:prompt|task-dir|mode|engine|account|model|effort|room|session|harness|cwd|claude-config-dir)$/u.test(
+        token,
+      ) &&
+      (!String(args[i + 1] ?? "").trim() || String(args[i + 1]).startsWith("-"))
+    ) {
+      throw sideUsageError(`${token} requires a value. Use ${token}=VALUE for a leading dash`);
+    }
+    if (token === "--prompt") {
+      if (i + 1 >= args.length) throw sideUsageError("--prompt requires text");
+      options.prompt = String(args[++i]);
+      continue;
+    }
+    if (token.startsWith("--prompt=")) {
+      options.prompt = token.slice("--prompt=".length);
+      continue;
+    }
+    if (token === "--task-dir") {
+      if (i + 1 >= args.length) throw sideUsageError("--task-dir requires a directory");
+      options.taskDir = String(args[++i]);
+      continue;
+    }
+    if (token.startsWith("--task-dir=")) {
+      options.taskDir = token.slice("--task-dir=".length);
       continue;
     }
     if (token === "--mode" && i + 1 < args.length) {
@@ -220,17 +315,17 @@ export function parseSideArgs(argv = []) {
       options.effort = String(args[++i]);
     } else if (token.startsWith("--effort=")) {
       options.effort = token.slice("--effort=".length);
-    } else if (token === "--allow-paths" && i + 1 < args.length) {
-      options.allowPaths = String(args[++i])
-        .split(",")
-        .map((entry) => entry.trim())
-        .filter(Boolean);
+    } else if (token === "--allow-paths") {
+      if (i + 1 >= args.length || String(args[i + 1] ?? "").startsWith("-")) {
+        throw sideUsageError(
+          "--allow-paths requires a non-empty comma-separated list of repository-relative paths",
+        );
+      }
+      options.allowPaths = parseSideAllowPaths(args[++i]);
+      options.allowPathsExplicit = true;
     } else if (token.startsWith("--allow-paths=")) {
-      options.allowPaths = token
-        .slice("--allow-paths=".length)
-        .split(",")
-        .map((entry) => entry.trim())
-        .filter(Boolean);
+      options.allowPaths = parseSideAllowPaths(token.slice("--allow-paths=".length));
+      options.allowPathsExplicit = true;
     } else if (token === "--room" && i + 1 < args.length) {
       options.room = String(args[++i]);
     } else if (token.startsWith("--room=")) {
@@ -251,14 +346,53 @@ export function parseSideArgs(argv = []) {
       options.claudeConfigDir = String(args[++i]);
     } else if (token.startsWith("--claude-config-dir=")) {
       options.claudeConfigDir = token.slice("--claude-config-dir=".length);
+    } else if (token.startsWith("-") && token !== "-") {
+      throw sideUsageError(`Unknown side option: ${token}`);
     } else {
       positional.push(token);
     }
   }
 
+  const hasExplicitMode =
+    options.execute ||
+    options.investigate ||
+    options.later ||
+    options.park ||
+    options.issue ||
+    (options.mode && options.mode !== "auto");
+  let action = options.status ? "status" : null;
+  let selector = null;
+  let ideaTokens = positional;
+  if (["run", "status"].includes(ideaTokens[0])) {
+    const subcommand = ideaTokens[0];
+    if (options.status && subcommand === "run") throw sideUsageError("run conflicts with --status");
+    ideaTokens = ideaTokens.slice(1);
+    if (subcommand === "status") {
+      action = "status";
+      selector = ideaTokens.join(" ").trim() || null;
+      ideaTokens = [];
+    } else {
+      action = "run";
+    }
+  }
+  const promptText = options.prompt === null ? null : String(options.prompt).trim();
+  if (options.prompt !== null && !promptText) throw sideUsageError("--prompt requires text");
+  if (promptText && ideaTokens.length > 0) {
+    throw sideUsageError("Use either --prompt or a positional idea, not both");
+  }
+  if (action === "status" && (promptText || hasExplicitMode)) {
+    throw sideUsageError("status is read-only and does not accept mission options or --prompt");
+  }
+  const rawIdea = promptText || ideaTokens.join(" ").trim();
+  if (rawIdea && AMBIGUOUS_BARE_RE.test(rawIdea)) {
+    throw sideUsageError(`Side mission idea is ambiguous: "${rawIdea}"; add the request text`);
+  }
+
   return {
+    action,
     options,
-    rawIdea: positional.join(" ").trim(),
+    rawIdea,
+    selector,
   };
 }
 
@@ -344,7 +478,9 @@ function findTargetRoom(mailboxDir, { roomId, session, cwd }) {
       data = readRawRoom(roomId, mailboxDir);
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
-      return null;
+      throw Object.assign(new Error(`Room ${roomId} was not found`), {
+        code: "ROOM_NOT_FOUND",
+      });
     }
     requireActiveRoom(data);
     if (isClosedRoom(data)) throw new Error(`Room ${data.id} is closed`);
@@ -1244,11 +1380,376 @@ function readTaskId(initStdout, taskDir) {
   return null;
 }
 
+const SIDE_HANDLE_SCHEMA = "ork.side.handle.v1";
+
+function sideHandlePath(sideBaseDir, sideId) {
+  return path.join(sideBaseDir, `${sideId}-handle.json`);
+}
+
+function writeSideHandle(sideBaseDir, handle) {
+  const target = sideHandlePath(sideBaseDir, handle.sideId);
+  const temporary = `${target}.tmp-${process.pid}-${Date.now().toString(36)}`;
+  fs.writeFileSync(temporary, `${JSON.stringify(handle, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  fs.renameSync(temporary, target);
+}
+
+function readJsonFile(filePath) {
+  try {
+    const text = fs.readFileSync(filePath, "utf8");
+    const value = JSON.parse(text);
+    return { ok: true, value };
+  } catch (error) {
+    if (error?.code === "ENOENT") return { ok: false, missing: true, error };
+    return { ok: false, error };
+  }
+}
+
+function canonicalPathOrResolved(value) {
+  if (typeof value !== "string" || !value) return null;
+  const resolved = path.resolve(value);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function specMissionMetadata(spec) {
+  if (!spec || typeof spec !== "object") return {};
+  const objective = typeof spec.objective === "string" ? spec.objective.trim() : "";
+  const title = objective.replace(/^\[Side Mission\]\s*/u, "") || null;
+  const currentState = typeof spec.current_state === "string" ? spec.current_state : "";
+  const modeMatch = /\((\w+) mode\):\s*(.+)$/u.exec(currentState);
+  const idea = modeMatch?.[2]?.trim() || title || null;
+  return {
+    ...(modeMatch?.[1] && { mode: modeMatch[1] }),
+    ...(idea && { idea }),
+    ...(title && { title }),
+    ...(objective && { objective }),
+  };
+}
+
+function summarizeTaskState(state, { sideId, handle = null }) {
+  if (!state || typeof state !== "object") return {};
+  const taskStatus = typeof state.status === "string" ? state.status : null;
+  const runs = Array.isArray(state.runs)
+    ? state.runs
+        .filter((entry) => entry && typeof entry === "object")
+        .map((entry) => ({
+          ...(entry.run_id && { runId: entry.run_id }),
+          ...(entry.request_id && { requestId: entry.request_id }),
+          ...(entry.kind && { kind: entry.kind }),
+          ...(entry.status && { status: entry.status }),
+          ...(entry.engine && { engine: entry.engine }),
+          ...(entry.model && { model: entry.model }),
+          ...(entry.effort && { effort: entry.effort }),
+          ...(entry.result_path && { resultPath: entry.result_path }),
+        }))
+    : [];
+  const wantedRunId = handle?.runId || null;
+  const wantedRequestId = handle?.requestId || `${sideId}-run-1`;
+  const matchedRun = runs.find((entry) =>
+    wantedRunId
+      ? entry.runId === wantedRunId && (!handle?.requestId || entry.requestId === wantedRequestId)
+      : entry.requestId === wantedRequestId,
+  );
+  if (runs.length > 0 && !matchedRun) return { mismatch: true };
+  let resultStatus = null;
+  if (matchedRun?.resultPath) {
+    try {
+      const stat = fs.statSync(matchedRun.resultPath);
+      if (stat.isFile() && stat.size <= 4 * 1024 * 1024) {
+        const result = readJsonFile(matchedRun.resultPath);
+        if (result.ok && typeof result.value?.status === "string")
+          resultStatus = result.value.status;
+      }
+    } catch {
+      // A missing or unreadable result stays unknown; status never starts or resumes work.
+    }
+  }
+  return {
+    ...(typeof state.task_id === "string" && state.task_id && { taskId: state.task_id }),
+    ...(typeof state.repository === "string" &&
+      state.repository && { repository: state.repository }),
+    ...(taskStatus && { taskStatus }),
+    ...(matchedRun && { run: matchedRun }),
+    ...(matchedRun?.runId && { runId: matchedRun.runId }),
+    ...(matchedRun?.status && { runStatus: matchedRun.status }),
+    ...(resultStatus && { resultStatus }),
+    runs,
+  };
+}
+
+function missionStatus({ handle, task }) {
+  if (task?.resultStatus && task.run?.status === "active") return task.resultStatus;
+  if (task?.run?.status) return task.run.status;
+  if (handle?.status && handle.status !== "dispatched") return handle.status;
+  if (task?.taskStatus) return task.taskStatus;
+  if (handle?.status) return handle.status;
+  return "unknown";
+}
+
+function buildStatusMission({
+  sideId,
+  handle = null,
+  taskState = null,
+  spec = null,
+  taskDir = null,
+  problem = null,
+}) {
+  const fromSpec = specMissionMetadata(spec);
+  const task = summarizeTaskState(taskState, { sideId, handle });
+  if (task.mismatch) problem = "Run identity does not match the saved handle";
+  const status = problem ? "unreadable" : missionStatus({ handle, task });
+  const metadata = { ...fromSpec, ...handle };
+  const taskDirValue = taskDir || handle?.taskDir || null;
+  const runId = task.runId || handle?.runId || null;
+  return {
+    id: sideId,
+    sideId,
+    status,
+    mode: metadata.mode || null,
+    title: metadata.title || null,
+    idea: metadata.idea || null,
+    objective: metadata.objective || null,
+    ...(taskDirValue && { taskDir: path.resolve(taskDirValue) }),
+    ...(task.taskId && { taskId: task.taskId }),
+    ...(handle?.requestId && { requestId: handle.requestId }),
+    ...(runId && { runId }),
+    ...(task.taskStatus && { taskStatus: task.taskStatus }),
+    ...(task.runStatus && { runStatus: task.runStatus }),
+    ...(task.resultStatus && { resultStatus: task.resultStatus }),
+    ...(task.repository && { repository: task.repository }),
+    ...(metadata.repoRoot && { repoRoot: metadata.repoRoot }),
+    ...(metadata.cwd && { cwd: metadata.cwd }),
+    ...(metadata.worktreePath && { worktreePath: metadata.worktreePath }),
+    ...(metadata.branch && { branch: metadata.branch }),
+    ...(metadata.engine && { engine: metadata.engine }),
+    ...(metadata.model && { model: metadata.model }),
+    ...(metadata.effort && { effort: metadata.effort }),
+    ...(metadata.roomId && { roomId: metadata.roomId }),
+    ...(metadata.memberId && { memberId: metadata.memberId }),
+    ...(metadata.registrationError && { registrationError: metadata.registrationError }),
+    ...(metadata.createdAt && { createdAt: metadata.createdAt }),
+    ...(metadata.updatedAt && { updatedAt: metadata.updatedAt }),
+    ...(task.runs?.length > 0 && { runs: task.runs }),
+    ...(problem && { error: problem }),
+  };
+}
+
+function collectLocalSideMissions(sideBaseDir) {
+  const records = new Map();
+  const recordFor = (sideId) => {
+    if (!sideId) return null;
+    if (!records.has(sideId)) records.set(sideId, { sideId });
+    return records.get(sideId);
+  };
+  let entries;
+  try {
+    entries = fs.readdirSync(sideBaseDir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+    return [];
+  }
+  for (const entry of entries) {
+    const name = String(entry.name || "");
+    if (entry.isFile() && name.endsWith("-handle.json")) {
+      const sideId = name.slice(0, -"-handle.json".length);
+      const record = recordFor(sideId);
+      const read = readJsonFile(path.join(sideBaseDir, name));
+      if (!read.ok) {
+        record.handleProblem = `Unreadable side handle: ${read.error?.message || "parse error"}`;
+        continue;
+      }
+      if (read.value && typeof read.value === "object") {
+        record.handle = { ...read.value, sideId: read.value.sideId || sideId };
+      } else {
+        record.handleProblem = "Unreadable side handle: expected an object";
+      }
+    } else if (entry.isFile() && name.endsWith("-spec.json")) {
+      const sideId = name.slice(0, -"-spec.json".length);
+      const record = recordFor(sideId);
+      const read = readJsonFile(path.join(sideBaseDir, name));
+      if (read.ok && read.value && typeof read.value === "object") record.spec = read.value;
+    } else if (
+      entry.isDirectory() &&
+      name.startsWith("side-") &&
+      fs.existsSync(path.join(sideBaseDir, name, "task.json"))
+    ) {
+      recordFor(name);
+    }
+  }
+  for (const record of records.values()) {
+    const defaultDir = path.join(sideBaseDir, record.sideId);
+    const taskDir = record.handle?.taskDir || defaultDir;
+    const taskPath = path.join(taskDir, "task.json");
+    const taskRead = readJsonFile(taskPath);
+    if (taskRead.ok && taskRead.value && typeof taskRead.value === "object") {
+      record.taskState = taskRead.value;
+      record.taskDir = taskDir;
+    } else if (taskRead.ok) {
+      record.problem = "Unreadable task record: expected an object";
+      record.taskDir = taskDir;
+    } else if (!taskRead.missing) {
+      record.problem = `Unreadable task record: ${taskRead.error?.message || "read error"}`;
+      record.taskDir = taskDir;
+    } else if (record.handle || record.spec) {
+      record.taskDir = record.handle?.taskDir ? taskDir : null;
+    }
+  }
+  return records
+    .values()
+    .map((record) =>
+      buildStatusMission({
+        sideId: record.sideId,
+        handle: record.handle || null,
+        taskState: record.taskState || null,
+        spec: record.spec || record.taskState?.task_spec || null,
+        taskDir: record.taskDir || null,
+        problem:
+          record.taskProblem ||
+          record.problem ||
+          (!record.taskState && record.handleProblem) ||
+          null,
+      }),
+    )
+    .toArray();
+}
+
+function readDirectSideTaskMission(taskDir) {
+  const resolved = path.resolve(taskDir);
+  const taskPath = path.join(resolved, "task.json");
+  const taskRead = readJsonFile(taskPath);
+  if (taskRead.missing) return null;
+  if (!taskRead.ok || !taskRead.value || typeof taskRead.value !== "object") {
+    throw sideUsageError(`Unreadable side-mission task directory: ${resolved}`);
+  }
+  const state = taskRead.value;
+  const objective = typeof state.task_spec?.objective === "string" ? state.task_spec.objective : "";
+  const currentState =
+    typeof state.task_spec?.current_state === "string" ? state.task_spec.current_state : "";
+  if (!/^\[Side Mission\]/u.test(objective) && !currentState.includes("ork side")) return null;
+  const sideId = path.basename(resolved);
+  return buildStatusMission({
+    sideId,
+    taskState: state,
+    spec: state.task_spec || null,
+    taskDir: resolved,
+  });
+}
+
+function selectStatusMissions(missions, { taskDir = null, selector = null, sideBaseDir }) {
+  let selected = missions;
+  if (taskDir) {
+    const wanted = path.resolve(taskDir);
+    const canonicalWanted = canonicalPathOrResolved(wanted);
+    const matches = selected.filter((mission) => {
+      if (!mission.taskDir) return false;
+      return (
+        path.resolve(mission.taskDir) === wanted ||
+        canonicalPathOrResolved(mission.taskDir) === canonicalWanted
+      );
+    });
+    if (matches.length > 0) {
+      selected = matches;
+    } else {
+      const directMission = readDirectSideTaskMission(wanted);
+      if (!directMission) {
+        throw sideUsageError(`No local side mission found for task directory ${wanted}`);
+      }
+      selected = [directMission];
+    }
+  }
+  if (selector) {
+    const text = String(selector).trim();
+    const wantedPath = canonicalPathOrResolved(text);
+    const matches = selected.filter((mission) => {
+      if ([mission.sideId, mission.taskId, mission.runId].includes(text)) return true;
+      return Boolean(mission.taskDir && canonicalPathOrResolved(mission.taskDir) === wantedPath);
+    });
+    if (matches.length === 0) {
+      throw sideUsageError(`Unknown side mission: ${text}`);
+    }
+    if (matches.length > 1) {
+      throw sideUsageError(
+        `Side mission selector "${text}" is ambiguous: ${matches.map((mission) => mission.sideId).join(", ")}`,
+      );
+    }
+    selected = matches;
+  }
+  const sorted = [...selected].sort(
+    (a, b) =>
+      String(b.createdAt || "").localeCompare(String(a.createdAt || "")) ||
+      String(a.sideId).localeCompare(String(b.sideId)),
+  );
+  return { missions: sorted, sideBaseDir };
+}
+
+function formatSideStatusReport(payload) {
+  const lines = [`Side missions: ${payload.count}`];
+  if (payload.count === 0) lines.push("No local side missions found.");
+  for (const mission of payload.missions) {
+    const label = mission.title || mission.idea || mission.sideId;
+    const location = mission.taskDir ? ` — ${mission.taskDir}` : "";
+    lines.push(`${mission.sideId}  ${mission.status}  ${label}${location}`);
+    if (mission.runStatus === "active" && mission.resultStatus)
+      lines.push("  Coordinator collection pending");
+    if (mission.error) lines.push(`  ${mission.error}`);
+    if (mission.registrationError)
+      lines.push(`  Registration failed: ${mission.registrationError}`);
+  }
+  return lines.join("\n");
+}
+
+async function sideStatusCommand({
+  cacheDir,
+  selector = null,
+  taskDir = null,
+  options = {},
+  stdout = process.stdout,
+}) {
+  const sideBaseDir = path.join(cacheDir, "side-missions");
+  const allMissions = collectLocalSideMissions(sideBaseDir);
+  const { missions } = selectStatusMissions(allMissions, {
+    taskDir,
+    selector,
+    sideBaseDir,
+  });
+  const summary = missionStatusSummary(missions);
+  const single = selector || taskDir ? missions[0] || null : null;
+  const payload = {
+    schema: "ork.side.v1",
+    action: "status",
+    mode: "status",
+    status: "ok",
+    ok: true,
+    readOnly: true,
+    count: missions.length,
+    missions,
+    sides: missions,
+    handles: missions,
+    ...(single && { mission: single }),
+    ...(selector && { selector: String(selector) }),
+    ...(taskDir && { taskDir: path.resolve(taskDir) }),
+    summary,
+  };
+  if (!options.json && stdout?.write) stdout.write(`${formatSideStatusReport(payload)}\n`);
+  return payload;
+}
+
+function missionStatusSummary(missions) {
+  if (missions.length === 0) return "No local side missions found.";
+  return missions.map((mission) => `${mission.sideId}: ${mission.status}`).join("; ");
+}
+
 /**
  * Execute the `ork side` command programmatically or from the CLI.
  */
 export async function sideCommand(argv = [], context = {}) {
-  const { options, rawIdea } = parseSideArgs(argv);
+  const { action, options, rawIdea, selector } = parseSideArgs(argv);
   const stdout = context.stdout || process.stdout;
 
   if (options.help) {
@@ -1262,17 +1763,45 @@ export async function sideCommand(argv = [], context = {}) {
     };
   }
 
+  const env = context.env || process.env;
+  const cwd = path.resolve(options.cwd || context.cwd || process.cwd());
+  const cacheDir = context.cacheDir ? path.resolve(context.cacheDir) : resolveAgentCacheDir(env);
+  const hasMissionFlags =
+    options.execute ||
+    options.investigate ||
+    options.later ||
+    options.park ||
+    options.issue ||
+    (options.mode && options.mode !== "auto");
+  const hasWorkIntent = hasMissionFlags || options.dryRun || Boolean(rawIdea);
+  const isWantsStatus = action === "status" || (!action && !hasWorkIntent);
+
+  if (isWantsStatus) {
+    if (action === "status" && (hasMissionFlags || rawIdea)) {
+      throw sideUsageError("status is read-only and does not accept mission options or --prompt");
+    }
+    return sideStatusCommand({
+      cacheDir,
+      options,
+      selector,
+      stdout,
+      taskDir: options.taskDir,
+    });
+  }
+
+  if (options.taskDir) {
+    throw sideUsageError(
+      "--task-dir selects a side status handle; it is not accepted when launching a mission",
+    );
+  }
   if (!rawIdea) {
     throw new Error(
-      'Missing side-mission idea. Usage: ork side [--later|--issue|--investigate] "<idea>"',
+      'Missing side-mission idea. Usage: ork side [--later|--issue|--investigate] "<idea>" or ork side run --prompt "<idea>"',
     );
   }
 
-  const env = context.env || process.env;
-  const cwd = path.resolve(options.cwd || context.cwd || process.cwd());
   const runCmd = context.runCommand || defaultRunCommand;
   const mailboxDir = context.mailboxDir ? path.resolve(context.mailboxDir) : resolveMailboxDir(env);
-  const cacheDir = context.cacheDir ? path.resolve(context.cacheDir) : resolveAgentCacheDir(env);
 
   const classified = classifySideMode(rawIdea, options);
   const swarmCommand = commandInvocation(options.harness, "swarm");
@@ -1288,7 +1817,7 @@ export async function sideCommand(argv = [], context = {}) {
   });
 
   if (options.dryRun) {
-    const plannedRoomId = roomRecord?.data?.id || roomRecord?.data?.roomId || options.room || null;
+    const plannedRoomId = roomRecord?.data?.id || roomRecord?.data?.roomId || null;
     const payload = {
       schema: "ork.side.v1",
       sideId,
@@ -1439,7 +1968,7 @@ export async function sideCommand(argv = [], context = {}) {
     worktreePath = wt.worktreePath;
     branch = wt.branch;
     targetWorkspace = worktreePath;
-    allowPaths = options.allowPaths.length > 0 ? options.allowPaths : ["."];
+    allowPaths = options.allowPaths.length > 0 ? [...options.allowPaths] : ["."];
     kind = "implementation";
   }
 
@@ -1460,6 +1989,8 @@ export async function sideCommand(argv = [], context = {}) {
             "Verify changes with focused checks inside the isolated worktree.",
           ],
     allow_paths: allowPaths,
+    ...(classified.mode === "execute" &&
+      options.allowPathsExplicit && { user_scope: [...allowPaths] }),
     track_paths: [],
     development_checks: [],
     acceptance_criteria:
@@ -1476,6 +2007,34 @@ export async function sideCommand(argv = [], context = {}) {
   };
   fs.writeFileSync(specPath, `${JSON.stringify(specPayload, null, 2)}\n`, "utf8");
 
+  const createdAt = new Date().toISOString();
+  const requestId = `${sideId}-run-1`;
+  const sideHandle = {
+    schema: SIDE_HANDLE_SCHEMA,
+    sideId,
+    status: "initializing",
+    mode: classified.mode,
+    kind,
+    title: classified.title,
+    idea: classified.idea,
+    cwd,
+    repoRoot,
+    worktreePath,
+    branch,
+    taskDir,
+    taskId: null,
+    requestId,
+    runId: null,
+    isolatedCoordSession,
+    createdAt,
+    updatedAt: createdAt,
+  };
+  const persistSideHandle = (patch = {}) => {
+    Object.assign(sideHandle, patch, { updatedAt: new Date().toISOString() });
+    writeSideHandle(sideBaseDir, sideHandle);
+  };
+  persistSideHandle();
+
   const isolatedEnv = applyLauncherAccountEnv(
     buildIsolatedEnv(env, isolatedCoordSession, mailboxDir),
     policyCheck.accountEnv,
@@ -1489,11 +2048,13 @@ export async function sideCommand(argv = [], context = {}) {
     { cwd: targetWorkspace, env: isolatedEnv },
   );
   if (initRes.status !== 0) {
+    persistSideHandle({ status: "init_failed", error: initRes.stderr || initRes.stdout || null });
     throw new Error(
       `Failed to initialize side-mission coordinator task: ${initRes.stderr || initRes.stdout}`,
     );
   }
   const taskId = readTaskId(initRes.stdout, taskDir);
+  persistSideHandle({ taskId });
 
   const defaultEngine = policyCheck.engine || options.engine || "codex";
   const defaultModelByEngine = {
@@ -1551,6 +2112,10 @@ export async function sideCommand(argv = [], context = {}) {
     env: isolatedEnv,
   });
   if (dispatchRes.status !== 0) {
+    persistSideHandle({
+      status: "dispatch_failed",
+      error: dispatchRes.stderr || dispatchRes.stdout || null,
+    });
     throw new Error(
       `Failed to dispatch background side mission: ${dispatchRes.stderr || dispatchRes.stdout}`,
     );
@@ -1573,36 +2138,88 @@ export async function sideCommand(argv = [], context = {}) {
     typeof dispatchInfo.model === "string" && dispatchInfo.model
       ? dispatchInfo.model
       : selectedModel;
-
-  const { roomId, memberId } = await registerSideMemberInRoom(roomRecord, {
-    defaultMemberId: sideId,
-    mode: classified.mode,
-    sideId,
-    engine: resolvedEngine,
-    accountId: policyCheck.accountId || null,
-    accountAlias: policyCheck.accountAlias || null,
-    claudeConfigDir: policyCheck.claudeConfigDir || null,
-    model: resolvedModel,
-    effort: dispatchInfo.effort || selectedEffort,
-    idea: classified.idea,
-    title: classified.title,
-    cwd: targetWorkspace,
-    repoRoot,
-    worktreePath,
-    branch,
-    taskDir,
-    taskId,
-    requestId: `${sideId}-run-1`,
+  const resolvedEffort = dispatchInfo.effort || selectedEffort;
+  persistSideHandle({
+    status: "dispatched",
     runId,
-    kind,
+    engine: resolvedEngine,
+    model: resolvedModel,
+    effort: resolvedEffort,
   });
 
+  const statusCommand = `ork side status ${sideId} --task-dir ${taskDir}`;
+  let registration;
+  try {
+    registration = await registerSideMemberInRoom(roomRecord, {
+      defaultMemberId: sideId,
+      mode: classified.mode,
+      sideId,
+      engine: resolvedEngine,
+      accountId: policyCheck.accountId || null,
+      accountAlias: policyCheck.accountAlias || null,
+      claudeConfigDir: policyCheck.claudeConfigDir || null,
+      model: resolvedModel,
+      effort: resolvedEffort,
+      idea: classified.idea,
+      title: classified.title,
+      cwd: targetWorkspace,
+      repoRoot,
+      worktreePath,
+      branch,
+      taskDir,
+      taskId,
+      requestId: `${sideId}-run-1`,
+      runId,
+      kind,
+    });
+  } catch (error) {
+    persistSideHandle({ status: "dispatched_unregistered", registrationError: error.message });
+    const launchedHandle = {
+      schema: "ork.side.handle.v1",
+      sideId,
+      taskDir,
+      taskId,
+      requestId: `${sideId}-run-1`,
+      runId,
+      worktreePath,
+      branch,
+      status: "dispatched_unregistered",
+      statusCommand,
+    };
+    const wrapped = new Error(
+      `${error.message}. The launched run ${runId || "(run id pending)"} is recorded locally; inspect it with: ${statusCommand}`,
+      { cause: error },
+    );
+    Object.assign(wrapped, {
+      ...launchedHandle,
+      roomId: roomRecord?.data?.id || null,
+      handle: launchedHandle,
+      result: launchedHandle,
+    });
+    throw wrapped;
+  }
+  const { roomId, memberId } = registration;
+  persistSideHandle({ roomId, memberId });
+  const handle = {
+    schema: SIDE_HANDLE_SCHEMA,
+    sideId,
+    taskDir,
+    taskId,
+    runId,
+    memberId,
+    roomId,
+    statusCommand,
+  };
+
+  const roomSuffix = roomId
+    ? ` — visible in ${swarmCommand} and ork next.`
+    : ` — no active room registered; inspect with ${statusCommand}.`;
   const summary =
     classified.mode === "investigate"
-      ? `Launched read-only side mission ${memberId} ("${classified.title}") in the background — visible in ${swarmCommand} and ork next.`
+      ? `Launched read-only side mission ${memberId} ("${classified.title}") in the background${roomSuffix}`
       : `Launched side mission ${memberId} ("${classified.title}") in isolated worktree ${
           worktreePath ? path.basename(worktreePath) : branch
-        } — visible in ${swarmCommand} and ork next.`;
+        }${roomSuffix}`;
 
   const payload = {
     schema: "ork.side.v1",
@@ -1630,6 +2247,8 @@ export async function sideCommand(argv = [], context = {}) {
     isolatedCoordSession,
     isolatedInbox: true,
     parentInboxTouched: false,
+    handle,
+    statusCommand,
     summary,
   };
 
@@ -1655,11 +2274,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   } catch (error) {
     if (wantsJson) {
       process.stdout.write(
-        `${JSON.stringify({ schema: "ork.side.v1", status: "error", error: error.message })}\n`,
+        `${JSON.stringify({
+          schema: "ork.side.v1",
+          status: error.status || "error",
+          error: error.message,
+          ...(error.sideId && { sideId: error.sideId }),
+          ...(error.taskDir && { taskDir: error.taskDir }),
+          ...(error.taskId && { taskId: error.taskId }),
+          ...(error.runId && { runId: error.runId }),
+          ...(error.roomId && { roomId: error.roomId }),
+          ...(error.handle && { handle: error.handle }),
+          ...(error.result && { result: error.result }),
+        })}\n`,
       );
     } else {
       process.stderr.write(`Error: ${error.message}\n`);
     }
-    process.exitCode = 1;
+    process.exitCode =
+      Number.isSafeInteger(error.exitCode) && error.exitCode > 0 ? error.exitCode : 1;
   }
 }

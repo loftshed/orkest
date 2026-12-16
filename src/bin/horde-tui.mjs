@@ -1964,6 +1964,8 @@ export async function runHordeTui(
     void refresh();
   };
   const focusChiefTarget = async (action) => {
+    if (isNavigationPending) return;
+    isNavigationPending = true;
     const label = action.label || "pane";
     chiefView.notice = `Opening ${label}...`;
     paint();
@@ -1972,6 +1974,8 @@ export async function runHordeTui(
       isOpened = await focusAgentPane(action.target, { exec, env });
     } catch {
       isOpened = false;
+    } finally {
+      isNavigationPending = false;
     }
     if (isStopped) return;
     chiefView.notice = isOpened
@@ -2027,8 +2031,8 @@ export async function runHordeTui(
           ...chiefContext(),
         });
         return result?.status === "queued"
-          ? `Queued for ${label}; Chief will deliver it`
-          : `Sent to ${label}`;
+          ? `Queued for ${label}; Chief will deliver it as a quiet update (no wake)`
+          : `Sent to ${label} as a quiet update (no wake)`;
       },
     });
   };
@@ -2048,14 +2052,14 @@ export async function runHordeTui(
   const closeChiefRoom = (roomId) => {
     const label = chiefLabel(roomId);
     runChiefAction({
-      verb: `close ${label}`,
-      pending: `Closing ${label}...`,
+      verb: `stop tracking ${label}`,
+      pending: `Stopping tracking ${label}...`,
       task: async () => {
         const close = await chiefOperation(chiefOptions.close, "chiefClose");
         const result = await close({ roomId, force: false, ...chiefContext() });
         return result?.status === "already-closed"
-          ? `${label} was already closed`
-          : `Closed ${label}`;
+          ? `Stopped tracking ${label} (already stopped)`
+          : `Stopped tracking ${label} (nothing was killed, cancelled or archived)`;
       },
     });
   };

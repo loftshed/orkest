@@ -116,11 +116,24 @@ def brief_renderer_module() -> Any:
     return module
 
 
-def read_task_spec(source: str, *, repo: Path) -> tuple[str, dict[str, Any]]:
+def read_task_spec(
+    source: str, *, repo: Path, inherited_user_scope: list[str] | None = None
+) -> tuple[str, dict[str, Any]]:
     """Render and validate a task spec whose root is exactly the execution repo."""
     renderer = brief_renderer_module()
     try:
-        values = renderer.validate_spec(renderer.read_json(source))
+        raw = renderer.read_json(source)
+        if inherited_user_scope:
+            raw_scope = raw.get("user_scope")
+            if raw_scope is None:
+                raw = {**raw, "user_scope": list(inherited_user_scope)}
+            else:
+                current = renderer.normalize_repo_paths(
+                    renderer.require_text_list(raw, "user_scope"), "user_scope", allow_root=True
+                )
+                if not current or not renderer.scope_in_ceiling(current, inherited_user_scope):
+                    raise _runner_error("task spec user_scope cannot expand the resumed ceiling", 4)
+        values = renderer.validate_spec(raw)
         declared_root = Path(values["repository_root"]).expanduser().resolve()
     except (OSError, ValueError) as exc:
         raise _runner_error(f"task spec is invalid: {exc}", 4) from exc
@@ -133,18 +146,22 @@ def read_task_spec(source: str, *, repo: Path) -> tuple[str, dict[str, Any]]:
         brief = renderer.render_brief(values)
     except ValueError as exc:
         raise _runner_error(f"task spec cannot render a brief: {exc}", 4) from exc
+    # Preserve original conductor guesses for model resolution after normalization.
+    values["_declared_allow_paths"] = renderer.normalize_repo_paths(raw["allow_paths"], "allow_paths", allow_root=True)
     return brief.rstrip(), values
 
 
-def resolve_execution_brief(args: argparse.Namespace, *, repo: Path) -> tuple[str, dict[str, Any] | None]:
+def resolve_execution_brief(
+    args: argparse.Namespace, *, repo: Path, inherited_user_scope: list[str] | None = None
+) -> tuple[str, dict[str, Any] | None]:
     """Return the standalone brief and, for specs, the normalized authoritative values."""
     if args.task_spec:
-        if args.allow_path or args.track_path:
+        if args.allow_path or args.track_path or getattr(args, "user_scope", None):
             raise _runner_error(
-                "--task-spec derives scope; do not also pass --allow-path or --track-path",
+                "--task-spec derives scope; do not also pass --allow-path, --track-path or --user-scope",
                 4,
             )
-        brief, task_spec = read_task_spec(args.task_spec, repo=repo)
+        brief, task_spec = read_task_spec(args.task_spec, repo=repo, inherited_user_scope=inherited_user_scope)
     else:
         brief, task_spec = read_brief(args.brief), None
     validate_brief_contract(brief)

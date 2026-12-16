@@ -111,6 +111,15 @@ def normalize_repo_paths(values: list[str], field: str, *, allow_root: bool = Fa
         raise BriefSpecError(f"{field} must contain non-root repository-relative paths: {value!r}") from exc
 
 
+def intersect_repo_paths(values: list[str], ceiling: list[str]) -> list[str]:
+    return _repo_paths_module().intersect_repo_path_prefixes(values, ceiling)
+
+
+def scope_in_ceiling(paths: list[str], ceiling: list[str]) -> bool:
+    repo_paths = _repo_paths_module()
+    return all(repo_paths.path_covered_by_prefixes(path, ceiling) for path in paths)
+
+
 @functools.cache
 def _support_module() -> Any:
     path = Path(__file__).with_name("execution_support.py")
@@ -166,9 +175,23 @@ def validate_spec(spec: dict[str, Any]) -> dict[str, Any]:
         if "scope_hints" in spec and spec.get("scope_hints") is not None
         else []
     )
+    user_scope = (
+        normalize_repo_paths(require_text_list(spec, "user_scope"), "user_scope", allow_root=True)
+        if "user_scope" in spec and spec.get("user_scope") is not None
+        else None
+    )
+    if user_scope == []:
+        raise BriefSpecError("user_scope requires at least one path")
+    ceiling = user_scope
 
     raw_allow_paths = normalize_repo_paths(require_text_list(spec, "allow_paths"), "allow_paths", allow_root=True)
     track_paths = normalize_repo_paths(require_text_list(spec, "track_paths"), "track_paths", allow_root=False)
+    audit_paths = (
+        normalize_repo_paths(require_text_list(spec, "audit_paths"), "audit_paths", allow_root=False)
+        if "audit_paths" in spec
+        else []
+    )
+    audit_paths = list(dict.fromkeys([*audit_paths, *track_paths]))
     support = _support_module()
     upward = bool(support and support.is_upward_delegation(conductor_model, worker_model))
     has_root_allow = "." in raw_allow_paths
@@ -180,12 +203,23 @@ def validate_spec(spec: dict[str, Any]) -> dict[str, Any]:
     if worker_owned:
         scope_owner = "worker"
         narrow_paths = [path for path in raw_allow_paths if path != "."]
+        # Revalidating a rendered worker spec must not turn its ceiling into new hints.
+        if scope_owner_raw == "worker" and "scope_hints" in spec and raw_allow_paths == ceiling:
+            narrow_paths = []
         scope_hints = list(dict.fromkeys([*explicit_scope_hints, *narrow_paths]))
         allow_paths = ["."]
     else:
         scope_owner = "conductor"
         scope_hints = explicit_scope_hints
         allow_paths = ["."] if has_root_allow else raw_allow_paths
+    if ceiling is not None:
+        allow_paths = intersect_repo_paths(allow_paths, ceiling)
+        track_paths = intersect_repo_paths(track_paths, ceiling)
+        try:
+            _repo_paths_module().check_audit_boundaries(audit_paths, ceiling)
+            _repo_paths_module().check_scoped_paths(repository_root, ceiling + allow_paths + track_paths + audit_paths)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise BriefSpecError(f"invalid user_scope: {exc}") from exc
 
     if "plan" not in spec or spec.get("plan") is None:
         if scope_owner != "worker":
@@ -201,6 +235,10 @@ def validate_spec(spec: dict[str, Any]) -> dict[str, Any]:
         raise BriefSpecError("acceptance_criteria must contain at least one item")
 
     effective_scope = list(dict.fromkeys([*allow_paths, *track_paths]))
+    try:
+        _repo_paths_module().check_audit_boundaries(audit_paths, effective_scope)
+    except ValueError as exc:
+        raise BriefSpecError(str(exc)) from exc
     packet = spec.get("context_packet", {})
     if not isinstance(packet, dict):
         raise BriefSpecError("context_packet must be a JSON object")
@@ -216,6 +254,7 @@ def validate_spec(spec: dict[str, Any]) -> dict[str, Any]:
         "plan": plan,
         "allow_paths": allow_paths,
         "track_paths": track_paths,
+        **({"audit_paths": audit_paths} if audit_paths != track_paths else {}),
         "effective_scope": effective_scope,
         "scope_owner": scope_owner,
         "scope_hints": scope_hints,
@@ -227,6 +266,8 @@ def validate_spec(spec: dict[str, Any]) -> dict[str, Any]:
         result["conductor_model"] = conductor_model
     if worker_model:
         result["worker_model"] = worker_model
+    if user_scope is not None:
+        result["user_scope"] = user_scope
     if spec.get("protect_paths"):
         # Files an auto-correct round may not change, beyond those the gates run; the brief text is unchanged.
         result["protect_paths"] = normalize_repo_paths(require_text_list(spec, "protect_paths"), "protect_paths")
@@ -298,13 +339,34 @@ def render_brief(spec: dict[str, Any]) -> str:
             if values.get("scope_hints")
             else ""
         )
-        scope_intro = (
-            "- Scope owner: worker (full repository write scope `.`; choose the files to create or modify to achieve "
-            f"the objective while preserving unrelated pre-existing changes).{hints_block}\n"
-        )
+        if values["allow_paths"] == ["."]:
+            scope_owner_line = (
+                "- Scope owner: worker (full repository write scope `.`; choose the files to create or modify to achieve "
+                f"the objective while preserving unrelated pre-existing changes).{hints_block}\n"
+            )
+        else:
+            scope_owner_line = (
+                "- Scope owner: worker (choose the files to create or modify inside the user scope ceiling below to "
+                f"achieve the objective while preserving unrelated pre-existing changes).{hints_block}\n"
+            )
+        scope_intro = scope_owner_line
     else:
         plan_block = numbered_list(values["plan"])
         scope_intro = ""
+    ceiling_block = (
+        "- User scope ceiling (limits writes; never grants them; cannot be widened on resume):\n"
+        f"{markdown_list(values['user_scope'], empty='none')}\n"
+        if "user_scope" in values
+        else ""
+    )
+    audit_note = (
+        "- Git audit limitations: scope is checked from the Git working-tree delta after the run. "
+        "Unlisted ignored files are checked by metadata only. Changes to `.git` during a mutating run "
+        "other than HEAD, branch or reflog, writes through nested symlinks, writes outside the repository, and changes reverted before the audit "
+        "may not be recorded.\n"
+        if "user_scope" in values
+        else ""
+    )
     return (
         f"""# Objective
 
@@ -324,13 +386,13 @@ def render_brief(spec: dict[str, Any]) -> str:
 
 # Allowed scope
 
-{scope_intro}- May modify or create only these effective paths (tracked deliverables included):
+{scope_intro}{ceiling_block}- May modify or create only these effective paths (tracked deliverables included):
 {markdown_list(values["effective_scope"], empty="none; this is a read-only brief")}
 - Runner `--allow-path` prefixes:
 {markdown_list(values["allow_paths"])}
 - Runner `--track-path` deliverables:
 {markdown_list(values["track_paths"])}
-- May run the focused development checks below and ordinary inspection or tooling needed for the approved plan.
+{audit_note}- May run the focused development checks below and ordinary inspection or tooling needed for the approved plan.
 
 # Mutation budget
 

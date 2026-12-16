@@ -139,6 +139,51 @@ def exact_model(engine: str, model_id: str, *, effort: str | None = None) -> str
     )[0]
 
 
+def inherited_user_scope(
+    previous_result: dict[str, Any] | None, work: dict[str, Any] | None, state: dict[str, Any]
+) -> list[str] | None:
+    candidates = []
+    if isinstance(previous_result, dict):
+        candidates.append(previous_result.get("user_scope"))
+    for spec in ((work or {}).get("task_spec"), state.get("task_spec")):
+        if isinstance(spec, dict):
+            candidates.append(spec.get("user_scope"))
+    try:
+        return module("repo_paths").recorded_ceiling(*candidates)
+    except ValueError as exc:
+        raise CoordinationError(f"invalid user_scope: {exc}") from exc
+
+
+def enforce_inherited_user_scope(
+    spec: dict[str, Any],
+    previous_result: dict[str, Any] | None,
+    work: dict[str, Any] | None,
+    state: dict[str, Any],
+    *,
+    action: str,
+) -> dict[str, Any]:
+    """Keep a recorded user scope ceiling through correction and continuation; never expand it."""
+    prior = inherited_user_scope(previous_result, work, state)
+    if not prior:
+        return spec
+    renderer = RUNNER.brief_renderer_module()
+    raw = spec.get("user_scope")
+    current = (
+        renderer.normalize_repo_paths(list(raw), "user_scope", allow_root=True)
+        if isinstance(raw, list) and raw
+        else None
+    )
+    if current is not None:
+        if not renderer.scope_in_ceiling(current, prior):
+            raise CoordinationError(
+                f"{action} cannot expand user_scope beyond the recorded ceiling: {', '.join(prior)}"
+            )
+        return spec
+    bounded = renderer.validate_spec({**spec, "user_scope": list(prior)})
+    bounded["_declared_allow_paths"] = spec.get("_declared_allow_paths", spec.get("allow_paths", []))
+    return bounded
+
+
 def resolve_profiles(registry: dict[str, Any]) -> dict[str, Any]:
     """Fill each profile's model_ids with what its selectors resolve to now; an unresolvable one adds none."""
     families = RUNNER.load_model_families()
@@ -421,9 +466,19 @@ def auto_recover_task(directory: Path, *, skip_event_publish: bool = False) -> d
             time.sleep(0.01)
 
 
-def initialize(args: argparse.Namespace) -> dict[str, Any]:
+def pending_task_spec(path: Path) -> dict[str, Any]:
+    """Keep the original guesses until dispatch knows which model will implement the task."""
     renderer = RUNNER.brief_renderer_module()
-    spec = renderer.validate_spec(read(args.task_spec))
+    raw = read(path)
+    spec = renderer.validate_spec(raw)
+    declared = renderer.normalize_repo_paths(raw["allow_paths"], "allow_paths", allow_root=True)
+    if declared != spec["allow_paths"]:
+        spec["_declared_allow_paths"] = declared
+    return spec
+
+
+def initialize(args: argparse.Namespace) -> dict[str, Any]:
+    spec = pending_task_spec(args.task_spec)
     continues = continue_limit(getattr(args, "max_continues", None), spec)
     repository = RUNNER.git_root(Path(spec["repository_root"]).resolve())
     if repository != Path(spec["repository_root"]).resolve():
@@ -591,7 +646,10 @@ def reverify(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
     run["intervening_checks"] = [value["run_id"] for value in later]
     repository = Path(state["repository"])
     with SUPPORT.workspace_lease(repository, RUNNER.default_agent_cache_dir()) as lease:
-        before, identity = RUNNER.git_state(repository, previous["tracked_paths"]), RUNNER.git_identity(repository)
+        before, identity = (
+            RUNNER.git_state(repository, previous.get("audit_paths", previous["tracked_paths"])),
+            RUNNER.git_identity(repository),
+        )
         if (
             not WORKSPACE_AUDIT.git_state_matches(before, previous["git_after"])
             or identity != previous["git_identity_after"]
@@ -600,14 +658,19 @@ def reverify(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
         state["runs"].append(run)
         save(directory, state)
         started = time.monotonic()
+        ignored_before = RUNNER.ignored_metadata(repository) if previous.get("user_scope") else None
         verification = RUNNER.run_verification_commands(
             commands, repo=repository, out_dir=folder, timeout_seconds=600, deadline=state["deadline"], lease=lease
         )
-        after, after_identity = RUNNER.git_state(repository, previous["tracked_paths"]), RUNNER.git_identity(repository)
+        after, after_identity = (
+            RUNNER.git_state(repository, previous.get("audit_paths", previous["tracked_paths"])),
+            RUNNER.git_identity(repository),
+        )
         history = RUNNER.find_history_violations(identity, after_identity)
-        changed = not WORKSPACE_AUDIT.git_state_matches(after, before, require_tree=True)
+        ignored = RUNNER.ignored_changes(repository, ignored_before)
+        changed = bool(ignored) or not WORKSPACE_AUDIT.git_state_matches(after, before, require_tree=True)
         delta = RUNNER.state_delta(previous["git_before"], after)
-        scope = RUNNER.find_scope_violations(delta, previous["allowed_paths"])
+        scope = RUNNER.find_scope_violations(delta, previous["allowed_paths"], ignored)
         status = (
             "history_violation"
             if history
@@ -717,7 +780,7 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
             raise CoordinationError("continue requires the previous run to be finished and reviewed")
         if args.task_spec is None:
             raise CoordinationError("continue requires a new --task-spec with its own objective, scope and acceptance")
-        spec = RUNNER.brief_renderer_module().validate_spec(read(args.task_spec))
+        spec = pending_task_spec(args.task_spec)
         if Path(spec["repository_root"]).resolve() != Path(state["repository"]).resolve():
             raise CoordinationError("continue task spec repository differs from the member's checkout")
         if "max_continues" in spec and spec["max_continues"] != limit:
@@ -837,6 +900,7 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
         if digest(Path(work["result_path"])) != work["result_sha256"] or not previous_result.get("session_id"):
             raise CoordinationError("previous result changed or has no exact session id")
         SUPPORT.validate_resume(previous_result, {"repository": state["repository"]})
+        spec = enforce_inherited_user_scope(spec, previous_result, work, state, action="continue")
         if (
             any(
                 value is not None
@@ -880,6 +944,7 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
         if digest(Path(work["result_path"])) != work["result_sha256"] or not previous_result.get("session_id"):
             raise CoordinationError("previous result changed or has no exact session")
         SUPPORT.validate_resume(previous_result, {"repository": state["repository"]})
+        spec = enforce_inherited_user_scope(spec, previous_result, work, state, action="correction")
         prior_impl = implementation_work(state) or {}
         engine, model_id = previous_result["engine"], previous_result["model"]
         effort, variant = previous_result.get("effort", {}).get("bound"), previous_result.get("variant")
@@ -990,9 +1055,10 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
         or spec.get("conductor_model")
         or RUNNER.detect_conductor_model(Path(state["repository"]))
     )
+    declared = spec.pop("_declared_allow_paths", spec.get("allow_paths", []))
     if (
         kind in WORK_KINDS
-        and (bool(spec.get("allow_paths")) or spec.get("scope_owner") == "worker")
+        and (bool(declared) or spec.get("scope_owner") == "worker")
         and (
             SUPPORT.is_upward_delegation(conductor_model, model_id)
             or spec.get("scope_owner") == "worker"
@@ -1003,10 +1069,13 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
             {
                 **spec,
                 "scope_owner": "worker",
+                "allow_paths": declared,
                 "conductor_model": conductor_model or spec.get("conductor_model"),
                 "worker_model": model_id,
             }
         )
+    if previous_result and spec.get("effective_scope") and not previous_result.get("allowed_paths"):
+        raise CoordinationError("a read-only session cannot resume with write access. Start a new run")
     run_id = uuid.uuid4().hex
     run_dir = directory / "runs" / run_id
     run_dir.mkdir(parents=True, mode=0o700)
@@ -1046,6 +1115,8 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
         str(event_path),
         "--mailbox-run-id",
         mailbox_run_id,
+        "--task-archetype",
+        kind,
     ]
     if conductor_model:
         command += ["--conductor-model", conductor_model]
@@ -1093,6 +1164,7 @@ def dispatch(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -
         "model": model_id,
         "scope_owner": spec.get("scope_owner", "conductor"),
         "conductor_model": conductor_model,
+        **({"user_scope": list(spec["user_scope"])} if spec.get("user_scope") else {}),
         "result_path": str(result_path),
         "command": command,
         "mailbox": mailbox_info,
@@ -1301,7 +1373,7 @@ def review(args: argparse.Namespace, directory: Path, state: dict[str, Any]) -> 
                     and evidence.get("criteria") != review_state["task_spec"]["acceptance_criteria"]
                 ):
                     raise CoordinationError("evidence must list every original acceptance criterion in order")
-                current_state = RUNNER.git_state(repository, result["tracked_paths"])
+                current_state = RUNNER.git_state(repository, result.get("audit_paths", result["tracked_paths"]))
                 git_identity = RUNNER.git_identity(repository)
                 if WORKSPACE_AUDIT.is_legacy_pre_tree_state(result.get("git_after")):
                     raise CoordinationError(
