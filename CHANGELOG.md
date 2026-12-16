@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.109.0
+
+- feat: streamline agent coordination, routing and HERDR usage (#308)
+
 ## 0.108.0
 
 - feat(herdr): improve agent monitoring, cache quotas and review detached sessions (#307)
