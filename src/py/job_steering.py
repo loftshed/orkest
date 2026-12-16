@@ -321,6 +321,9 @@ def detached_runner_command(
         "--mailbox-run-id",
         _bundled_module("peer_mailbox").run_id_for(args.mailbox_run_id or event_path.stem),
     ]
+    category = getattr(args, "task_archetype", None) or getattr(args, "route", None)
+    if category and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", category):
+        command.extend(["--task-archetype", category])
     if task_spec_path is not None:
         command.extend(["--task-spec", str(task_spec_path)])
     else:
@@ -359,6 +362,8 @@ def detached_runner_command(
     for extra in args.add_dir:
         command.extend(["--add-dir", str(extra)])
     if task_spec_path is None:
+        for scope in getattr(args, "user_scope", None) or []:
+            command.extend(["--user-scope", scope])
         for allowed in allowed_paths_override if allowed_paths_override is not None else args.allow_path:
             command.extend(["--allow-path", allowed])
         for tracked in args.track_path:
@@ -397,9 +402,15 @@ def launch_detached(args: argparse.Namespace) -> int:
     if cwd != repo:
         raise _runner_error(f"--cwd must be the Git repository root: {repo}", 4)
 
-    brief, task_spec = _attr("resolve_execution_brief")(args, repo=repo)
+    resume_scope = _attr("resume_user_scope")
+    previous_has_scope, previous_scope = resume_scope(args) if callable(resume_scope) else (False, None)
+    brief, task_spec = _attr("resolve_execution_brief")(
+        args,
+        repo=repo,
+        inherited_user_scope=previous_scope if previous_has_scope else None,
+    )
     _, add_dirs, allowed_paths, tracked_paths, enforced_paths, timeout_seconds, _ = _attr("validated_run_options")(
-        args, task_spec=task_spec
+        args, task_spec=task_spec, repository=repo
     )
     # Check before detaching so the caller hears about an exhausted pool now, not in a completion event.
     # Fail before reporting "started": model and effort against the live catalog, the native-route rule,
@@ -583,6 +594,7 @@ def write_started_manifest(
         "scope_owner": scope_info["scope_owner"],
         "conductor_model": scope_info["conductor_model"],
         "scope_hints": scope_info["scope_hints"],
+        **({"user_scope": list(scope_info["user_scope"])} if scope_info.get("user_scope") else {}),
         "job_dir": str(job_dir),
         "run_dir": str(run_dir),
         "result_path": str(result_path),
@@ -643,6 +655,7 @@ def steering_brief(
     expect_changes: bool,
     engine: str | None = None,
     added_allow_paths: list[str] | None = None,
+    user_scope: list[str] | None = None,
     resumed: bool = False,
 ) -> str:
     """The new user turn for a steered continuation: the conductor's message inside the unchanged contract."""
@@ -673,6 +686,15 @@ def steering_brief(
         "",
         "Unchanged from the original brief:",
         scope_bullet,
+        *(
+            [
+                "- User scope ceiling (limits writes; never grants them; cannot be widened on resume): "
+                + ", ".join(user_scope)
+                + "."
+            ]
+            if user_scope
+            else []
+        ),
         f"- The runner runs these checks after your handoff: {checks}.",
     ]
     if expect_changes:
@@ -717,6 +739,8 @@ class JobSteering:
         self.allowed_paths: list[str] = []
         self.tracked_paths: list[str] = []
         self.enforced_paths: list[str] = []
+        self.repository: Path | None = None
+        self.user_scope: list[str] | None = None
         self.live_steers: list[dict[str, Any]] = []
         self.state: dict[str, Any] = {
             "schema": STEER_STATE_SCHEMA,
@@ -817,6 +841,16 @@ class JobSteering:
             extra_allow_paths = _attr("normalize_repo_paths")(list(raw_allow), option="--allow-path", allow_root=True)
         except runner_error_cls as exc:
             return reject(str(exc))
+        if extra_allow_paths and self.user_scope:
+            if self.repository is None:
+                return reject("cannot validate user scope without a repository")
+            try:
+                _bundled_module("repo_paths").check_scoped_paths(self.repository, self.user_scope + extra_allow_paths)
+            except (OSError, RuntimeError, ValueError) as exc:
+                return reject(f"invalid user_scope: {exc}")
+            support = _bundled_module("execution_support")
+            if not support.scope_within_ceiling(extra_allow_paths, self.user_scope):
+                return reject("cannot widen scope beyond the user scope ceiling (--user-scope)")
         no_interrupt = bool(request.get("no_interrupt"))
 
         try:
@@ -856,6 +890,7 @@ class JobSteering:
                 "session_id": session_id,
                 "added_allow_paths": extra_allow_paths,
                 "allowed_paths": list(self.enforced_paths),
+                **({"user_scope": list(self.user_scope)} if self.user_scope else {}),
                 "previous_event_id": self.state["completion_event_id"],
                 "previous_result_path": self.state["result_path"],
                 "event_id": self.state["completion_event_id"],
@@ -899,6 +934,7 @@ class JobSteering:
             "session_id": session_id,
             "added_allow_paths": extra_allow_paths,
             "allowed_paths": list(self.enforced_paths),
+            **({"user_scope": list(self.user_scope)} if self.user_scope else {}),
             "previous_event_id": self.state["completion_event_id"],
             "previous_result_path": self.state["result_path"],
             "event_id": event_path.stem,
@@ -1088,6 +1124,28 @@ def active_job_dir(job_dir: Path) -> Path:
     return steers / str(max(resumes)) if resumes else job_dir
 
 
+def manifest_ceiling(root: Path, *records: object) -> list[str] | None:
+    """A detached continuation can only narrow limits from its job chain."""
+    limits = list(records)
+    for manifest in [root / "job.json", *root.glob("steers/*/job.json")]:
+        if manifest.parent != root and not manifest.parent.name.isdigit():
+            continue
+        job = _attr("read_json_file")(manifest)
+        limits.append(job.get("user_scope"))
+        command = job.get("command")
+        if isinstance(command, list):
+            for index, flag in enumerate(command):
+                if flag == "--user-scope" and index + 1 == len(command):
+                    raise ValueError("missing user scope in detached command")
+            paths = [command[i + 1] for i, flag in enumerate(command) if flag == "--user-scope"]
+            paths.extend(
+                flag.split("=", 1)[1] for flag in command if isinstance(flag, str) and flag.startswith("--user-scope=")
+            )
+            if paths:
+                limits.append(paths)
+    return _bundled_module("repo_paths").recorded_ceiling(*limits)
+
+
 def next_steer_id(job_dir: Path) -> int:
     steers = job_dir / "steers"
     taken = [int(entry.name) for entry in steers.iterdir() if entry.name.isdigit()] if steers.is_dir() else []
@@ -1133,7 +1191,8 @@ def resume_command_for_job(
     """
     job_dir = root_job_dir(job_dir)
     manifest = active_job_dir(job_dir) / "job.json"
-    launch = _attr("read_json_file")(manifest).get("command")
+    manifest_job = _attr("read_json_file")(manifest)
+    launch = manifest_job.get("command")
     if not isinstance(launch, list) or len(launch) < 2 or not all(isinstance(item, str) for item in launch):
         raise _runner_error(f"{manifest} records no runner command to take the job's flags from", 4)
     try:
@@ -1141,6 +1200,24 @@ def resume_command_for_job(
     except SystemExit as error:
         raise _runner_error(f"cannot parse the runner command recorded in {manifest}", 4) from error
     baseline_path, baseline = resume_baseline(job_dir)
+    try:
+        user_scope = manifest_ceiling(
+            job_dir,
+            baseline.get("user_scope"),
+            manifest_job.get("user_scope"),
+            getattr(original, "user_scope", None) or None,
+        )
+    except ValueError as exc:
+        raise _runner_error(f"invalid user_scope: {exc}", 4) from exc
+    if extra_allow_paths and not baseline.get("allowed_paths"):
+        raise _runner_error("cannot widen scope on a read-only job", EXIT_STEER_REJECTED)
+    if extra_allow_paths and user_scope:
+        support = _bundled_module("execution_support")
+        if not support.scope_within_ceiling(extra_allow_paths, user_scope):
+            raise _runner_error(
+                "cannot widen scope beyond the user scope ceiling (--user-scope)",
+                _attr("EXIT_STEER_REJECTED", EXIT_STEER_REJECTED),
+            )
     tracked = list(
         baseline["tracked_paths"] if isinstance(baseline.get("tracked_paths"), list) else original.track_path
     )
@@ -1165,6 +1242,10 @@ def resume_command_for_job(
     for flag, value in (
         ("--model", model),
         ("--variant", variant),
+        ("--agy-mode", original.agy_mode),
+        ("--agy-planner", original.agy_planner),
+        ("--agy-executor", original.agy_executor),
+        ("--task-archetype", getattr(original, "task_archetype", None)),
         ("--effort", original.effort),
         ("--account", original.account),
         ("--claude-config-dir", original.claude_config_dir),
@@ -1182,6 +1263,7 @@ def resume_command_for_job(
         if value is not None:
             command += [flag, str(value)]
     for flag, values in (
+        ("--user-scope", user_scope or []),
         ("--allow-path", allowed),
         ("--track-path", tracked),
         ("--verify-command", verify),
@@ -1414,17 +1496,28 @@ def steer_main(argv: list[str] | None = None) -> int:
                 _attr("EXIT_STEER_OTHER_WORKTREE", EXIT_STEER_OTHER_WORKTREE),
             )
     state = read_json(job_dir / STEER_STATE_NAME)
+    try:
+        job_scope = manifest_ceiling(root, job.get("user_scope"), state.get("user_scope"))
+    except ValueError as exc:
+        raise _runner_error(f"invalid user_scope: {exc}", 4) from exc
+    if extra_allow_paths and not job.get("allowed_paths"):
+        raise _runner_error(
+            "cannot widen scope on a read-only job (it holds a shared reader lease); relaunch with --allow-path",
+            _attr("EXIT_STEER_REJECTED", EXIT_STEER_REJECTED),
+        )
+    if extra_allow_paths and job_scope:
+        support = _bundled_module("execution_support")
+        if not support.scope_within_ceiling(extra_allow_paths, job_scope):
+            raise _runner_error(
+                "cannot widen scope beyond the user scope ceiling (--user-scope)",
+                _attr("EXIT_STEER_REJECTED", EXIT_STEER_REJECTED),
+            )
     if _attr("steer_job_finished")(job, state):
         return resume_or_refuse()
     if job.get("steer_protocol") != _attr("STEER_PROTOCOL", STEER_PROTOCOL):
         raise _runner_error(
             f"this job was launched by agent-executor {job.get('runner_version')}, which cannot be steered; "
             "wait for it, or stop it and relaunch",
-            _attr("EXIT_STEER_REJECTED", EXIT_STEER_REJECTED),
-        )
-    if extra_allow_paths and not job.get("allowed_paths"):
-        raise _runner_error(
-            "cannot widen scope on a read-only job (it holds a shared reader lease); relaunch with --allow-path",
             _attr("EXIT_STEER_REJECTED", EXIT_STEER_REJECTED),
         )
     original_event = str(job.get("completion_event_path"))
@@ -1434,8 +1527,7 @@ def steer_main(argv: list[str] | None = None) -> int:
             return resume_or_refuse()
         raise _runner_error(
             f"the job's runner process (pid {job.get('pid')}) is not running and no completion event exists. "
-            "The job died without reporting: inspect its job directory, then relaunch (or resume with "
-            f"--session if its stdout names one): {job_dir}",
+            f"The job died without an audited result. Inspect the workspace and start a fresh run. Job directory: {job_dir}",
             _attr("EXIT_STEER_PROCESS_NOT_FOUND", EXIT_STEER_PROCESS_NOT_FOUND),
         )
     if fcntl is None:

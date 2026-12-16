@@ -88,6 +88,14 @@ agy slugs use their base model's tariff. It is not an invoice. See
 
 ## Bounded session continuation
 
+Pair `--session ID` with the latest audited `--resume-result PATH`. The runner rejects
+bare session IDs and `--continue`. Each executor result can start one continuation in
+the local Orkest cache. A setup failure or a failed spawn leaves the result available for retry.
+The native bridge keeps its claim once the ready file is visible. If launch is uncertain
+or the worker died before recording an audit, inspect the
+checkout and start a fresh run. Read-only sessions stay read-only, including after
+a timeout and when a new task uses the same session.
+
 Coordinator `--kind continue` uses `--session`, `--resume-result` and `--resume-new-task` to run a
 new task spec in the recorded session. Executor identity, prior workspace and history checks remain;
 the new scope, tracking and verification commands get a fresh audit baseline. Earlier gate protection
@@ -105,11 +113,20 @@ The coordinator enforces review and the per-member cap; see [coordinator.md](coo
   reported in `concurrent_activity` and do not fail the job.
 - Scope compares the final-state path delta with the allowed prefixes (22). `--allow-path .` (or
   `allow_paths: ["."]` / `scope_owner: "worker"` in a task spec) grants worker-owned repository
-  scope covering any repository-relative path outside `.git`. When a lower-tier conductor dispatches
+  scope outside `.git`, subject to any explicit user boundary. Encode that boundary as a nonempty
+  `user_scope` list of repository-relative paths or repeat `--user-scope PATH` with a plain brief.
+  This limits existing authority and never enables edits on a read-only task. A job cannot widen
+  the boundary through steering or a resume. When a lower-tier conductor dispatches
   a mutating run to a higher-tier worker (`--conductor-model`, `AGENT_EXECUTOR_CONDUCTOR_MODEL`, or
   detected from the active project session in the peer mailbox), the runner automatically widens
-  `allowed_paths` to `["."]`, preserves the original narrow paths in `scope_hints`, and emits
+  `allowed_paths` to the user boundary (otherwise `["."]`), preserves the original narrow paths in `scope_hints`, and emits
   `AGENT_NOTE=worker_owned_scope` on stderr. Read-only runs (empty scope) are never widened.
+- `audit_paths` keeps previously monitored outputs visible after write authority narrows.
+  List individual outputs when a tracked directory straddles the write boundary.
+  With an explicit user boundary, the executor and native bridge also compare ignored
+  file metadata at handoff and audit time. Unlisted ignored files are never opened by
+  this check. The inventory stays in memory. Large ignored trees add filesystem work.
+  Git audits can miss transient edits, writes through nested symlinks or writes outside the repository.
 - Verification commands run through `/bin/sh` after a clean handoff, one `--verify-timeout` each,
   fail fast, keep bounded tails and private logs. The repository is re-audited afterwards (25/26).
 - The report needs the five headings in order. Markdown decoration is tolerated (`**STATUS**`,
@@ -267,6 +284,10 @@ executor, and resumes the same session with the widened scope noted in the steer
 read-only job (empty `allowed_paths`) holds a shared reader lease and cannot have its scope widened
 mid-run.
 
+Acceptance acknowledges receipt. If the interruption audit detects a scope or history
+violation, the job records the steer as `blocked` in `steering.json` and the final
+result, and no continuation starts.
+
 The handoff happens inside the job's own runner, the process that holds the worktree lease, so the
 lease never changes hands. `steer` writes the message to `<job>/steers/<n>/message.txt` and a request
 to `<job>/steer-request.json`. While the executor runs, the runner polls for the request every 0.5 s
@@ -279,7 +300,8 @@ both. It answers in `response.json` before it touches the executor. When it acce
 2. Closes the interrupted segment. Its `result.json` gets `status: steered` along with the delta at
    the interrupt. Its event is published already acknowledged, with `superseded_by`, so the inbox
    shows one result to review and `events wait`/`follow` on the old ID follow the job.
-3. Resumes the same session, with a new turn made of the message plus the unchanged scope and checks
+3. Stops before another executor starts if the interrupted turn violated scope or history.
+   Otherwise it resumes the same session, with a new turn made of the message plus the unchanged scope and checks
    and the full report contract. It keeps the engine, model, effort, variant, billing, timeouts,
    deadline, notification and completion hook. Artifacts go to `<job>/steers/<n>/run/` and the new
    event ID is returned.

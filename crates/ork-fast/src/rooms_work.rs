@@ -926,7 +926,20 @@ pub fn read_progress(base: &Path, peer: &Value) -> Option<ProgressRecord> {
     })
 }
 
-fn read_workboard(path: &Path) -> Option<Value> {
+// Never route around a cutover fence, including pending and damaged migrations.
+pub(crate) fn fenced_board(base: &Path) -> bool {
+    let work = base.join("work");
+    ["work-sqlite-v1", "work-sqlite-pending-v1"].iter().any(|name|
+        !matches!(fs::symlink_metadata(work.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    ) || work.join("board.json").is_dir()
+}
+
+pub(crate) fn read_workboard(path: &Path) -> Option<Value> {
+    let base = path.parent()?.parent()?;
+    if fenced_board(base) {
+        let items = sqlite::invoke_work_store_bridge(base, "list", None)?;
+        return Some(json!({"schema": WORKBOARD_SCHEMA, "items":items}));
+    }
     if !path.exists() {
         return Some(json!({"schema": WORKBOARD_SCHEMA, "items": []}));
     }
@@ -1173,7 +1186,7 @@ fn peer_has_project(me: &Value) -> bool {
 /// Extend active claim leases for items owned by `me`, matching `mailbox_work.py::renew_leases`.
 pub fn renew_workboard_leases(base: &Path, me: &Value, force: bool) -> usize {
     let path = base.join("work/board.json");
-    if !path.is_file() || !peer_has_project(me) {
+    if (!path.is_file() && !fenced_board(base)) || !peer_has_project(me) {
         return 0;
     }
     let Some(my_session) = me.get("session").and_then(Value::as_str) else {
@@ -1185,6 +1198,8 @@ pub fn renew_workboard_leases(base: &Path, me: &Value, force: bool) -> usize {
     let Ok(_guard) = paths::lock_for(&path) else {
         return 0;
     };
+    let migrated = fenced_board(base);
+    let mut changes = Vec::new();
     let Some(mut board) = read_workboard(&path) else {
         return 0;
     };
@@ -1243,6 +1258,7 @@ pub fn renew_workboard_leases(base: &Path, me: &Value, force: bool) -> usize {
             }
             renewed += 1;
             if needs_write {
+                let prior = migrated.then(|| obj.clone());
                 obj.insert("leaseTtlSeconds".to_string(), json!(ttl));
                 obj.insert(
                     "leaseExpiresAt".to_string(),
@@ -1254,12 +1270,26 @@ pub fn renew_workboard_leases(base: &Path, me: &Value, force: bool) -> usize {
                     obj.insert("revision".to_string(), json!(rev));
                     obj.insert("updatedAt".to_string(), Value::String(stamp.clone()));
                 }
+                if let Some(old) = prior {
+                    changes.push(
+                        json!({"op":"update", "action":"renew", "event":owner_changed,
+                        "expectedRevision":old["revision"], "expectedData":old, "item":obj}),
+                    );
+                }
                 dirty = true;
             }
         }
     }
     if dirty {
-        let _ = paths::write_json_atomic(&path, &board);
+        if migrated {
+            if sqlite::invoke_work_store_bridge(base, "apply", Some(&json!({"changes":changes})))
+                .is_none()
+            {
+                return 0;
+            }
+        } else if paths::write_json_atomic(&path, &board).is_err() {
+            return 0;
+        }
     }
     renewed
 }
@@ -1479,6 +1509,44 @@ pub fn legacy_task_note_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrated_board_renews_assignments_without_touching_legacy_files() {
+        use crate::mailbox_lifecycle::tests::{TestDir, lock_test_env};
+        let _lock = lock_test_env();
+        let dir = TestDir::new("work-migration");
+        let base = &dir.path;
+        let peer = json!({"session":"worker","name":"worker","harness":"codex","repo":"/example/project","remotes":["project-remote"]});
+        let item = json!({"id":"one","project":{"repo":"/example/project","remotes":["project-remote"]},
+            "key":"one","fingerprint":"a".repeat(64),"title":"Example","scope":"Example","acceptance":"Verified",
+            "dependencies":[],"creator":peer,"integrator":peer,"owner":peer,"state":"claimed","revision":1,
+            "leaseTtlSeconds":900,"leaseExpiresAt":"2020-01-01T00:00:00Z","createdAt":"2020-01-01T00:00:00Z","updatedAt":"2020-01-01T00:00:00Z"});
+        let path = base.join("work/board.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        paths::write_json_atomic(&path, &json!({"schema":WORKBOARD_SCHEMA,"items":[item]}))
+            .unwrap();
+        let result = Command::new(paths::node_binary())
+            .arg(sqlite::plugin_bin_path("work-store.mjs").unwrap())
+            .args(["migrate", "--base"])
+            .arg(base)
+            .arg("--quiesced")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(workboard_assigned(base, &peer).len(), 1);
+        assert_eq!(renew_workboard_leases(base, &peer, false), 1);
+        let board = read_workboard(&path).unwrap();
+        assert_ne!(board["items"][0]["leaseExpiresAt"], item["leaseExpiresAt"]);
+        assert_eq!(board["items"][0]["revision"], 1);
+        assert!(path.is_dir());
+        fs::write(base.join("work/work-sqlite-pending-v1"), "broken").unwrap();
+        assert_eq!(renew_workboard_leases(base, &peer, true), 0);
+        assert!(read_workboard(&path).is_none());
+    }
 
     #[test]
     fn test_work_context_matches_python_json_dumps_spacing_and_ascii() {

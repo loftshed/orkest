@@ -80,10 +80,10 @@ export const NEXT_LEDGER_SCHEMA = "ork.next.ledger.v1";
 export const EXIT_HUMAN_APPROVAL = 4;
 const STRATEGY_VALUES = new Set(["local", "pr"]);
 
-export const NEXT_HELP = `ork next [step|run] [--room <id>] [--task-dir <dir>] [--max-tier <0|1|2|3>] [--approve <slug>] [--strategy local|pr] [--dry-run] [--json] [--cwd <dir>]
-ork next status|plan [--room <id>] [--task-dir <dir>] [--include-github] [--json] [--cwd <dir>] [--width 120]
-ork next settle [--room <id>] [--task-dir <dir>] [--strategy local|pr] [--json] [--cwd <dir>]
-ork next loop [--room <id>] [--task-dir <dir>] [--max-tier <0|1|2|3>] [--max-steps 10] [--max-invocations 3] [--max-failures 2] [--strategy local|pr] [--json] [--cwd <dir>]
+export const NEXT_HELP = `ork next [step|run] [--room <id>] [--max-tier <0|1|2|3>] [--approve <slug>] [--strategy local|pr] [--dry-run] [--json] [--cwd <dir>]
+ork next status|plan [--room <id>] [--include-github] [--json] [--cwd <dir>] [--width 120]
+ork next settle [--room <id>] [--strategy local|pr] [--json] [--cwd <dir>]
+ork next loop [--room <id>] [--max-tier <0|1|2|3>] [--max-steps 10] [--max-invocations 3] [--max-failures 2] [--strategy local|pr] [--json] [--cwd <dir>]
 `;
 
 const INFRASTRUCTURE_STATES = new Set([
@@ -1887,6 +1887,15 @@ export async function nextCommand(
   if (values.help) {
     stdout.write(NEXT_HELP);
     return;
+  }
+
+  if (values["task-dir"] !== undefined) {
+    const error = new Error(
+      "--task-dir is not supported by ork next and cannot be honored; it would otherwise act on the current workspace. Run next in the task's repository with --cwd <dir> or use coordinator.py next --task-dir <dir>.",
+    );
+    error.exitCode = 2;
+    error.code = "usage";
+    throw error;
   }
 
   const mode = positionals[0] || "step";

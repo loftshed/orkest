@@ -1344,6 +1344,17 @@ class HerdrCoreBindingTests(unittest.TestCase):
         os.environ.clear()
         os.environ.update(self.saved_env)
 
+    def test_remote_quota_label_is_passive_and_limited_to_percentages(self):
+        with mock.patch.object(agent_terminal.subprocess, "run") as run:
+            run.return_value.stdout = b'{"at":123,"7d":0,"7dReset":456,"stale":false,"accountHome":"private"}'
+            self.assertEqual(
+                agent_terminal._quota_label("s1", "t7", "claude", "opus"),
+                '["s1","claude","opus",{"at":123,"stale":false,"7d":0,"7dReset":456}]',
+            )
+            self.assertEqual(run.call_args.args[0][1:], ["desktop-usage", "s1", "t7", "opus"])
+            run.side_effect = FileNotFoundError
+            self.assertEqual(agent_terminal._quota_label("s1", "t7", "claude", "opus"), "")
+
     def test_bind_hc_clears_legacy_fields_syncs_labels_and_throttles_duplicates(self):
         session = "hc-py-session-1"
         mailbox.register(

@@ -44,18 +44,19 @@ python3 <orkest-checkout>/src/py/run_agent.py consult --intent review \
   --read . --diff origin/main --question 'Anything unsafe in this change?' --model claude:best
 ```
 
-| Input        | Form                                                                                                                             |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `--question` | Text, `@FILE`, or `-` for stdin. Required.                                                                                       |
-| `--context`  | Text or `@FILE`; repeatable, joined in order.                                                                                    |
-| `--attach`   | A text file inlined under its name (relative path inside `--read`); 128 KiB each, 200 KiB prompt.                                |
-| `--read`     | A Git repository (any directory inside it) the consultant may read and never write.                                              |
-| `--diff`     | `git status --short` and `git diff REF` (default `HEAD`) from `--read`, inlined; 128 KiB at most.                                |
-| `--model`    | Exact ID, family selector (`gpt:sol`, `claude:best`, `deepseek`) or Claude alias (`opus`); repeat or comma-separate for a panel. |
-| `--engine`   | Only when the model does not say: GPT to Codex, Claude to Claude Code, Gemini to Antigravity, open-weight families to OpenCode.  |
-| `--effort`   | Codex catalog effort, Claude `low…max`; Antigravity takes it from the model slug.                                                |
-| `--route`    | Role from `routes` (default `consultation`: `codex gpt:sol --effort high`).                                                      |
-| `--timeout`  | Default 10m for a question, 20m with `--read`.                                                                                   |
+| Input         | Form                                                                                                                             |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `--question`  | Text, `@FILE`, or `-` for stdin. Required.                                                                                       |
+| `--context`   | Text or `@FILE`; repeatable, joined in order.                                                                                    |
+| `--attach`    | A text file inlined under its name (relative path inside `--read`); 128 KiB each, 200 KiB prompt.                                |
+| `--read`      | A Git repository (any directory inside it) the consultant may read and never write.                                              |
+| `--diff`      | `git status --short` and `git diff REF` (default `HEAD`) from `--read`, inlined; 128 KiB at most.                                |
+| `--diff-path` | Repeat with literal repository-relative paths to limit the captured status and diff. Requires `--diff`.                          |
+| `--model`     | Exact ID, family selector (`gpt:sol`, `claude:best`, `deepseek`) or Claude alias (`opus`); repeat or comma-separate for a panel. |
+| `--engine`    | Only when the model does not say: GPT to Codex, Claude to Claude Code, Gemini to Antigravity, open-weight families to OpenCode.  |
+| `--effort`    | Codex catalog effort, Claude `low…max`; Antigravity takes it from the model slug.                                                |
+| `--route`     | Role from `routes` (default `consultation`: `codex gpt:sol --effort high`).                                                      |
+| `--timeout`   | Default 10m for a question, 20m with `--read`.                                                                                   |
 
 Repeat `--model` or pass comma-separated model preferences to ask a panel concurrently. Repeated models are
 collapsed, and output blocks and the JSON `consultants` array keep the supplied order. Each consultant goes through
@@ -120,6 +121,30 @@ read. OpenCode needs its private server (`--standalone`): the shared background 
 configuration it started with and would hand the consultant the user's full tool set. The host
 session's Claude tokens and profile are scrubbed from every consultant. The result records the
 policy under `tool_policy` and `writes_allowed: false`.
+
+### Antigravity reviews
+
+Keep the default 20 minutes for Carbon High. Use `--detach` to continue other work.
+Shorter deadlines trigger a warning and remain in force. The runner never retries automatically.
+
+Antigravity should read source files directly and leave Git inspection to the runner.
+An initial review with `--read` and no `--diff` includes a bounded list of local changes
+when space permits. It skips sensitive names and includes no file bodies. For a large change,
+split the review by responsibility with `--diff HEAD --diff-path src/lock.py --diff-path tests/test_lock.py`.
+A selected credential-shaped path blocks diff capture, including untracked names.
+Use explicit safe paths. Filename checks cannot detect secrets inside ordinary files.
+The paths limit the evidence included in the prompt. The reviewer can still read the repository.
+Use `--attach` to include the contents of a new untracked file explicitly.
+
+Check `read_summary` for successful and denied reads and a separate Git metadata denial flag.
+A timeout counts as a failed review. If the result suggests `--follow-up`, pass its
+`result.json` to `consult --follow-up` with a focused `--question`. This requests another
+turn in the same read-only executor session. A recorded permission denial, quota refusal,
+other provider failure or missing session ID blocks this timeout recovery.
+
+`ork advisor` keeps the session handle for eligible timeouts and empty replies and
+returns the original failure code. Use `ork advisor continue` with the same conversation
+to request another turn. Changing the executor profile requires a fresh question.
 
 For `--engine kiro`, use Kiro CLI V3 with the personal account. The question profile
 omits filesystem tools, while `--read` enables repository reads. Both use isolated Kiro

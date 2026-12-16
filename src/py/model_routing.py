@@ -1352,8 +1352,8 @@ def cached_catalog_entry(
         or not isinstance(cached_at_epoch, int | float)
     ):
         return None
-    age_seconds = max(0.0, time.time() - float(cached_at_epoch))
-    if age_seconds > max_age_seconds:
+    age_seconds = time.time() - float(cached_at_epoch)
+    if not 0 <= age_seconds < max_age_seconds:
         return None
     result = dict(catalog)
     result["cache"] = {

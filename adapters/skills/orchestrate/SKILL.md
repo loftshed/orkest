@@ -148,6 +148,11 @@ python3 <orkest-checkout>/src/py/run_agent.py consult \
   --context @notes.md --attach src/lock.py --model gpt:sol
 ```
 
+For Antigravity reviews, keep the 20-minute default and use `--detach` for longer work.
+Supply focused evidence with `--diff HEAD` and repeat `--diff-path PATH` for large changes.
+Keep Git operations outside plan mode. Check `read_summary` for denied reads. A timeout
+leaves the review outstanding. Resume only when the result suggests `--follow-up`.
+
 One call returns one answer: `AGENT_CONSULT_STATUS`, `AGENT_MODEL` (plus `AGENT_MODEL_OBSERVED` when
 the provider reports it), the reply's sections and a `result.json`. A plain question is answered
 from the question, context and attachments in an empty workspace; `--intent investigate` or `review`
@@ -177,6 +182,12 @@ Claude Code's aliases and OpenRouter's `~vendor/...-latest` aliases are provider
 `--model deepseek` alone infers the engine. `families` prints every resolution,
 `references/families.json` holds the rules, and a `families` key in your config adds or overrides one;
 an exact ID pins a model, and `AGENT_NOTE=model_advanced` marks a selector that moved.
+
+Before recommending a model, check the selected engine with `models --engine <engine>`.
+Use the shared daily catalog. Refresh on a stale or missing entry, a changed CLI or a missing
+requested ID. Verify effort support and distinguish availability from task-specific evidence.
+Treat historical score tables and model examples as references only. Never offer an unavailable
+model as a current choice.
 
 Pass `--route <role>`; explicit `--engine/--model/--effort` still win, and
 `~/.config/orchestrate/config.json` overrides the defaults (`init` writes a starter). Never invent a
@@ -219,11 +230,12 @@ blocks OpenCode.
    ignored deliverables use `--track-path`; read-only runs omit `--expect-changes`. When a
    lower-tier conductor (Haiku, Sonnet) delegates a mutating task to a higher-tier worker (Astra,
    Sol, Opus, Fable, Gemini Pro / Argon High), check the scope already authorized. Only when it
-   permits repository-wide edits, grant worker-owned repository scope (`"allow_paths": ["."]` or
-   `"scope_owner": "worker"`, with optional `scope_hints` and `plan`) so the stronger worker owns
-   file selection and design; the runner also widens mutating scope to `["."]` automatically on
-   detected upward delegation and treats narrow paths and plan steps as hints. If authorization is
-   narrower, choose a route that enforces it
+   permits repository-wide edits, allow a stronger worker to choose any file. For explicit user
+   or repository restrictions, put the authorized repository-relative prefixes in `user_scope`
+   or pass `--user-scope PATH` once per prefix on plain briefs. Preserve them on every handoff.
+   Keep your own file guesses in `scope_hints`. Upward delegation may go beyond agent suggestions
+   within the user boundary. An empty write scope stays read-only. A Git audit detects changes
+   after execution and cannot isolate the worker
    ([runner.md](references/runner.md#audit-and-classification)). Within the user’s authorization,
    widen a running detached job in place with `steer <JOB_OR_EVENT> --allow-path <PATH>` when
    `--message` is omitted or `--no-interrupt` is passed. Empty-scope specs use `"allow_paths": []`,

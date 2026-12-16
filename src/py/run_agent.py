@@ -195,6 +195,19 @@ runtime_paths = bundled_module("runtime_paths")
 RUNNER_VERSION = skill_version(runtime_paths.skill_directory(__file__) / "SKILL.md")
 
 
+def _archetype(value: str) -> str:
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", value):
+        raise argparse.ArgumentTypeError("expected a short lowercase task category")
+    return value
+
+
+def task_metadata(args: argparse.Namespace) -> dict[str, str]:
+    """Record labels independently of model selection. Never inspect free-text briefs."""
+    route = getattr(args, "route", None)
+    category = getattr(args, "task_archetype", None) or route
+    return {**({"route": route} if route else {}), **({"task_archetype": category} if category else {})}
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -211,6 +224,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     task_input.add_argument(
         "--task-spec",
         help=("Compact JSON task spec file, or '-' to read stdin. Its repository_root and scope are authoritative."),
+    )
+    parser.add_argument(
+        "--task-archetype", type=_archetype, help="Telemetry category only. Does not select a model or account."
     )
     parser.add_argument(
         "--route",
@@ -361,6 +377,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Repository-relative file or directory prefix the executor may change; repeatable",
     )
     parser.add_argument(
+        "--user-scope",
+        action="append",
+        default=[],
+        help=(
+            "Repository-relative file or directory prefix the user allows writes within; repeatable. It limits "
+            "writes and never grants them"
+        ),
+    )
+    parser.add_argument(
         "--track-path",
         action="append",
         default=[],
@@ -432,12 +457,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Print elapsed-time progress while the executor runs; disabled by default",
     )
     session = parser.add_mutually_exclusive_group()
-    session.add_argument("--session", help="Resume a specific executor session ID")
+    session.add_argument("--session", help="Resume an exact executor session with its --resume-result")
     session.add_argument(
         "--continue",
         dest="continue_last",
         action="store_true",
-        help="Resume the most recent executor session (discouraged; prefer --session)",
+        help="Unsupported for audited runs. Use --session with --resume-result",
     )
     parser.add_argument(
         "--dry-run",
@@ -557,6 +582,8 @@ file_line_delta = _WORKSPACE_AUDIT_MOD.file_line_delta
 compact_review_bundle = _WORKSPACE_AUDIT_MOD.compact_review_bundle
 path_is_allowed = _WORKSPACE_AUDIT_MOD.path_is_allowed
 find_scope_violations = _WORKSPACE_AUDIT_MOD.find_scope_violations
+ignored_metadata = _WORKSPACE_AUDIT_MOD.ignored_metadata
+ignored_changes = _WORKSPACE_AUDIT_MOD.ignored_changes
 prepare_scratch_dir = _WORKSPACE_AUDIT_MOD.prepare_scratch_dir
 scratch_brief_note = _WORKSPACE_AUDIT_MOD.scratch_brief_note
 RUNNER_OUT_DIR_FILES = _WORKSPACE_AUDIT_MOD.RUNNER_OUT_DIR_FILES
@@ -1318,8 +1345,56 @@ def build_executor_command(
     return command
 
 
+def normalize_user_scope(values: list[str] | None, *, option: str) -> list[str] | None:
+    if not values:
+        return None
+    normalized = normalize_repo_paths(list(values), option=option, allow_root=True)
+    return normalized or None
+
+
+def resume_user_scope(args: argparse.Namespace) -> tuple[bool, list[str] | None]:
+    """The recorded user scope ceiling of a resume baseline, when it can be read."""
+    resume = getattr(args, "resume_result", None)
+    if not resume:
+        return False, None
+    try:
+        previous = json.loads(Path(resume).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False, None
+    if not isinstance(previous, dict):
+        return False, None
+    raw = previous.get("user_scope")
+    if raw is None:
+        return False, None
+    if not isinstance(raw, list) or not raw or not all(isinstance(item, str) for item in raw):
+        raise RunnerError("invalid --resume-result user_scope", 4)
+    return True, normalize_user_scope(raw, option="--resume-result user_scope")
+
+
+def apply_resume_user_scope(
+    current: list[str] | None, previous_has_scope: bool, previous_scope: list[str] | None
+) -> list[str] | None:
+    """Inherit an omitted ceiling and refuse to expand a recorded one."""
+    if not previous_has_scope:
+        return current
+    if current is None:
+        return list(previous_scope) if previous_scope else None
+    if previous_scope and not all(path_is_allowed(path, previous_scope) for path in current):
+        raise RunnerError(
+            "resume cannot expand user_scope beyond the recorded ceiling: " + ", ".join(previous_scope),
+            4,
+        )
+    return current
+
+
+def effective_user_scope(args: argparse.Namespace, task_spec: dict[str, Any] | None) -> list[str] | None:
+    if task_spec is not None and task_spec.get("user_scope") is not None:
+        return normalize_user_scope(list(task_spec["user_scope"]), option="task-spec user_scope")
+    return normalize_user_scope(list(getattr(args, "user_scope", None) or []), option="--user-scope")
+
+
 def validated_run_options(
-    args: argparse.Namespace, *, task_spec: dict[str, Any] | None = None
+    args: argparse.Namespace, *, task_spec: dict[str, Any] | None = None, repository: Path | None = None
 ) -> tuple[
     str | None,
     list[Path],
@@ -1330,6 +1405,11 @@ def validated_run_options(
     float,
 ]:
     variant = args.variant
+    if args.continue_last or (args.session and not args.resume_result):
+        raise RunnerError(
+            "resuming requires an exact --session and its --resume-result. Without an audited result, inspect the workspace and start a fresh run",
+            4,
+        )
     if args.resume_result and not args.session:
         raise RunnerError("--resume-result requires an exact --session", 4)
     if args.resume_new_task and (not args.resume_result or not args.task_spec or args.expect_task_changes):
@@ -1353,33 +1433,71 @@ def validated_run_options(
             4,
         )
     add_dirs = resolve_additional_directories(args.add_dir)
+    previous_has_scope, previous_scope = resume_user_scope(args)
     if task_spec is not None:
-        if args.allow_path or args.track_path:
+        if args.allow_path or args.track_path or getattr(args, "user_scope", None):
             raise RunnerError(
-                "--task-spec derives scope; do not also pass --allow-path or --track-path",
+                "--task-spec derives scope; do not also pass --allow-path, --track-path or --user-scope",
                 4,
             )
+        raw_spec_scope = task_spec.get("user_scope") if task_spec.get("user_scope") is not None else None
+        if raw_spec_scope is not None and (
+            not isinstance(raw_spec_scope, list)
+            or not raw_spec_scope
+            or not all(isinstance(p, str) for p in raw_spec_scope)
+        ):
+            raise RunnerError("invalid task-spec user_scope", 4)
+        current_scope = (
+            normalize_user_scope(list(raw_spec_scope), option="task-spec user_scope")
+            if raw_spec_scope is not None
+            else None
+        )
+        user_scope = apply_resume_user_scope(current_scope, previous_has_scope, previous_scope)
         allowed_paths = normalize_repo_paths(
             list(task_spec["allow_paths"]), option="task-spec allow_paths", allow_root=True
         )
         tracked_paths = normalize_repo_paths(list(task_spec["track_paths"]), option="task-spec track_paths")
     else:
+        current_scope = normalize_user_scope(list(getattr(args, "user_scope", None) or []), option="--user-scope")
+        user_scope = apply_resume_user_scope(current_scope, previous_has_scope, previous_scope)
+        args.user_scope = list(user_scope) if user_scope is not None else []
         allowed_paths = normalize_repo_paths(args.allow_path, option="--allow-path", allow_root=True)
         tracked_paths = normalize_repo_paths(args.track_path, option="--track-path")
+    args.declared_allow_paths = (task_spec or {}).get("_declared_allow_paths", allowed_paths)
+    args.audit_paths = list((task_spec or {}).get("audit_paths", tracked_paths))
+    if user_scope is not None:
+        support = bundled_module("execution_support")
+        allowed_paths = support.intersect_repo_scope(allowed_paths, user_scope)
+        tracked_paths = support.intersect_repo_scope(tracked_paths, user_scope)
+        try:
+            root = repository or (Path(task_spec["repository_root"]) if task_spec else args.cwd)
+            bundled_module("repo_paths").check_audit_boundaries(args.audit_paths, user_scope)
+            bundled_module("repo_paths").check_scoped_paths(
+                root, user_scope + allowed_paths + tracked_paths + args.audit_paths
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise RunnerError(f"invalid user_scope: {exc}", 4) from exc
+        if task_spec is not None:
+            task_spec["user_scope"] = list(user_scope)
+            task_spec["allow_paths"] = list(allowed_paths)
+            task_spec["track_paths"] = list(tracked_paths)
+            task_spec["effective_scope"] = list(dict.fromkeys([*allowed_paths, *tracked_paths]))
     enforced_paths = list(dict.fromkeys([*allowed_paths, *tracked_paths]))
-    if args.expect_changes and not enforced_paths:
+    if args.expect_changes and not enforced_paths and not args.declared_allow_paths:
         raise RunnerError(
             "--expect-changes requires at least one --allow-path or --track-path for scope enforcement",
             4,
         )
-    if getattr(args, "agy_mode", None) == "plan" and (args.expect_changes or enforced_paths):
+    if getattr(args, "agy_mode", None) == "plan" and (
+        args.expect_changes or enforced_paths or args.declared_allow_paths
+    ):
         raise RunnerError(
             "--agy-mode plan is read-only and cannot be combined with mutating scope or --expect-changes",
             4,
         )
     if args.retry_read_only < 0 or args.retry_read_only > 3:
         raise RunnerError("--retry-read-only must be between 0 and 3", 4)
-    if args.retry_read_only and (args.expect_changes or enforced_paths):
+    if args.retry_read_only and (args.expect_changes or enforced_paths or args.declared_allow_paths):
         raise RunnerError(
             "--retry-read-only requires a read-only run with no allowed or tracked paths",
             4,
@@ -1481,6 +1599,29 @@ def detect_conductor_model(repo: Path) -> str | None:
     return None
 
 
+PLAIN_USER_SCOPE_AUDIT_NOTE = (
+    "- Git audit limitations: scope is checked from the Git working-tree delta after the run. "
+    "Unlisted ignored files are checked by metadata only. Changes to `.git` during a mutating run "
+    "other than HEAD, branch or reflog, writes through nested symlinks, writes outside the repository, and changes reverted before the audit "
+    "may not be recorded."
+)
+
+
+def append_plain_user_scope_note(brief: str, user_scope: list[str] | None, paths: list[str]) -> str:
+    if not user_scope:
+        return brief
+    lines = [
+        "",
+        "# User scope ceiling",
+        "- User scope ceiling (limits writes; never grants them; cannot be widened on resume): "
+        + ", ".join(user_scope),
+        "- Current write authority overrides any earlier scope instructions: "
+        + (", ".join(paths) if paths else "read-only"),
+        PLAIN_USER_SCOPE_AUDIT_NOTE,
+    ]
+    return brief.rstrip() + "\n" + "\n".join(lines) + "\n"
+
+
 def apply_upward_delegation_policy(
     args: argparse.Namespace,
     *,
@@ -1495,6 +1636,7 @@ def apply_upward_delegation_policy(
 ) -> tuple[str, dict[str, Any] | None, list[str], list[str], dict[str, Any]]:
     """Resolve worker-owned scope when a lower-tier conductor delegates a mutating run to a higher-tier worker."""
     support = bundled_module("execution_support")
+    user_scope = effective_user_scope(args, task_spec)
     conductor_model = (
         getattr(args, "conductor_model", None)
         or (task_spec or {}).get("conductor_model")
@@ -1506,8 +1648,13 @@ def apply_upward_delegation_policy(
         or resume_pinned_model(args)
         or preferred_model(args.engine)
     )
-    is_mutating = bool(allowed_paths) or (task_spec is not None and task_spec.get("scope_owner") == "worker")
+    declared = getattr(args, "declared_allow_paths", allowed_paths)
+    is_mutating = bool(declared or allowed_paths) or (
+        task_spec is not None and task_spec.get("scope_owner") == "worker"
+    )
     if not is_mutating:
+        if task_spec is None:
+            brief = append_plain_user_scope_note(brief, user_scope, enforced_paths)
         return (
             brief,
             task_spec,
@@ -1517,12 +1664,26 @@ def apply_upward_delegation_policy(
                 "scope_owner": "conductor",
                 "conductor_model": conductor_model,
                 "scope_hints": [],
+                "user_scope": user_scope,
                 "upward_delegation": False,
             },
         )
     upward = support.is_upward_delegation(conductor_model, resolved_worker_model)
-    explicit_worker_scope = "." in allowed_paths or (task_spec is not None and task_spec.get("scope_owner") == "worker")
+    raw_allow_paths = (
+        normalize_repo_paths(list(getattr(args, "allow_path", None) or []), option="--allow-path", allow_root=True)
+        if task_spec is None
+        else []
+    )
+    explicit_worker_scope = (
+        "." in allowed_paths
+        or "." in raw_allow_paths
+        or (task_spec is not None and task_spec.get("scope_owner") == "worker")
+    )
     if not (upward or explicit_worker_scope):
+        if args.expect_changes and not enforced_paths:
+            raise RunnerError("--expect-changes needs a writable path inside user_scope", 4)
+        if task_spec is None:
+            brief = append_plain_user_scope_note(brief, user_scope, enforced_paths)
         return (
             brief,
             task_spec,
@@ -1532,6 +1693,7 @@ def apply_upward_delegation_policy(
                 "scope_owner": "conductor",
                 "conductor_model": conductor_model,
                 "scope_hints": [],
+                "user_scope": user_scope,
                 "upward_delegation": False,
             },
         )
@@ -1539,7 +1701,7 @@ def apply_upward_delegation_policy(
     if task_spec is not None:
         if (
             task_spec.get("scope_owner") != "worker"
-            or "." not in task_spec.get("allow_paths", [])
+            or (user_scope is None and "." not in task_spec.get("allow_paths", []))
             or (conductor_model and not task_spec.get("conductor_model"))
             or (resolved_worker_model and not task_spec.get("worker_model"))
         ):
@@ -1547,23 +1709,30 @@ def apply_upward_delegation_policy(
             upgraded_raw = {
                 **task_spec,
                 "scope_owner": "worker",
+                "allow_paths": list(declared),
                 "conductor_model": conductor_model or task_spec.get("conductor_model"),
                 "worker_model": resolved_worker_model or task_spec.get("worker_model"),
+                **({"user_scope": list(user_scope)} if user_scope is not None else {}),
             }
             task_spec = renderer.validate_spec(upgraded_raw)
             brief = renderer.render_brief(task_spec)
         scope_hints = list(task_spec.get("scope_hints", []))
-        allowed_paths = ["."]
+        allowed_paths = support.intersect_repo_scope(["."], user_scope) if user_scope is not None else ["."]
         enforced_paths = list(dict.fromkeys([*allowed_paths, *tracked_paths]))
     else:
-        scope_hints = [path for path in allowed_paths if path != "."]
-        allowed_paths = ["."]
+        scope_hints = [path for path in raw_allow_paths if path != "."]
+        allowed_paths = support.intersect_repo_scope(["."], user_scope) if user_scope is not None else ["."]
         enforced_paths = list(dict.fromkeys([*allowed_paths, *tracked_paths]))
         if upward and "# Upward-delegation scope authority" not in brief:
+            bounded = user_scope is not None and allowed_paths != ["."]
             note_lines = [
                 "",
                 "# Upward-delegation scope authority",
-                "- Scope owner: worker (`.` — full repository scope, excluding `.git`).",
+                (
+                    f"- Scope owner: worker; writes are limited to the user scope ceiling: {', '.join(allowed_paths)}."
+                    if bounded
+                    else "- Scope owner: worker (`.` — full repository scope, excluding `.git`)."
+                ),
                 f"- Delegated from lower-tier conductor (`{conductor_model}`) to higher-tier worker (`{resolved_worker_model}`).",
                 "- You own the implementation plan, architectural decisions, and file selection across the repository. "
                 "Treat any file lists or step-by-step plans in the brief above as non-binding starting hints.",
@@ -1571,6 +1740,8 @@ def apply_upward_delegation_policy(
             if scope_hints:
                 note_lines.append(f"- Conductor starting hints: {', '.join(scope_hints)}")
             brief = brief.rstrip() + "\n" + "\n".join(note_lines) + "\n"
+
+        brief = append_plain_user_scope_note(brief, user_scope, enforced_paths)
 
     if emit_note and upward:
         emit_lifecycle(
@@ -1587,6 +1758,7 @@ def apply_upward_delegation_policy(
             "scope_owner": "worker",
             "conductor_model": conductor_model,
             "scope_hints": scope_hints,
+            "user_scope": user_scope,
             "upward_delegation": upward,
         },
     )
@@ -1731,7 +1903,7 @@ def attach_tariff_estimate(result: dict[str, Any]) -> None:
 
 # The segment a detached runner is on, so an uncaught failure publishes to the event people wait on,
 # and the job directory whose job.json records how the job ended.
-_ACTIVE_SEGMENT: dict[str, Path] = {}
+_ACTIVE_SEGMENT: dict[str, Any] = {}
 
 
 def finish_run(
@@ -1799,7 +1971,8 @@ def publish_uncaught_completion_failure(error: Exception, exit_code: int) -> Non
             "engine": args.engine,
             "model": args.model or preferred_model(args.engine),
             "variant": args.variant,
-            "full_permissions": True,
+            "full_permissions": _ACTIVE_SEGMENT.get("full_permissions", False),
+            "user_scope": _ACTIVE_SEGMENT.get("user_scope") or getattr(args, "user_scope", None) or None,
             "repository": str(repository),
             "scope_violations": [],
             "history_violations": [],
@@ -2361,8 +2534,11 @@ def native_handoff(args: argparse.Namespace, host: str) -> int:
             "--transport native cannot switch to a different account/profile; use --transport executor",
             4,
         )
-    brief, task_spec = resolve_execution_brief(args, repo=repo)
-    _, add_dirs, allowed, tracked, enforced, _, _ = validated_run_options(args, task_spec=task_spec)
+    previous_has_scope, previous_scope = resume_user_scope(args)
+    brief, task_spec = resolve_execution_brief(
+        args, repo=repo, inherited_user_scope=previous_scope if previous_has_scope else None
+    )
+    _, add_dirs, allowed, tracked, enforced, _, _ = validated_run_options(args, task_spec=task_spec, repository=repo)
     brief, task_spec, allowed, enforced, scope_info = apply_upward_delegation_policy(
         args,
         repo=repo,
@@ -2373,6 +2549,7 @@ def native_handoff(args: argparse.Namespace, host: str) -> int:
         enforced_paths=enforced,
         worker_model=args.model or preferred_model(args.engine),
     )
+    user_scope = scope_info.get("user_scope") or effective_user_scope(args, task_spec)
     if enforced:
         bundled_module("repo_env").bootstrap_worktree_env(repo, overwrite=False)
     out_dir = prepare_out_dir(args.out_dir, repo)
@@ -2416,6 +2593,7 @@ def native_handoff(args: argparse.Namespace, host: str) -> int:
             "status": "native_handoff",
             "task_outcome": "not_run",
             "transport": "native",
+            **task_metadata(args),
             "host": host,
             "engine": args.engine,
             "model": args.model or preferred_model(args.engine),
@@ -2428,6 +2606,7 @@ def native_handoff(args: argparse.Namespace, host: str) -> int:
             "scope_owner": scope_info["scope_owner"],
             "conductor_model": scope_info["conductor_model"],
             "scope_hints": scope_info["scope_hints"],
+            **({"user_scope": list(user_scope)} if user_scope else {}),
             "additional_directories": [str(path) for path in add_dirs],
             "scratch_dir": str(scratch) if scratch else None,
             "verification_commands": args.verify_command,
@@ -2800,9 +2979,12 @@ def main() -> int:
     # Stdin task inputs cannot be consumed twice, so keep their conservative exclusive lease.
     read_only = False
     if args.brief != "-" and args.task_spec != "-":
-        _, spec = resolve_execution_brief(args, repo=repo)
-        options = validated_run_options(args, task_spec=spec)
-        read_only = not options[4]
+        previous_has_scope, previous_scope = resume_user_scope(args)
+        _, spec = resolve_execution_brief(
+            args, repo=repo, inherited_user_scope=previous_scope if previous_has_scope else None
+        )
+        options = validated_run_options(args, task_spec=spec, repository=repo)
+        read_only = not (options[4] or args.declared_allow_paths)
     try:
         with support.workspace_lease(repo, default_agent_cache_dir(), read_only=read_only) as lease:
             return execute(args, lease=lease)
@@ -2859,6 +3041,46 @@ def usage_cost_source(previous: dict[str, Any] | None) -> dict[str, Any] | None:
     return source
 
 
+def claim_resume(previous: dict[str, Any]) -> Path:
+    """Consume the audited turn once, even if a later turn leaves Git unchanged."""
+    if previous.get("steered_to"):
+        raise RunnerError("this segment was superseded. Resume the final result of the job", 4)
+    identity = [previous.get(field) for field in ("repository", "engine", "session_id", "resume_token")]
+    if not identity[-1]:
+        identity.extend(previous.get(field) for field in ("started_at", "stdout_path", "segment"))
+    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    folder = default_agent_cache_dir() / "consumed-resumes-v1"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        (folder / key).touch(mode=0o600, exist_ok=False)
+        return folder / key
+    except FileExistsError as exc:
+        raise RunnerError(
+            "this result already started a continuation. Use its latest audited result or inspect the workspace and start fresh",
+            4,
+        ) from exc
+
+
+@contextlib.contextmanager
+def resume_handoff(previous: dict[str, Any] | None, *, ready: Path | None = None):
+    """Claim at handoff. Never release a claim after a possibly successful launch."""
+    marker = claim_resume(previous) if previous is not None else None
+    try:
+        yield
+    except BaseException as error:
+        # An atomic write can fail syncing the directory after the host has already
+        # seen ready.json. An interrupt during Popen can also leave a running child.
+        if marker is not None:
+            if ready is not None:
+                try:
+                    ready.lstat()
+                except FileNotFoundError:
+                    marker.unlink()
+            elif isinstance(error, OSError | ValueError):
+                marker.unlink()
+        raise
+
+
 def resume_drift(
     previous: dict[str, Any], repo: Path, *, mutating: bool, identity: dict[str, Any] | None = None
 ) -> str | None:
@@ -2869,7 +3091,7 @@ def resume_drift(
     elif (
         mutating
         and (previous.get("git_after") or {}).get("fingerprint")
-        != git_state(repo, list(previous.get("tracked_paths") or []))["fingerprint"]
+        != git_state(repo, list(previous.get("audit_paths", previous.get("tracked_paths")) or []))["fingerprint"]
     ):
         changed = "files in the workspace changed"
     if changed is None:
@@ -2882,6 +3104,7 @@ def resume_drift(
 
 
 def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
+    _ACTIVE_SEGMENT.clear()
     if args.job_dir and not args.detach:
         raise RunnerError("--job-dir requires --detach", 4)
     if (args.notify or args.completion_hook) and not (args.detach or args.completion_event):
@@ -2942,7 +3165,10 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
     repo = git_root(cwd)
     if cwd != repo:
         raise RunnerError(f"--cwd must be the Git repository root: {repo}", 4)
-    brief, task_spec = resolve_execution_brief(args, repo=repo)
+    previous_has_scope, previous_scope = resume_user_scope(args)
+    brief, task_spec = resolve_execution_brief(
+        args, repo=repo, inherited_user_scope=previous_scope if previous_has_scope else None
+    )
     (
         variant,
         add_dirs,
@@ -2951,7 +3177,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         enforced_paths,
         timeout_seconds,
         verify_timeout_seconds,
-    ) = validated_run_options(args, task_spec=task_spec)
+    ) = validated_run_options(args, task_spec=task_spec, repository=repo)
     brief, task_spec, allowed_paths, enforced_paths, scope_info = apply_upward_delegation_policy(
         args,
         repo=repo,
@@ -2963,10 +3189,18 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         worker_model=resume_pinned_model(args) or model,
         emit_note=steering is None,
     )
+    user_scope = scope_info.get("user_scope") or effective_user_scope(args, task_spec)
     if steering is not None:
+        _ACTIVE_SEGMENT["user_scope"] = user_scope
+    audit_paths = args.audit_paths
+    if steering is not None:
+        steering.user_scope = list(user_scope) if user_scope else None
         steering.allowed_paths = list(allowed_paths)
         steering.tracked_paths = list(tracked_paths)
         steering.enforced_paths = list(enforced_paths)
+        steering.repository = repo
+        if steering.user_scope is not None:
+            steering.state["user_scope"] = list(steering.user_scope)
     # Paths a steer explicitly allowed in a run this one resumes; they stay released here too.
     resumed_releases: list[str] = []
 
@@ -3026,6 +3260,12 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
     write_private_text(final_output_path, "")
 
     agy_mode: str | None = getattr(args, "agy_mode", None) if args.engine == "agy" else None
+    full_permissions = (args.engine != "kiro" or bool(enforced_paths)) and agy_mode not in (
+        "auto",
+        "accept-edits",
+        "plan",
+    )
+    _ACTIVE_SEGMENT["full_permissions"] = full_permissions
     agy_orchestrator: dict[str, str] | None = None
     try:
         (
@@ -3091,6 +3331,8 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             previous_result = None
             if args.resume_result:
                 previous_result = json.loads(args.resume_result.expanduser().read_text(encoding="utf-8"))
+                if isinstance(previous_result, dict) and enforced_paths and not previous_result.get("allowed_paths"):
+                    raise support.ContractError("a read-only session cannot resume with write access. Start a new run")
                 support.validate_resume(
                     previous_result,
                     {
@@ -3120,10 +3362,21 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                                 "verification_commands": args.verify_command,
                             }
                         ),
+                        "user_scope": list(user_scope) if user_scope else None,
                         "billing_mode": args.billing_mode,
                     },
                     source=args.resume_result.expanduser(),
                 )
+                if not args.resume_new_task:
+                    prior = previous_result.get("audit_paths", previous_result.get("tracked_paths", []))
+                    if not isinstance(prior, list) or not all(isinstance(item, str) for item in prior):
+                        raise RunnerError("invalid audit_paths in --resume-result", 4)
+                    audit_paths = list(
+                        dict.fromkeys([*normalize_repo_paths(prior, option="audit_paths"), *audit_paths])
+                    )
+                    if user_scope:
+                        bundled_module("repo_paths").check_audit_boundaries(audit_paths, user_scope)
+                        bundled_module("repo_paths").check_scoped_paths(repo, audit_paths)
             if (
                 args.expect_task_changes
                 and previous_result is not None
@@ -3148,15 +3401,16 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             "engine": args.engine,
             "model": model,
             "requested_model": args.model,
-            **({"route": args.route, "task_archetype": args.route} if args.route else {}),
+            **task_metadata(args),
             "requested_effort": selected_effort,
             "variant": variant,
             **({"agy_mode": agy_mode} if agy_mode else {}),
             **({"agy_orchestrator": agy_orchestrator} if agy_orchestrator else {}),
-            "full_permissions": agy_mode not in ("auto", "accept-edits", "plan"),
+            "full_permissions": full_permissions,
             "repository": str(repo),
             # A refused resume changed nothing: the next correction continues from the same result.
             "resumed_from": str(args.resume_result.expanduser().resolve()) if args.resume_result else None,
+            "user_scope": user_scope,
             "verification": verification_summary(
                 args.verify_command,
                 status="skipped" if args.verify_command else "not_requested",
@@ -3174,7 +3428,12 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
 
     if not args.dry_run and previous_result is None and enforced_paths:
         bundled_module("repo_env").bootstrap_worktree_env(repo, overwrite=False)
-    before = git_state(repo, tracked_paths)
+    try:
+        bundled_module("repo_paths").check_audit_boundaries(audit_paths, enforced_paths)
+    except ValueError as error:
+        raise RunnerError(str(error), 4) from error
+    before = git_state(repo, audit_paths)
+    ignored_before = ignored_metadata(repo) if user_scope else None
     audit_previous = None if args.resume_new_task else previous_result
     # --expect-task-changes: the net change is judged from where the resumed task began, so a correction
     # that undoes the work ends no_changes and one whose earlier fix is already in place need not add more.
@@ -3290,7 +3549,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         "executor_version": version,
         "model": model,
         "requested_model": args.model,
-        **({"route": args.route, "task_archetype": args.route} if args.route else {}),
+        **task_metadata(args),
         "resolved_model": None,
         "effort": effort,
         "billing_mode": args.billing_mode,
@@ -3311,8 +3570,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             "cache": model_catalog.get("cache"),
             "available_model_count": len(available_models),
         },
-        "full_permissions": (args.engine != "kiro" or bool(enforced_paths))
-        and agy_mode not in ("auto", "accept-edits", "plan"),
+        "full_permissions": full_permissions,
         "sandbox": False,
         "repository": str(repo),
         "task_input": "task_spec" if task_spec is not None else "brief",
@@ -3329,9 +3587,11 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         "git_identity_before": git_identity_before,
         "allowed_paths": enforced_paths,
         "tracked_paths": tracked_paths,
+        "audit_paths": audit_paths,
         "scope_owner": scope_info["scope_owner"],
         "conductor_model": scope_info["conductor_model"],
         "scope_hints": scope_info["scope_hints"],
+        **({"user_scope": list(user_scope)} if user_scope else {}),
         "expected_changes": args.expect_changes,
         "retry_read_only": args.retry_read_only,
         "heartbeat_seconds": args.heartbeat_seconds,
@@ -3380,6 +3640,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             completion_hook=completion_hook,
         )
 
+    base_result["resume_token"] = uuid.uuid4().hex
     environment = executor_environment(
         args.engine,
         repo,
@@ -3438,7 +3699,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
     segment = 0
     segment_attempts_start = 0
     segment_usage_start = 0
-    steers_applied: list[dict[str, Any]] = []
+    steer_history: list[dict[str, Any]] = []
     steered_from: list[str] = []
     # Auto-correct rounds share --timeout: a round gets the executor time that earlier attempts left.
     round_timeout_seconds = timeout_seconds
@@ -3515,16 +3776,17 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                     open_private_binary(stdout_path) as stdout_handle,
                     open_private_binary(stderr_path) as stderr_handle,
                 ):
-                    process = subprocess.Popen(
-                        command,
-                        cwd=executor_cwd,
-                        env=environment,
-                        stdin=stdin_handle,
-                        stdout=stdout_handle,
-                        stderr=stderr_handle,
-                        start_new_session=True,
-                        pass_fds=lease.descriptors if lease is not None else (),
-                    )
+                    with resume_handoff(previous_result if attempt_number == 1 else None):
+                        process = subprocess.Popen(
+                            command,
+                            cwd=executor_cwd,
+                            env=environment,
+                            stdin=stdin_handle,
+                            stdout=stdout_handle,
+                            stderr=stderr_handle,
+                            start_new_session=True,
+                            pass_fds=lease.descriptors if lease is not None else (),
+                        )
                     if steering is not None:
                         steering.executor_started(process.pid)
                     with forward_termination_signals(process):
@@ -3570,11 +3832,13 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                 usage_baseline = usage.get("cumulative") or usage_baseline
             if attempt_cumulative_cost is not None:
                 usage_baseline_cost = attempt_cumulative_cost
-            after_attempt = git_state(repo, tracked_paths)
+            after_attempt = git_state(repo, audit_paths)
             git_identity_after_attempt = git_identity(repo)
             attempt_delta = state_delta(before, after_attempt)
             attempt_history_violations = find_history_violations(git_identity_before, git_identity_after_attempt)
-            attempt_workspace_changed = before["fingerprint"] != after_attempt["fingerprint"]
+            ignored_executor = ignored_metadata(repo) if ignored_before is not None else None
+            ignored_attempt = ignored_changes(repo, ignored_before, after=ignored_executor)
+            attempt_workspace_changed = before["fingerprint"] != after_attempt["fingerprint"] or bool(ignored_attempt)
             if (
                 args.engine == "opencode"
                 and process.returncode not in (None, 0)
@@ -3765,6 +4029,14 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                 last_handoff = {}
                 # Close this segment: a superseded result and an already-acknowledged event pointing at the
                 # continuation, so `events wait` follows it and the inbox shows only the combined result.
+                interrupted_scope = find_scope_violations(attempt_delta, enforced_paths, ignored_attempt)
+                if scratch_dir is not None:
+                    interrupted_scope.extend(
+                        f"scratch-escape:{item}" for item in collect_scratch_artifacts(scratch_dir)["escapes"]
+                    )
+                    interrupted_scope.extend(
+                        find_git_metadata_changes(git_metadata_before, git_metadata_snapshot(repo))
+                    )
                 steered_result = {
                     **base_result,
                     "status": "steered",
@@ -3776,10 +4048,12 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                     "finished_at": utc_now(),
                     "session_id": pending["session_id"],
                     "segment": segment,
+                    "git_after": after_attempt,
+                    "git_identity_after": git_identity_after_attempt,
                     "run_delta_at_interrupt": attempt_delta,
                     "history_violations_at_interrupt": attempt_history_violations,
                     "scope_violations_at_interrupt": [
-                        *find_scope_violations(attempt_delta, enforced_paths),
+                        *interrupted_scope,
                         *(f"gate-edit:{path}" for path in interrupted_gate_changes),
                     ],
                     "usage": usage_module.combine_attempts(attempt_usage[segment_usage_start:]),
@@ -3800,7 +4074,13 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                     },
                 )
                 steered_from.append(completion_event_path.stem)
-                steers_applied.append({key: value for key, value in pending.items() if key != "message"})
+                blocked = bool(attempt_history_violations or interrupted_scope)
+                record = {key: value for key, value in pending.items() if key != "message"}
+                if blocked:
+                    record["status"] = "blocked"
+                    record["reason"] = "history_violation" if attempt_history_violations else "scope_violation"
+                    steering.state["steers"][-1] = record
+                steer_history.append(record)
                 # Open the continuation: same session, worktree, scope and delivery, with fresh segment
                 # budgets and no active mechanical round; only the artifact directory and user turn differ.
                 segment += 1
@@ -3832,6 +4112,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                         expect_changes=args.expect_changes,
                         engine=args.engine,
                         added_allow_paths=pending.get("added_allow_paths"),
+                        user_scope=user_scope,
                         resumed=True,
                     )
                     + "\n"
@@ -3881,8 +4162,14 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                     log_path=log_path,
                     session_hint=segment_session,
                 )
-                emit_lifecycle("steer_resumed", steer=pending["steer_id"], session=segment_session)
-                continue
+                # The accepted steer already has a completion handle. Finish it under
+                # the normal violation audit without starting another executor.
+                if blocked:
+                    emit_lifecycle("steer_blocked", steer=pending["steer_id"])
+                    max_rounds = 0
+                else:
+                    emit_lifecycle("steer_resumed", steer=pending["steer_id"], session=segment_session)
+                    continue
             if steering is not None:
                 steering.save(phase="auditing", executor_pid=None)
             after_executor = after_attempt
@@ -3958,6 +4245,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         scope_violations_after_executor = find_scope_violations(
             run_delta_after_executor,
             enforced_paths,
+            ignored_attempt,
         )
         scratch_report = collect_scratch_artifacts(scratch_dir) if scratch_dir is not None else None
         if scratch_report is not None:
@@ -4030,7 +4318,7 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                 skipped_reason=(f"runner_status:{preliminary_status}" if args.verify_command else None),
             )
 
-        after = git_state(repo, tracked_paths)
+        after = git_state(repo, audit_paths)
         git_identity_after = git_identity(repo)
         git_activity_after = git_activity(repo)
         run_delta = state_delta(before, after)
@@ -4039,7 +4327,13 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
             git_identity_before,
             git_identity_after,
         )
-        scope_violations = find_scope_violations(run_delta, enforced_paths)
+        ignored_after = (
+            ignored_metadata(repo)
+            if ignored_before is not None and verification["completed_count"]
+            else ignored_executor
+        )
+        ignored_final = ignored_changes(repo, ignored_before, after=ignored_after)
+        scope_violations = find_scope_violations(run_delta, enforced_paths, ignored_final)
         scratch_report = collect_scratch_artifacts(scratch_dir) if scratch_dir is not None else None
         if scratch_report is not None:
             scope_violations = [*scope_violations, *(f"scratch-escape:{item}" for item in scratch_report["escapes"])]
@@ -4048,9 +4342,9 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
                 *find_git_metadata_changes(git_metadata_before, git_metadata_snapshot(repo)),
             ]
         scope_violations = [*scope_violations, *gate_edit_violations]
-        workspace_changed = before["fingerprint"] != after["fingerprint"]
-        verification_changed_workspace = (
-            verification["completed_count"] > 0 and after_executor["fingerprint"] != after["fingerprint"]
+        workspace_changed = before["fingerprint"] != after["fingerprint"] or bool(ignored_final)
+        verification_changed_workspace = verification["completed_count"] > 0 and (
+            after_executor["fingerprint"] != after["fingerprint"] or ignored_after != ignored_executor
         )
 
         status, exit_code = preliminary_status, preliminary_exit_code
@@ -4351,17 +4645,17 @@ def execute(args: argparse.Namespace, *, lease: int | None = None) -> int:
         "scratch": scratch_report,
     }
     if steering is not None and steering.live_steers:
-        seen_steer_ids = {item.get("steer_id") for item in steers_applied}
+        seen_steer_ids = {item.get("steer_id") for item in steer_history}
         for live_steer in steering.live_steers:
             if live_steer.get("steer_id") not in seen_steer_ids:
-                steers_applied.append(live_steer)
-        steers_applied.sort(key=lambda item: int(item.get("steer_id") or 0))
-    if steers_applied:
+                steer_history.append(live_steer)
+        steer_history.sort(key=lambda item: int(item.get("steer_id") or 0))
+    if steer_history:
         # History, scope and verification above were judged from the original snapshot: one combined run.
         result["steering"] = {
             "segment": segment,
             "steered_from": steered_from,
-            "steers": steers_applied,
+            "steers": steer_history,
             "job_dir": str(steering.job_dir) if steering is not None else None,
         }
     exit_code = finish_run(

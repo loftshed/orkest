@@ -34,6 +34,28 @@ export function taskCaption(task, links) {
 const PRIMARY = 14;
 const SECONDARY = 12;
 
+// A pane can change sessions before the dock publishes its next snapshot.
+export function terminalUsage(telemetry, address, term, harness, model, composite) {
+  const reading = telemetry.byTerminal?.[address];
+  if (term?.machine || address?.includes("/")) {
+    const snapshot = reading?.remoteSnapshot;
+    const labels = term?.labels;
+    if (
+      snapshot &&
+      labels &&
+      !composite &&
+      snapshot.raw === labels["orkest.quota"] &&
+      snapshot.session === labels["orkest.session"] &&
+      snapshot.harness === labels["orkest.harness"] &&
+      snapshot.model === labels["orkest.model"]
+    )
+      return reading;
+    return { label: "Remote · unavailable", hint: "Waiting for remote usage" };
+  }
+  if (reading || telemetry.quotaFailed || composite) return reading ?? null;
+  return paneUsage(telemetry.fuelStrip, harness, model);
+}
+
 // Pane identity is not an account selector. Only offer an unambiguous,
 // timestamped pool from the dock's existing snapshot, never fetch from a pane.
 export function paneUsage(rows, harness, model, now = Date.now()) {
@@ -553,11 +575,14 @@ export default class OrkestPane extends View {
       .join("\n");
     const links = taskLinks(rawTask, goal).slice(0, width >= 700 ? 2 : Number(width >= 360));
     const harness = field("harness") || paneInfo.program?.key || sharedAgent?.harness || "";
-    const reading =
-      telemetry.byTerminal?.[paneInfo.terminal] ??
-      (telemetry.quotaFailed || (planner && executor)
-        ? null
-        : paneUsage(telemetry.fuelStrip, harness, model));
+    const reading = terminalUsage(
+      telemetry,
+      paneInfo.terminal,
+      liveTerm,
+      harness,
+      model,
+      planner && executor,
+    );
     const isShowUsage = width >= 400;
     const showGoal = width >= 790 && goal && goal !== task && links.length === 0;
     const showStage =

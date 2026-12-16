@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,7 @@ READ_TIMEOUT = 5
 LEGACY_TTL = 2 * 60 * 60
 MAX_LEGACY = 128
 DRAIN_TIMEOUT = 12
+LATENCY_WINDOW = 128
 
 
 REVISION_CACHE_SCHEMA = "ork.mailbox-revision.v1"
@@ -412,6 +413,76 @@ def decode_name(value: str) -> str:
     return value
 
 
+class ContentionDiagnostics:
+    """Bounded, payload-free contention counters protected by the daemon guard."""
+
+    def __init__(self) -> None:
+        self.active_requests = 0
+        self.rejected_connections = 0
+        self.rejected_waits = 0
+        self.rejected_legacy_sessions = 0
+        self.high_water_connections = 0
+        self.high_water_requests = 0
+        self.high_water_waits = 0
+        self.latencies: deque[float] = deque(maxlen=LATENCY_WINDOW)
+        self.wait_latencies: deque[float] = deque(maxlen=LATENCY_WINDOW)
+
+    def connection_opened(self, active: int) -> None:
+        if active > self.high_water_connections:
+            self.high_water_connections = active
+
+    def request_started(self) -> None:
+        self.active_requests += 1
+        if self.active_requests > self.high_water_requests:
+            self.high_water_requests = self.active_requests
+
+    def request_finished(self, elapsed: float, *, wait: bool = False) -> None:
+        self.active_requests = max(0, self.active_requests - 1)
+        target = self.wait_latencies if wait else self.latencies
+        target.append(max(0.0, elapsed))
+
+    def waits_active(self, active: int) -> None:
+        if active > self.high_water_waits:
+            self.high_water_waits = active
+
+
+def _p95_ms(latencies: deque[float]) -> float:
+    if not latencies:
+        return 0.0
+    ordered = sorted(latencies)
+    rank = max(1, (95 * len(ordered) + 99) // 100)
+    return round(ordered[rank - 1] * 1000, 3)
+
+
+def health_snapshot(server: Any) -> dict[str, Any]:
+    """Build the additive health payload from bounded in-memory counters."""
+    diagnostics = server.diagnostics
+    rejected = diagnostics.rejected_connections + diagnostics.rejected_waits + diagnostics.rejected_legacy_sessions
+    return {
+        **server.info,
+        "activeWaits": server.active_waits,
+        "activeConnections": len(server.connections),
+        "activeRequests": diagnostics.active_requests,
+        "maxConnections": MAX_CONNECTIONS,
+        "maxWaits": MAX_WAITS,
+        "maxCallerWaits": CALLER_WAITS,
+        "maxLegacySessions": MAX_LEGACY,
+        "overloadRejections": rejected,
+        "rejectedConnections": diagnostics.rejected_connections,
+        "rejectedWaits": diagnostics.rejected_waits,
+        "rejectedLegacySessions": diagnostics.rejected_legacy_sessions,
+        "highWaterConnections": diagnostics.high_water_connections,
+        "highWaterRequests": diagnostics.high_water_requests,
+        "highWaterWaits": diagnostics.high_water_waits,
+        "handlerLatencyP95Ms": _p95_ms(diagnostics.latencies),
+        "handlerLatencySamples": len(diagnostics.latencies),
+        "handlerLatencyWindow": LATENCY_WINDOW,
+        "waitLatencyP95Ms": _p95_ms(diagnostics.wait_latencies),
+        "waitLatencySamples": len(diagnostics.wait_latencies),
+        "waitLatencyWindow": LATENCY_WINDOW,
+    }
+
+
 class HTTPDaemon(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     block_on_close = False
@@ -436,6 +507,7 @@ class HTTPDaemon(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.drained = threading.Condition(self.guard)
         self.waits: Counter[str] = Counter()
         self.active_waits = 0
+        self.diagnostics = ContentionDiagnostics()
         self.legacy: dict[str, tuple[protocol.Server, float]] = {}
         self.info = {
             "url": f"http://127.0.0.1:{self.server_address[1]}/mcp",
@@ -449,7 +521,11 @@ class HTTPDaemon(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
     def process_request(self, request: socket.socket, client_address: Any) -> None:
         with self.guard:
-            if self.stopping.is_set() or len(self.connections) >= MAX_CONNECTIONS:
+            stopping = self.stopping.is_set()
+            overloaded = len(self.connections) >= MAX_CONNECTIONS
+            if stopping or overloaded:
+                if overloaded and not stopping:
+                    self.diagnostics.rejected_connections += 1
                 with contextlib.suppress(OSError):
                     request.sendall(
                         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n"
@@ -457,6 +533,7 @@ class HTTPDaemon(socketserver.ThreadingMixIn, http.server.HTTPServer):
                 self.shutdown_request(request)
                 return
             self.connections.add(request)
+            self.diagnostics.connection_opened(len(self.connections))
         request.settimeout(READ_TIMEOUT)
         super().process_request(request, client_address)
 
@@ -506,6 +583,28 @@ class DaemonHandler(http.server.BaseHTTPRequestHandler):
     def finish(self) -> None:
         self.read_deadline.cancel()
         super().finish()
+
+    def parse_request(self) -> bool:
+        parsed = super().parse_request()
+        if parsed:
+            started = time.monotonic()
+            with self.server.guard:
+                self.server.diagnostics.request_started()
+            self._request_started = started
+        return parsed
+
+    def handle_one_request(self) -> None:
+        self._request_started: float | None = None
+        self._request_is_wait = False
+        try:
+            super().handle_one_request()
+        finally:
+            started = getattr(self, "_request_started", None)
+            if started is not None:
+                self._request_started = None
+                wait = getattr(self, "_request_is_wait", False)
+                with self.server.guard:
+                    self.server.diagnostics.request_finished(time.monotonic() - started, wait=wait)
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -573,7 +672,7 @@ class DaemonHandler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/health":
             with self.server.guard:
-                info = {**self.server.info, "activeWaits": self.server.active_waits}
+                info = health_snapshot(self.server)
             self.reply(200, info)
         elif self.path == "/mcp":
             self.reply(405, headers={"Allow": "POST"})
@@ -650,12 +749,15 @@ class DaemonHandler(http.server.BaseHTTPRequestHandler):
                 return
             key = "legacy-batch-" + self.headers["Mcp-Session-Id"]
             if sum(self.server.waits.values()) >= MAX_WAITS or self.server.waits[key] >= CALLER_WAITS:
+                self.server.diagnostics.rejected_waits += 1
                 self.reply(503, headers={"Retry-After": "1"})
                 return
-            self.server.waits["legacy-batch-" + self.headers["Mcp-Session-Id"]] += 1
+            self.server.waits[key] += 1
+            self.server.diagnostics.waits_active(sum(self.server.waits.values()))
             if timeout_budget:
                 self.server.active_waits += 1
                 self.server.events.add(cancelled)
+                self._request_is_wait = True
             self.server.mutations.add(mutation)
 
         def disconnected() -> None:
@@ -811,6 +913,7 @@ class DaemonHandler(http.server.BaseHTTPRequestHandler):
             with self.server.guard:
                 self.server.legacy_server("")
                 if len(self.server.legacy) >= MAX_LEGACY:
+                    self.server.diagnostics.rejected_legacy_sessions += 1
                     self.reply(503, headers={"Retry-After": "1"})
                     return
                 server = protocol.Server(base=self.server.base, environ={}, stdio=False)
@@ -839,11 +942,14 @@ class DaemonHandler(http.server.BaseHTTPRequestHandler):
                     self.reply(503, headers={"Retry-After": "1"})
                     return
                 if sum(self.server.waits.values()) >= MAX_WAITS or self.server.waits[caller] >= CALLER_WAITS:
+                    self.server.diagnostics.rejected_waits += 1
                     self.reply(503, headers={"Retry-After": "1"})
                     return
                 self.server.waits[caller] += 1
+                self.server.diagnostics.waits_active(sum(self.server.waits.values()))
                 self.server.active_waits += 1
                 self.server.events.add(cancelled)
+                self._request_is_wait = True
         monitor = None
         if is_wait:
 

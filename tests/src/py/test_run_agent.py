@@ -869,7 +869,12 @@ class ReportingAndArtifactTests(unittest.TestCase):
                     "--notify",
                     "none",
                 ]
-                with mock.patch.object(sys, "argv", argv):
+                with (
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.dict(
+                        RUNNER._ACTIVE_SEGMENT, {"user_scope": ["allowed"], "full_permissions": False}, clear=True
+                    ),
+                ):
                     RUNNER.publish_uncaught_completion_failure(
                         RuntimeError("worker exploded"),
                         1,
@@ -879,6 +884,8 @@ class ReportingAndArtifactTests(unittest.TestCase):
             self.assertEqual(result["status"], "runner_failed")
             self.assertEqual(event["status"], "runner_failed")
             self.assertEqual(event["error"], "worker exploded")
+            self.assertFalse(result["full_permissions"])
+            self.assertEqual(result["user_scope"], ["allowed"])
 
     def test_macos_desktop_notification_uses_orkest_hud_and_never_osascript(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agent-hud-test-") as directory:
@@ -1736,6 +1743,36 @@ else:
         cache_path = cache_root / "orchestrate" / "models-v1.json"
         self.assertEqual(stat.S_IMODE(cache_path.stat().st_mode), 0o600)
 
+    def test_advisor_reuses_daily_catalog_then_withholds_retired_model(self):
+        count = self.external_path / "advice-count.txt"
+        cache_root = self.external_path / "advice-cache"
+        model = "gemini-4-carbon-high"
+        env = {
+            "PATH": f"{self.external_path}{os.pathsep}{os.environ['PATH']}",
+            "XDG_CACHE_HOME": str(cache_root),
+            "FAKE_AGY_MODELS": model,
+            "FAKE_CATALOG_COUNT": str(count),
+            "ORKEST_DISABLE_AUTO_MODEL_SYNC": "0",
+        }
+        advisor = RUNNER.bundled_module("advisor")
+
+        def recommend():
+            advice = {"candidate": {"engine": "agy", "model": model}}
+            advisor.check_recommendation(advice)
+            return advice["candidate"]
+
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(recommend()["model"], model)
+            self.assertEqual(recommend()["model"], model)
+            self.assertEqual(count.read_text().splitlines(), ["agy"])
+            cache = cache_root / "orchestrate" / "models-v1.json"
+            data = json.loads(cache.read_text())
+            data["platforms"]["agy"]["cached_at_epoch"] -= 86401
+            cache.write_text(json.dumps(data))
+            with mock.patch.dict(os.environ, {"FAKE_AGY_MODELS": "gemini-4-hydrogen-high"}):
+                self.assertIsNone(recommend())
+            self.assertEqual(count.read_text().splitlines(), ["agy", "agy"])
+
     def test_kiro_model_catalog_reads_the_current_login(self) -> None:
         response = self.external_path / "kiro-models.json"
         response.write_text(
@@ -2005,15 +2042,148 @@ else:
             self.assertNotIn("--pure", result2["command"])
             self.assertIn("openrouter/~z-ai/glm-flash-latest#high", result2["command"])
 
-    def test_exact_sessions_are_forwarded(self) -> None:
-        exit_code, result, _out_dir, _summary, _capture = self.run_main(session="codex-thread-existing")
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(result["command"][1:4], ["exec", "resume", "codex-thread-existing"])
+    def test_read_only_kiro_preflight_preserves_permissions_for_crash_receipt(self):
+        with mock.patch.object(RUNNER, "executor_preflight", side_effect=RUNNER.RunnerError("test", 4)):
+            code, result, *_ = self.run_main(engine="kiro", allow_path=None, expect_changes=False)
+        self.assertEqual(code, 4)
+        self.assertEqual(result["status"], "preflight_failed")
+        self.assertFalse(result["full_permissions"])
+        self.assertFalse(RUNNER._ACTIVE_SEGMENT["full_permissions"])
 
-        self.repository.git("clean", "-fd")
-        exit_code, result, _out_dir, _summary, _capture = self.run_main(engine="opencode", session="ses_existing")
-        self.assertEqual(exit_code, 0)
-        self.assertIn("ses_existing", result["command"])
+    def test_ignored_metadata_records_overwrites_and_removals_without_reading_contents(self):
+        self.repository.write("plans/existing", "before")
+        self.repository.write("plans/removed", "before")
+        root = self.repository.path
+        with mock.patch.object(Path, "open", side_effect=AssertionError("opened ignored content")):
+            before = RUNNER.ignored_metadata(root)
+        self.repository.write("plans/existing", "changed")
+        (root / "plans/removed").unlink()
+        self.assertEqual(RUNNER.ignored_changes(root, before), ["plans/existing", "plans/removed"])
+
+    def test_verifier_overwriting_ignored_output_is_a_mutation(self):
+        code, result, *_ = self.run_main(
+            allow_path="plans",
+            fake_output="plans/output",
+            extra_args=["--user-scope", "plans"],
+            verify_commands=["echo changed > plans/output"],
+        )
+        self.assertEqual(code, 26, result["status"])
+        self.assertTrue(result["verification_changed_workspace"])
+
+    def test_scoped_ignored_changes(self):
+        self.repository.write("plans/private.txt", "untouched")
+        code, result, *_ = self.run_main(fake_output="plans/secret", extra_args=["--user-scope", "allowed"])
+        self.assertEqual(code, 22)
+        self.assertEqual(result["scope_violations"], ["plans/secret"])
+        self.assertNotIn("plans/private.txt", json.dumps(result))
+
+    def test_resume_setup_failure_does_not_consume_turn(self):
+        with mock.patch.object(RUNNER, "default_agent_cache_dir", return_value=self.external_path / "claims"):
+            code, first, directory, *_ = self.run_main()
+            self.assertEqual(code, 0)
+            options = dict(
+                session=first["session_id"],
+                expect_changes=False,
+                extra_args=["--resume-result", str(directory / "result.json")],
+            )
+            with mock.patch.object(RUNNER, "executor_environment", side_effect=RuntimeError("setup")):
+                with self.assertRaisesRegex(RuntimeError, "setup"):
+                    self.run_main(**options)
+            self.assertEqual(self.run_main(**options)[0], 0)
+            with self.assertRaisesRegex(RUNNER.RunnerError, "already started"):
+                self.run_main(**options)
+
+    def test_resume_handoff_release_and_exclusion(self):
+        with mock.patch.object(RUNNER, "default_agent_cache_dir", return_value=self.external_path):
+            previous = {"resume_token": "first"}
+            with self.assertRaises(FileNotFoundError), RUNNER.resume_handoff(previous):
+                raise FileNotFoundError("missing CLI")
+            ready = self.external_path / "ready.json"
+            with self.assertRaises(OSError), RUNNER.resume_handoff(previous, ready=ready):
+                raise OSError("before rename")
+            with self.assertRaises(OSError), RUNNER.resume_handoff(previous, ready=ready):
+                with self.assertRaisesRegex(RUNNER.RunnerError, "already started"):
+                    RUNNER.claim_resume(previous)
+                ready.touch()
+                raise OSError("after rename")
+            with self.assertRaisesRegex(RUNNER.RunnerError, "already started"):
+                RUNNER.claim_resume(previous)
+
+    def test_narrowed_resume_still_audits_ignored_outputs(self):
+        code, first, directory, _, _ = self.run_main(
+            allow_path="plans",
+            track_path="plans/a.txt",
+            fake_output="plans/a.txt",
+            extra_args=["--user-scope", "plans", "--track-path", "plans/b.txt"],
+        )
+        self.assertEqual(code, 0)
+        code, resumed, _, _, _ = self.run_main(
+            allow_path="plans",
+            track_path="plans/a.txt",
+            fake_output="plans/b.txt",
+            session=first["session_id"],
+            extra_args=["--user-scope", "plans/a.txt", "--resume-result", str(directory / "result.json")],
+        )
+        self.assertEqual(code, 22)
+        self.assertEqual(resumed["allowed_paths"], ["plans/a.txt"])
+        self.assertEqual(resumed["scope_violations"], ["plans/b.txt"])
+        self.assertIn("plans/b.txt", resumed["audit_paths"])
+
+    def test_read_only_to_writer_rejected_including_new_task(self):
+        code, first, directory, _, _ = self.run_main(allow_path=None, expect_changes=False, no_change=True)
+        self.assertEqual(code, 0)
+        flags = ["--resume-result", str(directory / "result.json")]
+        spec = dict(
+            objective="edit",
+            repository_root=str(self.repository.path),
+            current_state="missing",
+            pre_existing_changes=[],
+            plan=["edit"],
+            allow_paths=["allowed"],
+            track_paths=[],
+            development_checks=[],
+            acceptance_criteria=["done"],
+        )
+        for options in (
+            dict(extra_args=flags),
+            dict(allow_path=None, task_spec=spec, extra_args=[*flags, "--resume-new-task"]),
+        ):
+            code, result, _, _, capture = self.run_main(session=first["session_id"], **options)
+            self.assertEqual((code, result["status"]), (4, "preflight_failed"))
+            self.assertIn("read-only", result["error"])
+            self.assertFalse(capture)
+
+    def test_superseded_receipt_cannot_restore_a_broader_ceiling(self):
+        common = dict(
+            no_change=True, expect_changes=False, extra_env={"XDG_CACHE_HOME": str(self.external_path / "same-cache")}
+        )
+        code, first, directory, _, _ = self.run_main(**common, extra_args=["--user-scope", "allowed"])
+        self.assertEqual(code, 0)
+        flags = ["--resume-result", str(directory / "result.json")]
+        code, _, _, _, _ = self.run_main(
+            **common, session=first["session_id"], extra_args=[*flags, "--user-scope", "allowed/sub"]
+        )
+        self.assertEqual(code, 0)
+        with self.assertRaisesRegex(RUNNER.RunnerError, "latest audited result"):
+            self.run_main(**common, session=first["session_id"], extra_args=flags)
+
+    def test_unaudited_sessions_refused_and_exact_sessions_forwarded(self):
+        for engine in ("codex", "opencode"):
+            with self.assertRaisesRegex(RUNNER.RunnerError, "--resume-result"):
+                self.run_main(engine=engine, session="unaudited")
+            code, first, directory, _, _ = self.run_main(engine=engine)
+            self.assertEqual(code, 0)
+            code, result, _, _, _ = self.run_main(
+                engine=engine,
+                session=first["session_id"],
+                expect_changes=False,
+                extra_args=["--resume-result", str(directory / "result.json")],
+            )
+            self.assertEqual(code, 0, result.get("error"))
+            self.assertIn(first["session_id"], result["command"])
+            self.repository.git("clean", "-fd")
+        with self.assertRaisesRegex(RUNNER.RunnerError, "--resume-result"):
+            self.run_main(extra_args=["--continue"])
 
     def test_scope_and_history_violations_override_success(self) -> None:
         exit_code, result, _out_dir, summary, _capture = self.run_main(fake_output="outside.txt")
@@ -3588,6 +3758,68 @@ class SteerTests(unittest.TestCase):
                 RUNNER.wait_for_completion_events([path], repository=None, timeout_seconds=60, poll_seconds=0.05)
             )[-1]
 
+    def test_multi_hop_detached_resume_preserves_limits_and_agy_options(self):
+        root = self.external_path / "chain"
+        flags = ["--agy-mode", "accept-edits", "--agy-planner", "planner", "--agy-executor", "executor"]
+        for index, scope in enumerate([["src"], ["src/a", "tests"], None]):
+            folder = root if not index else root / "steers" / str(index)
+            folder.mkdir(parents=True)
+            launch = [
+                sys.executable,
+                str(SCRIPT),
+                "--cwd",
+                str(self.repository.path),
+                "--brief",
+                "sample",
+                "--engine",
+                "agy",
+                *flags,
+            ]
+            (folder / "job.json").write_text(json.dumps(dict(user_scope=scope, command=launch)))
+        (folder / RUNNER.STEER_STATE_NAME).write_text("{}")
+        (folder / "run").mkdir()
+        result = folder / "run/result.json"
+        result.write_text(json.dumps(dict(session_id="example", allowed_paths=["src"])))
+        for fresh in (True, False):
+            argv = RUNNER.resume_command_for_job(root, root / "msg", fresh=fresh)
+            self.assertEqual(argv[argv.index("--user-scope") + 1], "src/a")
+            for key, value in zip(flags[::2], flags[1::2], strict=True):
+                self.assertEqual(argv[argv.index(key) + 1], value)
+        with self.assertRaisesRegex(RUNNER.RunnerError, "ceiling"):
+            RUNNER.resume_command_for_job(root, root / "msg", extra_allow_paths=["src/b"])
+        result.write_text(json.dumps(dict(session_id="example", allowed_paths=[])))
+        with self.assertRaisesRegex(RUNNER.RunnerError, "read-only"):
+            RUNNER.resume_command_for_job(root, root / "msg", extra_allow_paths=["src/a"])
+
+    def test_interrupt_with_history_change_stops_at_audit(self):
+        job = self.launch()
+        self.repository.git("commit", "--allow-empty", "-qm", "synthetic")
+        code, output = self.steer(job["event_id"], "Continue")
+        self.assertEqual(code, 0, output)
+        event = self.wait_event(job["event_id"])
+        result = json.loads(Path(event["result_path"]).read_text())
+        self.assertEqual(result["status"], "history_violation")
+        self.assertFalse((self.repository.path / "allowed/output.txt").exists())
+
+    def test_steer_stops_before_second_executor_on_interrupted_violation(self):
+        job = self.launch(extra_args=("--user-scope", "allowed"))
+        self.repository.write("outside.txt", "unexpected")
+        code, output = self.steer(job["event_id"], "Continue")
+        self.assertEqual(code, 0, output)
+        event = self.wait_event(job["event_id"])
+        result = json.loads(Path(event["result_path"]).read_text())
+        self.assertEqual(result["status"], "scope_violation")
+        self.assertIn("outside.txt", result["scope_violations"])
+        self.assertFalse((self.repository.path / "allowed/output.txt").exists())
+        record = result["steering"]["steers"][-1]
+        self.assertEqual((record["status"], record["reason"]), ("blocked", "scope_violation"))
+        self.assertEqual([item["segment"] for item in result["executor_attempts"]], [0])
+        job_state = json.loads((Path(result["steering"]["job_dir"]) / RUNNER.STEER_STATE_NAME).read_text())
+        self.assertEqual(job_state["steers"][-1]["status"], "blocked")
+        interrupted = json.loads(job["result_path"].read_text())
+        self.assertIn("git_identity_after", interrupted)
+        self.assertIn("git_after", interrupted)
+
     def test_codex_steer_resumes_the_same_session_under_the_same_contract(self) -> None:
         cache = self.external_path / "steer-cache" / "orchestrate"
         key = hashlib.sha256(os.fsencode(str(self.repository.path.resolve()))).hexdigest()
@@ -4805,6 +5037,20 @@ class ProcessAndResumeRegressionTests(unittest.TestCase):
                 self.assertTrue(live_pid_lock.exists())
                 self.assertTrue(recent_lock.exists())
                 mocked_mb_prune.assert_called_once()
+
+    def test_worker_owned_scope_stops_at_the_user_boundary_in_the_final_audit(self) -> None:
+        code, result, _, _, _ = self.run_main(
+            engine="claude",
+            model="fable",
+            fake_output="outside/unplanned.py",
+            allow_path="allowed",
+            extra_args=["--effort", "high", "--conductor-model", "sonnet", "--user-scope", "allowed"],
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(result["scope_owner"], "worker")
+        self.assertEqual(result["user_scope"], ["allowed"])
+        self.assertEqual(result["allowed_paths"], ["allowed"])
+        self.assertIn("outside/unplanned.py", result["scope_violations"])
 
     def test_upward_delegation_widens_scope_and_preserves_read_only_runs(self) -> None:
         code, result, out_dir, _, _ = self.run_main(

@@ -715,8 +715,12 @@ fn swarm_next_actions(
         }
     }
 
-    let board_val = paths::read_json_file(&base.join("work/board.json"))
-        .or_else(|| paths::read_json_file(&base.join("workboard.json")));
+    let board_val = if rooms_work::fenced_board(base) {
+        rooms_work::read_workboard(&base.join("work/board.json"))
+    } else {
+        paths::read_json_file(&base.join("work/board.json"))
+            .or_else(|| paths::read_json_file(&base.join("workboard.json")))
+    };
     if let Some(items) = board_val
         .as_ref()
         .and_then(|b| b.get("items"))

@@ -525,7 +525,7 @@ export class ChiefView {
       this.prompt?.kind === "reply" &&
       this.entries.every((entry) => entry.key !== this.prompt.key)
     ) {
-      this.notice = `Reply cancelled: ${this.prompt.targetLabel} is no longer listed.`;
+      this.notice = `Reply cancelled; nothing was sent: ${this.prompt.targetLabel} is no longer listed.`;
       this.prompt = null;
     }
     if (this.roomClose && this.entries.every((entry) => entry.key !== this.roomClose.key))
@@ -647,15 +647,15 @@ export class ChiefView {
     if (!entry || entry.kind !== "room") {
       this.roomClose = undefined;
       this.notice = entry
-        ? "Only orchestrator rooms can be closed here."
-        : "Select an orchestrator room to close it.";
+        ? "Only orchestrator rooms can stop being tracked here."
+        : "Select an orchestrator room to stop tracking.";
       return true;
     }
     const room = entry.data;
     const label = roomName(room);
     if (chiefRoomLive(room)) {
       this.roomClose = undefined;
-      this.notice = `${label} is still working. Stop its work before closing it.`;
+      this.notice = `${label} is still working. Stop its work before stopping tracking; nothing is killed, cancelled or archived.`;
       return true;
     }
     const now = this.now();
@@ -665,7 +665,7 @@ export class ChiefView {
       return { type: "chief-close-room", roomId: room.id };
     }
     this.roomClose = { key: entry.key, roomId: room.id, label, armedAt: now };
-    this.notice = `Press x again within ${Math.round(CLOSE_CONFIRM_MS / 1000)}s to close ${label}`;
+    this.notice = `Press x again within ${Math.round(CLOSE_CONFIRM_MS / 1000)}s to stop tracking ${label}`;
     return true;
   }
 
@@ -742,7 +742,7 @@ export class ChiefView {
         this.query = "";
         this.afterFilterChange();
       } else {
-        this.notice = "Reply cancelled.";
+        this.notice = "Reply cancelled; nothing was sent.";
       }
       return true;
     }
@@ -1300,7 +1300,7 @@ export class ChiefView {
     actions.push({ id: "reply", label: "Reply", key: "r", disabled: !entry });
     actions.push({ id: "find", label: "Find", key: "/" });
     if (entry?.kind === "room" && !isNarrow) {
-      actions.push({ id: "close", label: "Close room", key: "x" });
+      actions.push({ id: "close", label: "Stop tracking", key: "x" });
     }
     actions.push({ id: "help", label: isNarrow ? "Keys" : "Shortcuts", key: "?" });
     return actionBar(actions, width, {
@@ -1323,7 +1323,7 @@ export class ChiefView {
       "n           Jump to the next item that needs attention",
       "r           Reply to the selected orchestrator or session (Enter sends, Esc cancels)",
       "i           Chief desk and inbox (A acknowledges, i or Esc closes)",
-      "x x         Close the selected idle room (press x twice within 3 seconds)",
+      "x x         Stop tracking the selected idle room (press x twice within 3s; keeps files, no archive or cancel)",
       "Mouse       Click to select; click again to open; wheel scrolls an open desk",
       "m           Toggle mouse capture to select terminal text",
       "? or Esc    Close this reference",
@@ -1361,12 +1361,12 @@ export class ChiefView {
       const hint =
         this.prompt.kind === "filter"
           ? "Enter keeps the filter · Esc clears it"
-          : "Enter sends · Esc cancels";
+          : "Enter sends a quiet update (no wake) · Esc cancels";
       return { text: hint, tone: "muted" };
     }
     const armed = this.armedRoomClose();
     if (armed) {
-      return { text: `Press x again to close ${armed.label}`, tone: "warning" };
+      return { text: `Press x again to stop tracking ${armed.label}`, tone: "warning" };
     }
     if (!this.mouseEnabled)
       return { text: "Mouse off (select/copy) — press m to re-enable mouse", tone: "warning" };

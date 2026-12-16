@@ -312,7 +312,12 @@ def resume_refusal(previous: dict[str, Any], *, source: str | Path | None = None
         return f"cannot resume a {seen} result{detail}: {reason}{where}"
     if not isinstance(previous.get("session_id"), str) or not previous["session_id"].strip():
         return f"cannot resume a {seen} result: it has no session_id, so its context is lost; {NEW_RUN}{where}"
-    violations = [*(previous.get("history_violations") or []), *(previous.get("scope_violations") or [])]
+    violations = [
+        *(previous.get("history_violations") or []),
+        *(previous.get("scope_violations") or []),
+        *(previous.get("history_violations_at_interrupt") or []),
+        *(previous.get("scope_violations_at_interrupt") or []),
+    ]
     if violations:
         return (
             f"cannot resume a {seen} result with scope or history violations "
@@ -342,6 +347,14 @@ def _path_covered(path: str, prefixes: list[str]) -> bool:
     return _REPO_PATHS.path_covered_by_prefixes(path, prefixes)
 
 
+def intersect_repo_scope(paths: list[str], ceiling: list[str]) -> list[str]:
+    return _REPO_PATHS.intersect_repo_path_prefixes(paths, ceiling)
+
+
+def scope_within_ceiling(paths: list[str], ceiling: list[str]) -> bool:
+    return all(_path_covered(str(path), ceiling) for path in paths)
+
+
 def validate_resume(previous: dict[str, Any], expected: dict[str, Any], *, source: str | Path | None = None) -> None:
     if not isinstance(previous, dict):
         raise ContractError("resume baseline must be a JSON object")
@@ -367,10 +380,45 @@ def validate_resume(previous: dict[str, Any], expected: dict[str, Any], *, sourc
         if field == "allowed_paths":
             prev_paths = actual if isinstance(actual, list) else []
             new_paths = value if isinstance(value, list) else []
-            if prev_paths != new_paths and (
-                not new_paths or not all(_path_covered(str(p), new_paths) for p in prev_paths)
-            ):
+            if bool(prev_paths) != bool(new_paths):
                 raise mismatch(field, actual, value)
+            widened = bool(new_paths) and all(_path_covered(str(p), new_paths) for p in prev_paths)
+            narrowed = False
+            if "user_scope" in expected:
+                prev_scope = previous.get("user_scope")
+                new_scope = expected.get("user_scope")
+                ceiling_narrowed = (
+                    isinstance(new_scope, list)
+                    and bool(new_scope)
+                    and (
+                        not isinstance(prev_scope, list)
+                        or not prev_scope
+                        or (new_scope != prev_scope and all(_path_covered(str(p), prev_scope) for p in new_scope))
+                    )
+                )
+                if ceiling_narrowed and all(_path_covered(str(p), prev_paths) for p in new_paths):
+                    narrowed = True
+            if prev_paths != new_paths and not widened and not narrowed:
+                raise mismatch(field, actual, value)
+            continue
+        if (
+            field == "tracked_paths"
+            and expected.get("user_scope")
+            and isinstance(actual, list)
+            and intersect_repo_scope(actual, expected["user_scope"]) == value
+        ):
+            continue
+        if field == "user_scope":
+            prev_scope = actual if isinstance(actual, list) and actual else None
+            new_scope = value if isinstance(value, list) and value else None
+            if prev_scope is not None and (
+                new_scope is None or not all(_path_covered(str(p), prev_scope) for p in new_scope)
+            ):
+                recorded, asked = (_one_line(json.dumps(item, default=str), 200) for item in (prev_scope, value))
+                raise ContractError(
+                    f"resume cannot expand user_scope: the {previous.get('status')} result ceiling {recorded} "
+                    f"does not cover this run's {asked}; keep or narrow the ceiling, or {NEW_RUN}{where}"
+                )
             continue
         if actual != value:
             raise mismatch(field, actual, value)

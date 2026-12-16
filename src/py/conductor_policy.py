@@ -7,6 +7,7 @@ import functools
 import hashlib
 import importlib.util
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -189,6 +190,24 @@ def reserve(state: dict[str, Any], request_id: str) -> None:
     budget["reserved"][request_id] = 1
 
 
+def _execution_retries(value: dict[str, Any] | None) -> int:
+    """Automatic retries recorded inside one run, beyond coordinator-level correction/continue runs."""
+    if not isinstance(value, dict):
+        return 0
+    explicit = value.get("execution_retries")
+    if type(explicit) is int and explicit >= 0:
+        return explicit
+    attempts = value.get("executor_attempts")
+    if isinstance(attempts, list) and attempts:
+        return max(0, len(attempts) - 1)
+    auto_correct = value.get("auto_correct")
+    if isinstance(auto_correct, dict):
+        rounds = auto_correct.get("rounds_used")
+        if type(rounds) is int and rounds >= 0:
+            return rounds
+    return 0
+
+
 def settle(state: dict[str, Any], run: dict[str, Any], result: dict[str, Any]) -> None:
     budget = state.get("budget")
     if budget is not None and run["request_id"] in budget["reserved"]:
@@ -204,16 +223,46 @@ def settle(state: dict[str, Any], run: dict[str, Any], result: dict[str, Any]) -
         "api_reference_estimate": result.get("tariff_estimate"),
         "native_estimate_usd": (result.get("usage") or {}).get("native_cost_usd"),
         "duration_seconds": result.get("duration_seconds"),
+        "execution_retries": _execution_retries(result),
         "human_repair_minutes": None,
         "provider_quota_remaining": None,
     }
 
 
+def _known_amount(value: Any) -> float | None:
+    if type(value) not in {int, float} or not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
+
+
+def _api_reference_usd(value: Any) -> float | None:
+    """Normalize structured tariff estimates and legacy numeric entries, keeping zero and missing distinct."""
+    if isinstance(value, dict):
+        if "estimated_usd" not in value:
+            return None
+        return _known_amount(value.get("estimated_usd"))
+    return _known_amount(value)
+
+
 def _sum_known(values: list[Any]) -> float | None:
     """A total only when every part is known: one missing estimate makes the total missing, not lower."""
-    if not values or any(not isinstance(value, int | float) or isinstance(value, bool) for value in values):
+    if not values:
         return None
-    return round(float(sum(values)), 6)
+    numbers = [_known_amount(value) for value in values]
+    if any(value is None for value in numbers):
+        return None
+    return round(sum(numbers), 6)
+
+
+def _task_category(state: dict[str, Any]) -> str | None:
+    for source in (state, state.get("task_spec"), state.get("metadata")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("task_category", "category", "task_archetype", "archetype"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
 
 
 def accepted_outcome_cost(state: dict[str, Any], *, brief_bytes: dict[str, int] | None = None) -> dict[str, Any]:
@@ -227,13 +276,19 @@ def accepted_outcome_cost(state: dict[str, Any], *, brief_bytes: dict[str, int] 
 
     def total(field: str, values: list[Any]) -> float | None:
         value = _sum_known(values)
-        if value is None and runs:
+        if value is None and runs and field not in missing:
             missing.append(field)
         return value
 
+    retries = sum(1 for run in runs if run.get("kind") in {"correction", "continue", "retry"})
+    for run, entry in zip(runs, entries, strict=True):
+        if entry:
+            retries += _execution_retries(entry)
+        else:
+            retries += _execution_retries(run)
     attempts = {
         "total": len(runs),
-        "retries": sum(1 for run in runs if run.get("kind") in {"correction", "continue"}),
+        "retries": retries,
         "settled": sum(1 for entry in entries if entry),
     }
     context = None
@@ -247,14 +302,17 @@ def accepted_outcome_cost(state: dict[str, Any], *, brief_bytes: dict[str, int] 
     accepted = state.get("status") == "accepted" or any(
         decision.get("decision") in {"accept", "supported"} for decision in decisions
     )
+    api_reference_values = []
+    for entry in entries:
+        raw = entry.get("api_reference_estimate") if "api_reference_estimate" in entry else entry.get("tariff_estimate")
+        api_reference_values.append(_api_reference_usd(raw))
     return {
         "schema": "orkest.accepted-outcome-cost.v1",
         "task_id": state.get("task_id"),
+        "task_category": _task_category(state),
         "accepted": accepted,
         "attempts": attempts,
-        "api_reference_estimate_usd": total(
-            "api_reference_estimate", [e.get("api_reference_estimate") for e in entries]
-        ),
+        "api_reference_estimate_usd": total("api_reference_estimate", api_reference_values),
         "native_estimate_usd": total("native_estimate_usd", [e.get("native_estimate_usd") for e in entries]),
         "duration_seconds": total("duration_seconds", [e.get("duration_seconds") for e in entries]),
         "context_transfer_bytes": context,

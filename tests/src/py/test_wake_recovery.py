@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import os
 import sys
@@ -57,6 +58,19 @@ class WakeRecoveryTests(unittest.TestCase):
     def at(self, seconds, wake):
         return wake_recovery.reconcile(self.base, moment=self.start + dt.timedelta(seconds=seconds), wake=wake)
 
+    @contextlib.contextmanager
+    def intent_writes(self):
+        writes = []
+        real_write = peer_mailbox.write
+
+        def record(path, value):
+            if path == wake_recovery.intent_path(self.base, "target"):
+                writes.append(dict(value))
+            return real_write(path, value)
+
+        with patch.object(peer_mailbox, "write", side_effect=record):
+            yield writes
+
     def test_quiet_mail_never_creates_an_intent(self):
         peer_mailbox.send(self.base, sender=self.sender, to="target", text="fyi", wake=False)
         self.assertIsNone(self.intent())
@@ -90,6 +104,90 @@ class WakeRecoveryTests(unittest.TestCase):
                 self.assertIn(stop, waiting["reason"])
                 seconds += 10
         self.assertEqual((wake.calls, self.intent()["attempts"]), ([], 0))
+
+    def test_twenty_unchanged_waits_write_once_and_the_next_idle_pass_attempts(self):
+        sent = self.send("hello")
+        peer_mailbox.annotate(self.base, "target", state="busy")
+        wake = FakeWake()
+        with self.intent_writes() as writes:
+            outcomes = [self.at(step * 3, wake) for step in range(1, 21)]
+            self.assertEqual([outcome[0]["outcome"] for outcome in outcomes], ["waiting"] * 20)
+            self.assertEqual(len(writes), 1)
+        self.assertEqual(wake.calls, [])
+        intent = self.intent()
+        self.assertEqual((intent["state"], intent["attempts"]), ("pending", 0))
+        self.assertEqual(intent["waiting"], "recipient is busy")
+        peer_mailbox.annotate(self.base, "target", state="idle")
+        with self.intent_writes() as writes:
+            outcome = self.at(63, wake)
+            self.assertEqual(len(writes), 1)
+        self.assertEqual(outcome[0]["outcome"], "attempted")
+        self.assertEqual(wake.calls, [("target", sent["id"], True)])
+        intent = self.intent()
+        self.assertEqual((intent["state"], intent["attempts"]), ("submitted", 1))
+        self.assertNotIn("waiting", intent)
+
+    def test_a_wait_reason_change_writes_once_and_a_new_intent_clears_the_marker(self):
+        self.send("hello")
+        peer_mailbox.annotate(self.base, "target", state="busy")
+        wake = FakeWake()
+        with self.intent_writes() as writes:
+            self.at(3, wake)
+            self.at(6, wake)
+            self.assertEqual(len(writes), 1)
+            peer_mailbox.annotate(self.base, "target", state="idle", lastStopReason="USER_CANCELED")
+            waiting = self.at(9, wake)[0]
+            self.assertEqual(waiting["outcome"], "waiting")
+            self.assertIn("USER_CANCELED", waiting["reason"])
+            self.assertEqual(len(writes), 2)
+            self.at(12, wake)
+            self.assertEqual(len(writes), 2)
+        self.send("again")
+        self.assertNotIn("waiting", self.intent())
+        self.assertEqual(
+            self.intent()["messages"], [message["id"] for message in peer_mailbox.incoming(self.base, "target")]
+        )
+        with self.intent_writes() as writes:
+            waiting = self.at(100, wake)[0]
+            self.assertIn("USER_CANCELED", waiting["reason"])
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(self.intent()["waiting"], waiting["reason"])
+
+    def test_partial_delivery_while_waiting_still_persists_the_message_list(self):
+        first = self.send("one")
+        second = self.send("two")
+        peer_mailbox.annotate(self.base, "target", state="busy")
+        wake = FakeWake()
+        with self.intent_writes() as writes:
+            self.at(3, wake)
+            self.at(6, wake)
+            self.assertEqual(len(writes), 1)
+            peer_mailbox.mark_read(self.base, "target", [first["id"]])
+            outcome = self.at(9, wake)[0]
+            self.assertEqual(outcome["outcome"], "waiting")
+            self.assertEqual(len(writes), 2)
+            self.assertEqual(self.intent()["messages"], [second["id"]])
+            self.assertEqual(self.intent()["waiting"], "recipient is busy")
+            self.at(12, wake)
+            self.assertEqual(len(writes), 2)
+
+    def test_deadline_and_submitted_window_transitions_still_write_once_while_waiting(self):
+        sent = self.send("hello", first=SUBMITTED)
+        peer_mailbox.annotate(self.base, "target", state="busy")
+        wake = FakeWake()
+        with self.intent_writes() as writes:
+            self.assertEqual(self.at(10, wake), [])
+            self.assertEqual(writes, [])
+            self.assertEqual(self.at(25, wake)[0]["outcome"], "waiting")
+            self.assertEqual(len(writes), 1)
+            self.at(28, wake)
+            self.assertEqual(len(writes), 1)
+        self.assertEqual(self.intent()["messages"], [sent["id"]])
+        self.assertEqual(self.intent()["state"], "pending")
+        with self.intent_writes() as writes:
+            self.assertEqual(self.at(wake_recovery.MAX_AGE.total_seconds() + 60, wake)[0]["outcome"], "recovery-needed")
+            self.assertEqual(len(writes), 1)
+        self.assertNotIn("waiting", self.intent())
 
     def test_wake_retry_for_one_peer_never_attempts_another(self):
         store = Path(self.temporary.name) / "cli"

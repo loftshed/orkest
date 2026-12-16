@@ -494,6 +494,30 @@ def refresh_hc_progress(base: Path, peer: dict[str, Any]) -> None:
         _bind_hc(base, peer["session"], peer.get("harness"), peer, {}, ctx)
 
 
+def _quota_label(session: str, tid: str, harness: str, model: str) -> str:
+    """Reuse the native cache reader, which verifies the peer's terminal binding."""
+    from runtime_paths import ork_fast_bin
+
+    if harness not in {"claude", "codex", "gemini"}:
+        return ""
+    try:
+        result = subprocess.run(
+            [str(ork_fast_bin()), "desktop-usage", session, tid, model],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=0.3,
+            check=True,
+        )
+        row = json.loads(result.stdout)
+        if not isinstance(row, dict) or "credit" in row:
+            return ""
+        keys = ("at", "stale", "5h", "7d", "5hReset", "7dReset")
+        reading = {k: row[k] for k in keys if isinstance(row.get(k), int | float)}
+        return json.dumps([session, harness, model, reading], separators=(",", ":"), allow_nan=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+
+
 def _bind_hc(
     base: Path,
     session: str,
@@ -571,6 +595,14 @@ def _bind_hc(
         if (key.startswith("herdr") or key in ORCA_FIELDS) and peer_data.get(key) is not None:
             annotations[key] = None
     if changed and binary:
+        quota = ""
+        if (
+            peer_data.get("session") == session
+            and peer_data.get("harness") == harness_str
+            and peer_data.get("hcTerminalId") == tid
+            and not (planner and executor)
+        ):
+            quota = _quota_label(session, tid, harness_str, model_str)
         ok = herdr_core_context.hc_label(
             tid,
             {
@@ -586,6 +618,7 @@ def _bind_hc(
                 "orkest.task": task_str,
                 "orkest.room": matched_room_id,
                 "orkest.session": session,
+                "orkest.quota": quota,
             },
             binary=binary,
             socket=sock,

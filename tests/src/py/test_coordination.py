@@ -734,6 +734,27 @@ class CoordinatorTests(unittest.TestCase):
             process.terminate()
             process.wait()
 
+    def test_reverify_detects_ignored_write_outside_scope(self):
+        self.directory = self.fixture.external_path / "scoped-recheck"
+        self.spec_path.write_text(json.dumps({**self.spec, "user_scope": ["allowed"]}))
+        self.assertEqual(self.call("init", "--task-spec", str(self.spec_path), "--host", "claude")[0], 0)
+        _, failed = self.start("work", "implementation", "--verify-command", "exit 1")
+        _, checked = self.call(
+            "reverify",
+            "--run-id",
+            failed["run_id"],
+            "--request-id",
+            "check-1",
+            "--reason",
+            "check output",
+            "--verify-command",
+            "mkdir -p plans && touch plans/secret",
+        )
+        self.assertEqual(checked["runner_status"], "scope_violation", checked)
+        result = COORDINATOR.read(Path(checked["result_path"]))
+        self.assertEqual(result["scope_violations"], ["plans/secret"])
+        self.assertTrue(result["verification_changed_workspace"])
+
     def test_reverification_preserves_failed_result_and_does_not_spend_model_allowance(self):
         code, failed = self.start("work", "implementation", "--verify-command", "exit 1")
         self.assertEqual((code, failed["runner_status"]), (0, "verification_failed"))
@@ -1318,6 +1339,33 @@ class CoordinatorTests(unittest.TestCase):
         self.assertFalse(SUPPORT.is_upward_delegation("gpt-6-astra", "sonnet"))
         self.assertFalse(SUPPORT.is_upward_delegation("gpt-6-astra", "gpt-6-astra"))
         self.assertFalse(SUPPORT.is_upward_delegation(None, "gpt-6-astra"))
+
+    def test_dispatch_preserves_disjoint_guess_until_model_selection(self):
+        self.directory = self.fixture.external_path / "bounded-task"
+        self.spec_path.write_text(json.dumps({**self.spec, "user_scope": ["outside"]}))
+        self.assertEqual(self.call("init", "--task-spec", str(self.spec_path), "--host", "claude")[0], 0)
+        with mock.patch.dict(
+            os.environ,
+            {"FAKE_OUTPUT": "outside/output.txt", "FAKE_AGY_MODELS": "gemini-4-argon-high\tGemini 4 Argon (High)"},
+        ):
+            code, run = self.call(
+                "dispatch",
+                "--kind",
+                "implementation",
+                "--request-id",
+                "bounded-upward",
+                "--engine",
+                "agy",
+                "--model",
+                "gemini-4-argon-high",
+                "--conductor-model",
+                "sonnet",
+            )
+        self.assertEqual(code, 0, run)
+        result = json.loads(Path(run["result_path"]).read_text())
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["scope_hints"], ["allowed"])
+        self.assertEqual(result["allowed_paths"], ["outside"])
 
     def test_coordinator_dispatch_widens_scope_on_upward_delegation(self):
         with mock.patch.dict(
@@ -1935,6 +1983,17 @@ class CoordinatorTests(unittest.TestCase):
             )
         )
         return self.call("native-complete", "--run-id", run["run_id"], "--packet", str(packet))
+
+    def test_native_ignored_scope(self):
+        self.directory = self.fixture.external_path / "bounded-task"
+        self.spec_path.write_text(json.dumps({**self.spec, "user_scope": ["allowed"]}))
+        self.assertEqual(self.call("init", "--task-spec", str(self.spec_path), "--host", "claude")[0], 0)
+        code, run = self.native_dispatch("ignored-scope")
+        self.assertEqual(code, 0, run)
+        _, finished = self.native_round(run, "ignored-scope", {"plans/secret": "unexpected"}, "plans/secret")
+        self.assertEqual(finished["runner_status"], "scope_violation", finished)
+        result = COORDINATOR.read(Path(finished["result_path"]))
+        self.assertEqual(result["scope_violations"], ["plans/secret"])
 
     def test_native_initial_run_may_change_the_gate_scripts_it_runs(self):
         # The first handoff's edits are the work under test, as on the executor path.

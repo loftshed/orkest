@@ -388,9 +388,10 @@ class ContinueTests(unittest.TestCase):
         packet.write_text(json.dumps({"native_handle": "native-session"}))
         code, attached = self.call("native-attach", "--run-id", run["run_id"], "--packet", str(packet))
         self.assertEqual((code, attached["status"]), (0, "active"))
-        destination = self.fixture.repository.path / output
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text("native output\n")
+        if output:
+            destination = self.fixture.repository.path / output
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text("native output\n")
         report.write_text(
             "### STATUS\nCOMPLETE\n### FILES CHANGED\noutput\n### COMMANDS RUN\nnone\n### VERIFICATION\nHost gate\n### RISKS OR BLOCKERS\nnone\n"
         )
@@ -408,6 +409,32 @@ class ContinueTests(unittest.TestCase):
         code, finished = self.call("native-complete", "--run-id", run["run_id"], "--packet", str(packet))
         self.assertEqual(code, 0, finished)
         return finished
+
+    def test_native_investigation_cannot_become_writer(self):
+        code, first = self.call(
+            "dispatch",
+            "--kind",
+            "investigation",
+            "--request-id",
+            "native-investigate",
+            "--transport",
+            "native",
+            "--engine",
+            "claude",
+            "--model",
+            "claude-sonnet-5",
+            "--effort",
+            "high",
+        )
+        self.assertEqual(code, 0, first)
+        first = self.native_finish(first, "event-investigate", None)
+        self.reviewed(first)
+        self.new_spec()
+        with mock.patch.object(COORDINATOR.NATIVE, "start") as start:
+            code, error = self.follow()
+            self.assertNotEqual(code, 0)
+            self.assertIn("read-only", str(error))
+            start.assert_not_called()
 
     def test_native_continue_reattaches_same_handle_and_audits_new_scope(self):
         code, first = self.call(

@@ -187,7 +187,11 @@ ork hall --help                 (manage swarm rooms, members, leads, roles, and 
 ork next [step|status|settle|loop] [--room <id>] [--approve <slug>] [--dry-run] [--json]
 ork foundry [status|run|groom] [--dry-run] [--json]
 ork smelter [status|run] [--dry-run] [--json]
-ork side [run|status] [--prompt <text>] [--issue <n>] [--dry-run] [--json]
+ork side [run|status] [--prompt <text>] [--dry-run] [--json]
+ork advisor --help             (ask a specialist or return to the lead)
+ork evidence --help            (compare exact models and local outcomes)
+ork evaluate --help            (compare saved benchmark results offline)
+ork work-store --help          (inspect or migrate the interactive board)
 ork chief [status|bind|send|spawn|desk|view] [--json]   (machine-wide Chief desk; ork chief --help)
 ork account [add|list|tag|remove|sync] [--json]   (universal accounts and profile federation; ork account --help)
 ork cleanup [status|run] [--dry-run] [--json]
@@ -211,7 +215,7 @@ ork name [--model <model>] [--effort <level>] [--harness <harness>] [--short]
 ork api routes|call|usage [--help]   (explicit direct APIs and usage reports)
 ork routes [--archetype <name>] [--json] [--width 120]
 ork balance set <openai|gemini> <currency> <amount>
-ork quota [--details|--line [--width N]|--json [--openai-since ISO] [--gemini-since ISO]] [--refresh]
+ork quota [--details|--line [--width N]|--json [--no-spending|--spending-only] [--openai-since ISO] [--gemini-since ISO]] [--refresh]
 ork telemetry [--runs-dir <directory>] [--json] [--width 120]
 ```
 

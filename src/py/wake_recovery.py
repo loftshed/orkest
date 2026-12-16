@@ -139,6 +139,7 @@ def reconcile_one(
         created = parse(intent.get("createdAt")) or moment
         if moment - created > MAX_AGE or intent.get("attempts", 0) >= MAX_ATTEMPTS:
             intent.update(state="recovery-needed", recoveryNeededAt=mailbox.stamp(moment))
+            intent.pop("waiting", None)
             mailbox.write(path, intent)
             return {"session": session, "outcome": "recovery-needed"}
         if state == "submitted":
@@ -155,10 +156,15 @@ def reconcile_one(
                 return None
         ready, reason = eligible(peer, base=base)
         if not ready:
-            # Not an attempt: check again later without spending the attempt budget.
-            intent.update(state="pending", nextAt=later(moment, BACKOFF[0]), lastReason=reason)
-            mailbox.write(path, intent)
+            # Not an attempt: check again later without spending the attempt budget. The waiting
+            # marker makes an unchanged wait a read-only check instead of a durable write.
+            unchanged = state == "pending" and intent.get("waiting") == reason
+            if not unchanged:
+                intent.update(state="pending", nextAt=later(moment, BACKOFF[0]), lastReason=reason, waiting=reason)
+            if messages_changed or not unchanged:
+                mailbox.write(path, intent)
             return {"session": session, "outcome": "waiting", "reason": reason}
+        intent.pop("waiting", None)
         lift_unconfirmed_markers(base, session, messages, moment)
         result = wake(peer, messages[-1], base=base, retry=True)
         attempts = int(intent.get("attempts", 0)) + 1
@@ -209,6 +215,7 @@ def reopen(base: Path, sessions: list[str] | None = None) -> list[str]:
             ):
                 continue
             intent.update(state="pending", attempts=0, createdAt=mailbox.stamp(moment), nextAt=mailbox.stamp(moment))
+            intent.pop("waiting", None)
             intent.pop("recoveryNeededAt", None)
             mailbox.write(path, intent)
             reopened.append(intent["session"])
