@@ -1405,6 +1405,8 @@ def validated_run_options(
     float,
 ]:
     variant = args.variant
+    if getattr(args, "expect_task_changes", False) and not (args.expect_changes and args.resume_result):
+        raise RunnerError("--expect-task-changes requires --expect-changes and --resume-result", 4)
     if args.continue_last or (args.session and not args.resume_result):
         raise RunnerError(
             "resuming requires an exact --session and its --resume-result. Without an audited result, inspect the workspace and start a fresh run",
@@ -1512,8 +1514,6 @@ def validated_run_options(
         if args.auto_correct and not args.verify_command:
             raise RunnerError("--auto-correct requires a --verify-command gate to correct against", 4)
     normalize_repo_paths(getattr(args, "protect_path", []), option="--protect-path")
-    if getattr(args, "expect_task_changes", False) and not (args.expect_changes and args.resume_result):
-        raise RunnerError("--expect-task-changes requires --expect-changes and --resume-result", 4)
     timeout_seconds = parse_duration(args.timeout)
     deadline_remaining(args.deadline)
     verify_timeout_seconds = parse_duration(

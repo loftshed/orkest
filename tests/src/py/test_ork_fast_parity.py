@@ -1575,6 +1575,14 @@ class TestHerdrStatusParity(unittest.TestCase):
         self.herdr.parent.mkdir()
         self.herdr.write_text(FAKE_HERDR)
         self.herdr.chmod(0o755)
+        # Keep first-execution inspection of the fresh fixture out of the 100 ms CLI budget.
+        if sys.platform == "darwin":
+            subprocess.run(
+                [str(self.herdr), "pane", "current", "--pane", "w1:p1"],
+                env={"PATH": "/usr/bin:/bin", "FAKE_HERDR_PANE": os.devnull},
+                timeout=5,
+                check=True,
+            )
         self.pane_file = self.root / "pane.json"
         self.base = self.base_for(self.home)
         for sub in ("peers", "progress", "rooms"):
@@ -1943,8 +1951,10 @@ class TestHerdrStatusParity(unittest.TestCase):
         self.peer(pidBirth="unused")
         marker = self.root / "probe-pid"
         ps = self.herdr.parent / "ps"
-        ps.write_text('#!/bin/sh\necho $$ > "$PROBE_PID"\nexec sleep 20\n')
+        ps.write_text('#!/bin/sh\n[ "$1" = "--warmup" ] && exit 0\necho $$ > "$PROBE_PID"\nexec sleep 20\n')
         ps.chmod(0o755)
+        if sys.platform == "darwin":
+            subprocess.run([str(ps), "--warmup"], timeout=5, check=True)
         env = self.make_env(self.home, PATH=f"{ps.parent}:{os.environ['PATH']}", PROBE_PID=str(marker))
         started = time.monotonic()
         rust = self.run_rust(env=env)
