@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.0
+
+- feat(herdr): improve agent monitoring, cache quotas and review detached sessions (#307)
+
 ## 0.107.0
 
 - feat(herdr): add a pinned partial-height Usage drawer and linked agent tasks (#306)
