@@ -5,16 +5,17 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import {
+  exportWorkStore,
   migrateWorkStore,
   rollbackWorkStore,
   workStoreBridge,
   workStoreStatus,
 } from "../lib/work-store.mjs";
 
-const PUBLIC = new Set(["migrate", "status", "rollback", "help"]);
+const PUBLIC = new Set(["migrate", "status", "export", "rollback", "help"]);
 const INTERNAL = new Set(["apply", "get", "list", "snapshot_item", "states"]);
 const HELP =
-  "Usage: work-store.mjs status --base ROOT | migrate --base ROOT --quiesced | rollback --base ROOT --quiesced | help\n";
+  "Usage: work-store.mjs status --base ROOT | export --base ROOT --output NEW_FILE | migrate --base ROOT --quiesced | rollback --base ROOT --quiesced | help\n";
 
 function parseInput(input) {
   const raw = input ?? readFileSync(0, "utf8");
@@ -35,6 +36,7 @@ function parsePublic(argv) {
     allowPositionals: true,
     options: {
       base: { type: "string" },
+      output: { type: "string" },
       quiesced: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -45,7 +47,10 @@ function parsePublic(argv) {
   if (positionals.length !== 1) throw new Error(HELP.trim());
   if (!values.base) throw new Error("--base is required");
   const command = positionals[0];
-  return { command, base: values.base, quiesced: values.quiesced === true };
+  if (command === "export" && !values.output) throw new Error("export requires --output NEW_FILE");
+  if (command !== "export" && values.output !== undefined)
+    throw new Error("--output requires export");
+  return { command, output: values.output, base: values.base, quiesced: values.quiesced === true };
 }
 
 function parseBridge(argv) {
@@ -80,6 +85,8 @@ export async function workStoreCommand(
   let result;
   if (parsed.command === "status") {
     result = workStoreStatus(parsed.base);
+  } else if (parsed.command === "export") {
+    result = exportWorkStore(parsed.base, parsed.output);
   } else {
     if (!parsed.quiesced)
       throw new Error(

@@ -333,23 +333,26 @@ def summarize_runs(
     *,
     now: float | str | dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Group result receipts by task archetype, engine, model, and effort."""
+    """Group receipts by archetype, engine, model, effective effort and profile."""
     now_ts = _parse_timestamp(now) if now is not None else None
     if now_ts is None:
         now_ts = time.time()
     results, skipped = _read_results(Path(runs_dir))
-    groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    groups: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = {}
     for result in results:
+        engine = _label(_field(result, "engine"))
+        variant = _field(result, "variant") if engine == "opencode" else None
         key = (
             _task_archetype(result),
-            _label(_field(result, "engine")),
+            engine,
             _label(_field(result, "model")),
-            _label(_field(result, "effort")),
+            _label(variant or _field(result, "effort")),
+            result["profile_scope"] if isinstance(result.get("profile_scope"), str) else "",
         )
         groups.setdefault(key, []).append(result)
 
     rows = []
-    for (archetype, engine, model, effort), values in sorted(groups.items()):
+    for (archetype, engine, model, effort, scope), values in sorted(groups.items()):
         run_count = len(values)
         quality_values = [value for value in values if _is_quality_run(value)]
         quality_run_count = len(quality_values)
@@ -406,6 +409,7 @@ def summarize_runs(
                 "task_categories": task_categories,
                 "engine": engine,
                 "model": model,
+                **({"profile_scope": scope} if scope else {}),
                 "effort": effort,
                 "runs": run_count,
                 "quality_runs": quality_run_count,
@@ -475,6 +479,7 @@ def rank_candidates_by_telemetry(
             if isinstance(row, dict)
             and row.get("task_archetype") == task_archetype
             and row.get("engine") == candidate.get("engine")
+            and (not candidate.get("profile_scope") or row.get("profile_scope") == candidate["profile_scope"])
             and (
                 row.get("model") in candidate_models
                 or bool(candidate_models.intersection(row.get("requested_models", [])))

@@ -10,7 +10,7 @@
  * - Tier 1: Smelter Convergence (merge verified worktrees before starting new work)
  * - Tier 2: Bounded Self-Repair (warm resume first, fresh fallback on crash) & Spare-Pool Foundry Dispatch
  */
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -23,26 +23,29 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { parseArgs, promisify } from "node:util";
+import { parseArgs } from "node:util";
 
 import {
   collectActiveWorktreeAllowPaths,
   countCommitsAhead,
   createFoundryAttempt,
-  DEFAULT_ROUTES,
+  defaultExecAgent,
+  defaultExecVerify,
   enforceScopedVerifyCommand,
   foundryLauncherAlive,
   foundryRun,
+  foundryRunIdentity,
   hasWorktreeDirtyChanges,
   loadFactoryPolicy,
   loadFoundryState,
-  parseRunnerOutput,
+  matchesTaskSpec,
   planBatch,
+  readRunnerReceipt,
   resolveFoundryStatePath,
   resolveTaskSpecPath,
   resolveWorktreeGitDir,
   resolveWorktreeHeadSha,
+  routeCandidatesForRole,
   runFoundryWorker,
   updateFoundryAttempt,
   verifyBuilderWorktree,
@@ -71,9 +74,6 @@ import {
   verifyRoomIntegrationRecord,
 } from "./smelter.mjs";
 import { acquireWorkspaceLease, assertWorkspaceLease } from "./workspace-lease.mjs";
-
-const executeAsync = promisify(execFile);
-const scriptsDir = fileURLToPath(new URL("../../src/py/", import.meta.url));
 
 export const NEXT_SCHEMA = "ork.next.v1";
 export const NEXT_LEDGER_SCHEMA = "ork.next.ledger.v1";
@@ -336,45 +336,51 @@ export function discoverManagedWorktrees(
   return managed;
 }
 
-function selectAlternateRepairRoute(worktree, foundryState) {
-  const currentEngine = foundryState?.lastRun?.engine || worktree.engine || "codex";
-  const archetype = worktree.archetype || "debug-invariants";
-  const routeDef = DEFAULT_ROUTES[archetype] || DEFAULT_ROUTES["debug-invariants"] || {};
-  const alternates = Array.isArray(routeDef.alternates) ? routeDef.alternates : [];
-  const crossVendor = alternates.find((alt) => alt.engine && alt.engine !== currentEngine);
-  if (crossVendor) {
-    return {
-      effort: crossVendor.effort || crossVendor.variant || "high",
-      engine: crossVendor.engine,
-      model: crossVendor.model,
-    };
-  }
-  if (routeDef.engine && routeDef.engine !== currentEngine) {
-    return {
-      effort: routeDef.effort || routeDef.variant || "high",
-      engine: routeDef.engine,
-      model: routeDef.model,
-    };
-  }
-  const fallbackEngine = currentEngine === "codex" ? "claude" : "codex";
-  const fallbackModel = fallbackEngine === "claude" ? "claude:sonnet" : "gpt:sol";
+function blockedRepair(reason) {
+  return { mode: "blocked", reason };
+}
+
+function resumeRoute(worktree, lastRun) {
+  const { engine, sessionId, resultPath, accountId } = lastRun;
+  if (
+    [engine, sessionId, resultPath].some((v) => !(typeof v === "string" && v.trim())) ||
+    !path.isAbsolute(resultPath) ||
+    path.basename(resultPath) !== "result.json"
+  )
+    return blockedRepair("Missing engine, session or audited result for repair");
+  const saved = readRunnerReceipt(resultPath);
+  if (
+    saved?.schema !== "agent-executor.result.v2" ||
+    saved.engine !== engine ||
+    saved.session_id !== sessionId ||
+    !saved.repository ||
+    alignCanonicalPath(saved.repository) !== alignCanonicalPath(worktree.worktreePath) ||
+    typeof saved.model !== "string" ||
+    !saved.model.trim() ||
+    (lastRun.model && lastRun.model !== saved.model && lastRun.model !== saved.requested_model) ||
+    (lastRun.profileScope && lastRun.profileScope !== saved.profile_scope) ||
+    (lastRun.taskFingerprint && lastRun.taskFingerprint !== saved.task_fingerprint) ||
+    (accountId ?? null) !== (saved.account_id ?? null) ||
+    !saved.profile_scope ||
+    !saved.task_fingerprint
+  )
+    return blockedRepair(
+      "Repair receipt does not establish the previous session, checkout and model",
+    );
+  // Python validates scope, billing, profile, task, effort and verification before invoking the CLI.
   return {
-    effort: "high",
-    engine: fallbackEngine,
-    model: fallbackModel,
+    engine,
+    model: saved.model,
+    accountId,
+    effort: saved.effort?.bound,
+    variant: saved.variant,
   };
 }
 
 export function buildRepairDispatchSpec(worktree, foundryState = worktree?.foundryState) {
   const status = foundryState?.status || "verification_failed";
   const lastRun = foundryState?.lastRun || {};
-  const hasWarmSession =
-    HEALTHY_REPAIR_STATES.has(status) &&
-    typeof lastRun.sessionId === "string" &&
-    Boolean(lastRun.sessionId.trim()) &&
-    typeof lastRun.resultPath === "string" &&
-    Boolean(lastRun.resultPath.trim());
-
+  const hasWarmSession = HEALTHY_REPAIR_STATES.has(status);
   let failureContext;
   switch (status) {
     case "verification_failed": {
@@ -402,33 +408,46 @@ export function buildRepairDispatchSpec(worktree, foundryState = worktree?.found
   ].join("\n\n");
 
   const specPath = worktree.taskSpecPath || resolveTaskSpecPath(worktree.worktreePath);
+  // Recomputed under the workspace lease. The runner also checks the bytes it parses.
+  const digest = foundryState?.taskSpecSha256;
+  if ((!hasWarmSession || digest != null) && !matchesTaskSpec(specPath, digest))
+    return blockedRepair(
+      "Task specification changed or lacks an original digest. Review before retrying.",
+    );
+  const taskArgs = ["--task-spec", specPath, ...(digest ? ["--expected-task-sha256", digest] : [])];
   const scopedVerify = enforceScopedVerifyCommand(worktree.verifyCommand);
 
   if (hasWarmSession) {
-    const engine = lastRun.engine || worktree.engine || "codex";
-    const model = lastRun.model || "gpt:sol";
+    const route = resumeRoute(worktree, lastRun);
+    if (route.mode === "blocked") return route;
+    const { engine, model, accountId, effort, variant } = route;
     const args = [
       "--cwd",
       worktree.worktreePath,
-      "--task-spec",
-      specPath,
+      ...taskArgs,
       "--engine",
       engine,
       "--model",
       model,
+      ...(accountId ? ["--account", accountId] : []),
+      ...(variant ? ["--variant", variant] : []),
+      ...(!variant && effort ? ["--effort", effort] : []),
       "--session",
       lastRun.sessionId.trim(),
       "--resume-result",
       lastRun.resultPath.trim(),
       "--verify-command",
       scopedVerify,
-      "--prompt",
-      prompt,
+      "--repair-context",
+      prompt.slice(0, 16_384).replaceAll("\0", ""),
     ];
     return {
       args,
       engine,
       mode: "warm_resume",
+      variant,
+      effort,
+      accountId,
       model,
       prompt,
       resumeResultPath: lastRun.resultPath.trim(),
@@ -439,28 +458,50 @@ export function buildRepairDispatchSpec(worktree, foundryState = worktree?.found
     };
   }
 
-  const altRoute = selectAlternateRepairRoute(worktree, foundryState);
+  // A pinned account must never silently become another provider's default.
+
+  const currentEngine = lastRun.engine || worktree.engine;
+  const altRoute = lastRun.accountId
+    ? lastRun.engine &&
+      lastRun.model && {
+        engine: lastRun.engine,
+        model: lastRun.model,
+        account: lastRun.accountId,
+        tags: [],
+        effort: lastRun.effort,
+        variant: lastRun.variant,
+      }
+    : routeCandidatesForRole(worktree.archetype || "debug-invariants").find(
+        (candidate) => candidate.engine && candidate.model && candidate.engine !== currentEngine,
+      );
+  if (!altRoute || altRoute.tags.length > 0 || altRoute.claudeConfigDir)
+    return blockedRepair(
+      "No eligible alternate repair route without additional account constraints",
+    );
   const args = [
     "--cwd",
     worktree.worktreePath,
-    "--task-spec",
-    specPath,
-    ...(worktree.archetype ? ["--route", worktree.archetype] : []),
+    ...taskArgs,
+    ...(worktree.archetype ? ["--task-archetype", worktree.archetype] : []),
     "--engine",
     altRoute.engine,
+    ...(altRoute.account ? ["--account", altRoute.account] : []),
     "--model",
     altRoute.model,
-    ...(altRoute.effort ? ["--effort", altRoute.effort] : []),
+    ...(altRoute.variant ? ["--variant", altRoute.variant] : []),
+    ...(!altRoute.variant && altRoute.effort ? ["--effort", altRoute.effort] : []),
     "--verify-command",
     scopedVerify,
-    "--prompt",
-    prompt,
+    "--repair-context",
+    prompt.slice(0, 16_384).replaceAll("\0", ""),
   ];
   return {
     args,
     effort: altRoute.effort,
+    variant: altRoute.variant,
     engine: altRoute.engine,
     mode: "fresh_reset",
+    accountId: altRoute.account,
     model: altRoute.model,
     prompt,
     resumeResultPath: null,
@@ -838,6 +879,18 @@ export async function evaluateNextCandidates({
     if (!REPAIRABLE_STATES.has(status) || attemptCount >= maxAttempts) continue;
 
     const repairSpec = buildRepairDispatchSpec(wt, wt.foundryState);
+    if (repairSpec.mode === "blocked") {
+      tier3.push({
+        id: `tier3:repair_blocked:${wt.slug}`,
+        kind: "repair_blocked",
+        reason: repairSpec.reason,
+        summary: `${wt.slug}: ${repairSpec.reason}`,
+        target: wt.slug,
+        tier: 3,
+        worktree: wt,
+      });
+      continue;
+    }
     tier2.push({
       attemptNumber: attemptCount + 1,
       id: `tier2:repair_worktree:${wt.slug}`,
@@ -939,48 +992,6 @@ export async function evaluateNextCandidates({
   };
 }
 
-async function defaultExecVerify(command, { cwd = process.cwd() } = {}) {
-  try {
-    const { stderr = "", stdout = "" } = await executeAsync("/bin/sh", ["-c", command], {
-      cwd,
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 300_000,
-    });
-    return {
-      exitCode: 0,
-      ok: true,
-      output: `${stdout}${stderr ? `\n${stderr}` : ""}`.trim(),
-    };
-  } catch (error) {
-    return {
-      exitCode: typeof error?.code === "number" ? error.code : 1,
-      ok: false,
-      output: `${error?.stdout || ""}\n${error?.stderr || ""}\n${error?.message || ""}`.trim(),
-    };
-  }
-}
-
-async function defaultExecAgent(
-  args,
-  {
-    cwd = process.cwd(),
-    env = process.env,
-    runnerScriptPath = path.join(scriptsDir, "run_agent.py"),
-  } = {},
-) {
-  try {
-    const { stdout } = await executeAsync("python3", [runnerScriptPath, ...args], {
-      cwd,
-      env,
-      maxBuffer: 32 * 1024 * 1024,
-    });
-    return parseRunnerOutput(stdout);
-  } catch (error) {
-    if (typeof error.code !== "number" || error.signal || error.killed) throw error;
-    return parseRunnerOutput(error.stdout, { exitCode: error.code });
-  }
-}
-
 export function sendHerdrApprovalNotification(
   title,
   body,
@@ -1062,6 +1073,10 @@ async function executeTier0Action(action, options = {}) {
             ? "Launch uncertainty resolved by human approval"
             : "Launcher exited without a usable result",
         }),
+        ...(!isApproving &&
+          state.attempt?.route && {
+            lastRun: foundryRunIdentity(null, state.attempt.route, "uncertain"),
+          }),
         ...(isApproving && {
           approval: {
             candidateCommit: wt.head,
@@ -1135,6 +1150,14 @@ async function claimPrimaryAction(action, options) {
       if (!REPAIRABLE_STATES.has(state.status) || state.attemptCount >= state.maxAttempts)
         return { status: "stale" };
       const repairSpec = buildRepairDispatchSpec(wt, state);
+      if (
+        repairSpec.mode === "blocked" ||
+        JSON.stringify(action.repairSpec?.args) !== JSON.stringify(repairSpec.args) ||
+        action.worktree.foundryState.attempt?.id !== state.attempt?.id ||
+        action.worktree.foundryState.attemptCount !== state.attemptCount ||
+        action.worktree.head !== wt.head
+      )
+        return { status: "stale" };
       const launchingState = writeFoundryState(wt.worktreePath, {
         ...createFoundryAttempt(state, { intent: "repair", route: repairSpec }),
         status: "launching",
@@ -1637,21 +1660,7 @@ async function executePrimaryAction(
           repairedAt: new Date().toISOString(),
           status: finalStatus,
         },
-        lastRun: {
-          engine: repairSpec.engine,
-          model: repairSpec.model,
-          resultPath:
-            agentResult?.result_path ??
-            agentResult?.resultPath ??
-            wt.foundryState?.lastRun?.resultPath ??
-            null,
-          sessionId:
-            agentResult?.session_id ??
-            agentResult?.sessionId ??
-            wt.foundryState?.lastRun?.sessionId ??
-            null,
-          status: rawAgentStatus,
-        },
+        lastRun: foundryRunIdentity(agentResult, repairSpec, rawAgentStatus),
         maxAttempts,
         ...(finalStatus === "needs_human" && {
           reason: `Exhausted ${nextAttempt}/${maxAttempts} attempts (repair failed)`,

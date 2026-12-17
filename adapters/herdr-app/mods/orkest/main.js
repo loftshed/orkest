@@ -91,8 +91,12 @@ function isSplitUsageArgs(args) {
   );
 }
 
+const STATUS_READ = ["chief", "status", "--no-quota", "--json"];
+
 function isCoalescibleRead(args) {
-  return Array.isArray(args) && args[0] === "quota" && args.includes("--json");
+  return (
+    args === STATUS_READ || (Array.isArray(args) && args[0] === "quota" && args.includes("--json"))
+  );
 }
 
 function flagRejected(result) {
@@ -394,13 +398,7 @@ export default class OrkestMod extends View {
 
   async runOrkJson(args, timeout = 7000) {
     const result = await this.execOrk(args, timeout);
-    if (isSplitUsageArgs(args)) {
-      const checks = (this.splitFlagChecks ||= new Map());
-      const key = JSON.stringify(args);
-      checks.delete(key);
-      checks.set(key, flagRejected(result));
-      while (checks.size > MAX_SPLIT_CHECKS) checks.delete(checks.keys().next().value);
-    }
+    if (isSplitUsageArgs(args)) this.recordSplitCheck(args, flagRejected(result));
     if (result?.code !== 0) return null;
     return parseJsonSafe(result?.stdout);
   }
@@ -408,7 +406,7 @@ export default class OrkestMod extends View {
   async readPaneCache() {
     this.cacheChecked = Date.now();
     try {
-      const data = await this.runCoalescedUsage(["quota", "--json", "--pane-cache"], 7000);
+      const data = await this.runCoalescedRead(["quota", "--json", "--pane-cache"], 7000);
       if (!Array.isArray(data?.accounts) || !data.sessions) throw new Error("Cache unavailable");
       this.paneCache = data;
       if (!this.quotaUpdatedAt && Array.isArray(data.sections)) {
@@ -491,34 +489,48 @@ export default class OrkestMod extends View {
     return "";
   }
 
-  // Identical quota reads share one CLI process within compatible desktop
+  // Overlapping status and quota reads share one CLI process within compatible desktop
   // views (same runtime, binary and account context). Forced reads have
   // different args and therefore stay distinct from ordinary refreshes.
-  runCoalescedUsage(args, timeout) {
+  runCoalescedRead(args, timeout) {
     if (!isCoalescibleRead(args)) return this.runOrkJson(args, timeout);
     const key = JSON.stringify([
       this.orkBin || "",
-      this.usageRuntimeKey(),
+      args === STATUS_READ ? this.mailboxRoot : this.usageRuntimeKey(),
       home(),
       appHome(),
       args,
     ]);
     const existing = readFlights.get(key);
-    if (existing) return existing;
-    let promise;
-    promise = (async () => {
+    if (existing) {
+      if (isSplitUsageArgs(args)) existing.views.add(this);
+      return existing.promise;
+    }
+    const flight = { views: new Set() };
+    flight.promise = (async () => {
       try {
-        return await this.runOrkJson(args, timeout);
+        const data = await this.runOrkJson(args, timeout);
+        // A legacy CLI flag rejection applies to every compatible waiter.
+        for (const view of flight.views) view.recordSplitCheck(args, this.splitFlagsRejected(args));
+        return data;
       } finally {
-        if (readFlights.get(key) === promise) readFlights.delete(key);
+        if (readFlights.get(key) === flight) readFlights.delete(key);
       }
     })();
-    readFlights.set(key, promise);
-    return promise;
+    readFlights.set(key, flight);
+    return flight.promise;
   }
 
   // An older CLI rejects the split flags. Only lock compatibility to that
   // runtime when its response proves the flags were unknown.
+  recordSplitCheck(args, rejected) {
+    const checks = (this.splitFlagChecks ||= new Map());
+    const key = JSON.stringify(args);
+    checks.delete(key);
+    checks.set(key, rejected);
+    while (checks.size > MAX_SPLIT_CHECKS) checks.delete(checks.keys().next().value);
+  }
+
   splitFlagsRejected(args) {
     if (!isSplitUsageArgs(args)) return false;
     const checks = this.splitFlagChecks;
@@ -601,6 +613,7 @@ export default class OrkestMod extends View {
 
   markQuotaFailure() {
     this.quotaFailed = true;
+    if (this.paneCache) this.paneCache = { ...this.paneCache, readFailed: true };
     this.quotaRetryAt = Date.now() + QUOTA_TTL_MS;
   }
 
@@ -625,11 +638,11 @@ export default class OrkestMod extends View {
         let usedLegacy = legacy;
         let sinceKey = this.walletSinceKey();
         if (legacy) {
-          data = await this.runCoalescedUsage(this.legacyUsageArgs(force), QUOTA_TIMEOUT_MS);
+          data = await this.runCoalescedRead(this.legacyUsageArgs(force), QUOTA_TIMEOUT_MS);
         } else {
           splitArgs = ["quota", "--json", "--no-spending"];
           if (force) splitArgs.push("--refresh");
-          data = await this.runCoalescedUsage(splitArgs, QUOTA_TIMEOUT_MS);
+          data = await this.runCoalescedRead(splitArgs, QUOTA_TIMEOUT_MS);
           if (this.isDisposed) return;
           if (isQuotaSnapshot(data) && Array.isArray(data.apiSpending)) {
             usedLegacy = true;
@@ -638,7 +651,7 @@ export default class OrkestMod extends View {
             this.setUsageRuntimeLegacy(false);
           } else if (!this.usageRuntimeSplit() && this.splitFlagsRejected(splitArgs)) {
             sinceKey = this.walletSinceKey();
-            data = await this.runCoalescedUsage(this.legacyUsageArgs(force), QUOTA_TIMEOUT_MS);
+            data = await this.runCoalescedRead(this.legacyUsageArgs(force), QUOTA_TIMEOUT_MS);
             if (this.isDisposed) return;
             if (isQuotaSnapshot(data)) {
               usedLegacy = true;
@@ -684,7 +697,7 @@ export default class OrkestMod extends View {
       try {
         const args = ["quota", "--json", "--spending-only", ...this.walletSinceArgs()];
         if (force) args.push("--refresh");
-        let data = await this.runCoalescedUsage(args, SPENDING_TIMEOUT_MS);
+        let data = await this.runCoalescedRead(args, SPENDING_TIMEOUT_MS);
         if (this.isDisposed) return;
         if (
           !isSpendingResponse(data) &&
@@ -692,7 +705,7 @@ export default class OrkestMod extends View {
           this.splitFlagsRejected(args)
         ) {
           sinceKey = this.walletSinceKey();
-          const legacyData = await this.runCoalescedUsage(
+          const legacyData = await this.runCoalescedRead(
             this.legacyUsageArgs(force),
             SPENDING_TIMEOUT_MS,
           );
@@ -770,7 +783,7 @@ export default class OrkestMod extends View {
         cx.notify();
       }
       if (this.isDisposed) return;
-      const chiefData = await this.runOrkJson(["chief", "status", "--no-quota", "--json"]);
+      const chiefData = await this.runCoalescedRead(STATUS_READ, 7000);
       this.chiefFailed = !chiefData || typeof chiefData !== "object";
       if (!this.chiefFailed) {
         this.chiefStatus = chiefData;
@@ -2687,7 +2700,9 @@ export default class OrkestMod extends View {
     const age = formatRelativeAge(acc.fetchedAt) || "Age unknown";
     const status = acc.stale?.split(" · ", 1)[0] || (acc.unavailable ? "Unavailable" : "");
     const other = acc.otherWindows || [];
-    const isStandard = acc.fiveHour != null || acc.weekly != null || other.length === 0;
+    const hasFive = acc.fiveHour != null || acc.fiveResetAt != null || Boolean(acc.fiveReset);
+    const hasWeek = acc.weekly != null || acc.weekResetAt != null || Boolean(acc.weekReset);
+    const isStandard = hasFive || hasWeek;
     return v_flex()
       .w_full()
       .flex_none()
@@ -2720,14 +2735,25 @@ export default class OrkestMod extends View {
       .when(Boolean(status && status !== "Stale"), (el) =>
         el.child(div().text_size(TYPE.meta).font_semibold().text_color(t.accent).child(status)),
       )
+      .when(!isStandard && other.length === 0 && !acc.unavailable, (el) =>
+        el.child(div().text_size(TYPE.meta).text_color(t.muted).child("No data")),
+      )
       .when(isStandard && !acc.unavailable, (el) =>
         el.child(
           h_flex()
             .w_full()
             .items_start()
             .gap(8)
-            .child(this.renderQuotaCell("5h", acc.fiveHour, acc.fiveReset, acc.fiveResetAt, acc, t))
-            .child(this.renderQuotaCell("7d", acc.weekly, acc.weekReset, acc.weekResetAt, acc, t)),
+            .when(hasFive, (line) =>
+              line.child(
+                this.renderQuotaCell("5h", acc.fiveHour, acc.fiveReset, acc.fiveResetAt, acc, t),
+              ),
+            )
+            .when(hasWeek, (line) =>
+              line.child(
+                this.renderQuotaCell("7d", acc.weekly, acc.weekReset, acc.weekResetAt, acc, t),
+              ),
+            ),
         ),
       )
       .children(

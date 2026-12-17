@@ -395,6 +395,70 @@ describe("ork evidence routeEvidenceCommand", () => {
     expect(preferred.data.metric.key).toBe("terminal_bench_4_1");
   });
 
+  it("accounts for failed retries once per accepted task without treating a shared spec as an ID", async () => {
+    const root = makeTempDir();
+    const priors = path.join(root, "priors.json");
+    const runs = path.join(root, "runs");
+    writeJson(priors, priorsFixture());
+    const add = (id, fields) =>
+      writeJson(path.join(runs, id, "result.json"), {
+        task_id: "a",
+        task_fingerprint: "a".repeat(64),
+        model: "old-alpha",
+        engine: "codex",
+        status: "completed",
+        ...fields,
+      });
+    const read = async () =>
+      (
+        await routeEvidenceCommand(["--priors", priors, "--runs-dir", runs, "--json"], {
+          stdout: null,
+        })
+      ).data.local_evidence;
+    add("one", { status: "failed", cost_usd: 1 });
+    add("two", { model: "new-beta", accepted: true, cost_usd: 2 });
+    add("three", { accepted: true, cost_usd: 0 });
+    expect(await read()).toMatchObject({
+      accepted_tasks: 1,
+      matched_specifications: 1,
+      cost_per_accepted_task_usd: 3,
+      task_cost_kind: "recorded",
+    });
+    add("four", { id: "run-4", task_id: null, accepted: true, cost_usd: 1 });
+    expect(await read()).toMatchObject({
+      accepted_tasks: 1,
+      unknown_task_id_runs: 1,
+      cost_per_accepted_task_usd: null,
+    });
+    add("four", { task_id: "b", estimated_cost_usd: 1 });
+    expect((await read()).cost_per_accepted_task_usd).toBeNull();
+    add("four", { task_id: null, accepted: true, cost_usd: 1 });
+    expect(await read()).toMatchObject({ accepted_tasks: 1, cost_per_accepted_task_usd: null });
+    add("four", { task_id: "b" });
+    expect((await read()).cost_per_accepted_task_usd).toBeNull();
+    for (const id of ["one", "two", "three", "four"])
+      add(id, {
+        repository: id === "four" ? "/project-b" : "/project-a",
+        accepted: true,
+        cost_usd: 1,
+      });
+    const scoped = await read();
+    expect(scoped).toMatchObject({ accepted_tasks: 2, cost_per_accepted_task_usd: 2 });
+    expect(JSON.stringify(scoped)).not.toContain("/project-");
+    add("one", {
+      engine: "opencode",
+      variant: "max",
+      effort: { bound: null },
+      task_id: 42,
+      cost_usd: 1,
+    });
+    const mixed = await read();
+    expect(mixed.route_coverage).toContainEqual(
+      expect.objectContaining({ engine: "opencode", effort: "max", task_ids: ["42"] }),
+    );
+    expect(mixed.cost_per_accepted_task_usd).toBeNull();
+  });
+
   it("prefers resolved_model over requested alias and never scores an alias", async () => {
     const root = makeTempDir();
     const priorsPath = path.join(root, "priors.json");

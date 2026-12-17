@@ -5,11 +5,13 @@ import {
   constants as fsConstants,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -487,8 +489,17 @@ function appendEvent(db, item, action, at = item.updatedAt) {
     VALUES (${item.id}, ${item.revision}, ${action}, ${at}, ${JSON.stringify(item)})`;
 }
 
-function readItems(db) {
-  const rows = db.tagStore.all`SELECT data FROM work_items ORDER BY ordinal ASC`;
+function readItems(db, owners) {
+  if (
+    owners !== undefined &&
+    (!Array.isArray(owners) || owners.some((id) => typeof id !== "string"))
+  )
+    throw new Error("workboard owner filter is invalid");
+  const rows =
+    owners === undefined
+      ? db.tagStore.all`SELECT data FROM work_items ORDER BY ordinal ASC`
+      : db.tagStore
+          .all`SELECT data FROM work_items WHERE owner_session IN (SELECT value FROM json_each(${JSON.stringify(owners)})) ORDER BY ordinal ASC`;
   return validateItems(rows.map((row) => parseItemData(row.data)));
 }
 
@@ -749,21 +760,74 @@ export function migrateWorkStore(base, { quiesced = false } = {}) {
   return withWorkLock(paths, () => migrateLocked(paths));
 }
 
+function legacyItems(paths) {
+  if (!lstatOrNull(paths.board)) return [];
+  const read = readStableRegularFile(paths.board, WORK_STORE_BYTES + 1);
+  if (!read) throw new Error("workboard is unreadable; inspect storage before retrying");
+  return parseBoard(read.bytes).items;
+}
+
+function capacity(items) {
+  const snapshotBytes = Buffer.byteLength(JSON.stringify({ schema: WORK_SCHEMA, items }));
+  return {
+    items: items.length,
+    remainingSlots: WORK_STORE_MAX_ITEMS - items.length,
+    snapshotBytes,
+    capacityWarning:
+      items.length >= WORK_STORE_MAX_ITEMS * 0.9 || snapshotBytes >= WORK_STORE_BYTES * 0.9,
+  };
+}
+
+// Export a complete logical snapshot, never the live SQLite files or event stream.
+export function exportWorkStore(base, output) {
+  const paths = workPaths(base);
+  const inspected = inspectState(paths);
+  let items;
+  if (inspected.state === "active") {
+    using db = openActiveStore(paths);
+    verifyBackup(paths, db);
+    items = readItems(db);
+  } else if (inspected.state === "legacy" && lstatOrNull(paths.board)) {
+    items = legacyItems(paths);
+  } else if (inspected.state === "legacy") {
+    throw new Error("No workboard to export");
+  } else throw stateError(inspected);
+  if (inspectState(paths).state !== inspected.state)
+    throw new Error("Workboard changed storage during export");
+  const target = path.join(realpathSync(path.dirname(output)), path.basename(output));
+  const root = realpathSync(paths.root);
+  if (target === root || target.startsWith(root + path.sep))
+    throw new Error("Export outside the mailbox root");
+  const data = bytes(JSON.stringify({ schema: WORK_SCHEMA, items }));
+  parseBoard(data);
+  // An exclusive hard link publishes only verified bytes and cannot replace a concurrent export.
+  const staging = path.join(path.dirname(target), `.work-export-${randomUUID()}.tmp`);
+  const fd = openSync(staging, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, data);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    const copy = readStableRegularFile(staging);
+    if (!copy || !copy.bytes.equals(data)) throw new Error("Snapshot verification failed");
+    linkSync(staging, target);
+  } finally {
+    unlinkSync(staging);
+  }
+  fsyncDirectory(path.dirname(target));
+  return { output: target, items: items.length, sha256: digest(data) };
+}
+
 export function workStoreStatus(base) {
   const paths = workPaths(base);
   const inspected = inspectState(paths);
   if (inspected.state === "legacy") {
-    const boardInfo = lstatOrNull(paths.board);
-    let items = 0;
-    if (boardInfo) {
-      const read = readStableRegularFile(paths.board, WORK_STORE_BYTES + 1);
-      if (!read) throw new Error("workboard is unreadable; inspect storage before retrying");
-      items = parseBoard(read.bytes).items.length;
-    }
     return {
       active: false,
       state: "legacy",
-      items,
+      ...capacity(legacyItems(paths)),
       events: 0,
       database: paths.database,
       backup: null,
@@ -783,12 +847,59 @@ export function workStoreStatus(base) {
   return {
     active: true,
     state: "active",
-    items: items.length,
+    ...capacity(items),
     events: db.tagStore.get`SELECT COUNT(*) AS n FROM work_events`.n,
     schemaVersion: WORK_STORE_SCHEMA_VERSION,
     database: paths.database,
     backup: paths.backup,
   };
+}
+
+function validateUpdate(current, change, item) {
+  const before = parseItemData(current.data);
+  // A heartbeat can renew a lease without changing the domain revision. Compare
+  // the full previous record under the write transaction to fence stale writers.
+  if (
+    current.revision !== change.expectedRevision ||
+    !isDeepStrictEqual(before, change.expectedData) ||
+    current.state === "accepted"
+  )
+    throw new Error(
+      `work revision conflict: current revision ${current.revision}, state ${current.state}; read the item again`,
+    );
+  if (change.action !== "renew") {
+    if (item.revision !== current.revision + 1 || change.event === false)
+      throw new Error(
+        "work revision conflict: updates must advance the revision and record an event",
+      );
+    return;
+  }
+  // Both hook implementations can rebind the owner to a /clear successor.
+  // Only that operation may change owner metadata and must record the transfer.
+  const isRebind = before.owner?.session !== item.owner?.session;
+  const expected = {
+    ...before,
+    leaseExpiresAt: item.leaseExpiresAt,
+    leaseTtlSeconds: item.leaseTtlSeconds,
+    ...(isRebind && {
+      owner: item.owner,
+      revision: current.revision + 1,
+      updatedAt: item.updatedAt,
+    }),
+  };
+  if (
+    !["claimed", "blocked"].includes(before.state) ||
+    !before.owner?.session ||
+    !item.owner?.session ||
+    change.event !== isRebind ||
+    !Number.isSafeInteger(item.leaseTtlSeconds) ||
+    item.leaseTtlSeconds < 60 ||
+    item.leaseTtlSeconds > 7200 ||
+    typeof item.leaseExpiresAt !== "string" ||
+    !Number.isFinite(Date.parse(item.leaseExpiresAt)) ||
+    !isDeepStrictEqual(item, expected)
+  )
+    throw new Error("workboard renewal may only change a live claim lease or rebind its owner");
 }
 
 function applyChanges(db, request) {
@@ -819,21 +930,7 @@ function applyChanges(db, request) {
         const current = db.tagStore.get`
           SELECT revision, state, data FROM work_items WHERE id = ${item.id}`;
         if (!current) throw new Error("work item not found in this project");
-        if (change.expectedRevision !== undefined && current.revision !== change.expectedRevision)
-          throw new Error(
-            `work revision conflict: current revision ${current.revision}, state ${current.state}; read the item again`,
-          );
-        if (
-          change.expectedData !== undefined &&
-          !isDeepStrictEqual(parseItemData(current.data), change.expectedData)
-        )
-          throw new Error(
-            `work revision conflict: current revision ${current.revision}, state ${current.state}; read the item again`,
-          );
-        if (item.revision !== current.revision && item.revision !== current.revision + 1)
-          throw new Error(
-            `work revision conflict: current revision ${current.revision}, state ${current.state}; read the item again`,
-          );
+        validateUpdate(current, change, item);
         const row = itemColumns(item);
         const updated = db.tagStore.run`
           UPDATE work_items SET
@@ -901,7 +998,7 @@ export function workStoreBridge(base, operation, request = {}) {
     }
     if (operation === "list") {
       using db = openActiveStore(paths);
-      return readItems(db);
+      return readItems(db, request?.owners);
     }
     if (operation === "get") {
       using db = openActiveStore(paths);

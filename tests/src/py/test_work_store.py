@@ -182,6 +182,91 @@ class WorkStoreTests(unittest.TestCase):
         )
         self.assertEqual(self.read(checkpointed)["next"], "Updated after migration")
 
+    @unittest.skipUnless(work_store.room_store.sqlite_qualified(), "direct reads need a qualified SQLite runtime")
+    def test_qualified_snapshot_and_renewal_skip_node_reads(self):
+        first = self.create(key="first")
+        owned = self.change(self.create(key="owned"), self.worker, "claim")
+        dependent = self.create(key="second", dependencies=[first["id"]])
+        self.migrate()
+        original = work_store.call
+        with patch.object(work_store, "call", side_effect=AssertionError("unexpected bridge read")):
+            self.assertEqual(work_store.get_item(self.base, owned["id"])["owner"]["session"], "worker")
+            self.assertEqual(work_store.item_states(self.base, [first["id"]]), {first["id"]: "open"})
+            self.assertEqual(work_store.snapshot_item(self.base, "missing"), {"item": None, "states": {}})
+            self.assertEqual(self.read(dependent)["unmetDependencies"], [first["id"]])
+            self.assertEqual(len(work_store.list_items(self.base)), 3)
+            self.assertEqual(work.assigned(self.base, self.worker)[0]["id"], owned["id"])
+            self.assertEqual(work.renew_leases(self.base, self.worker, force=False), 1)
+        with patch.object(work_store, "call", wraps=original) as bridge:
+            replacement = {**self.worker, "session": "successor", "clearedFrom": "worker"}
+            self.assertEqual(work.renew_leases(self.base, replacement), 1)
+            self.assertEqual([c.args[1] for c in bridge.call_args_list], ["apply"])
+            self.assertEqual(self.read(owned)["owner"]["session"], "successor")
+            self.assertEqual(work.renew_leases(self.base, self.worker), 0)
+
+    @unittest.skipUnless(work_store.room_store.sqlite_qualified(), "direct reads need a qualified SQLite runtime")
+    def test_direct_snapshot_stays_read_only_and_pins_dependency_state_across_commit(self):
+        first = self.create(key="first")
+        second = self.create(key="second", dependencies=[first["id"]])
+        self.migrate()
+        read_states = work_store._states
+
+        def claim_while_reading(db, ids):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                db.execute("UPDATE work_items SET state='accepted'")
+            self.change(first, self.worker, "claim")
+            return read_states(db, ids)
+
+        with patch.object(work_store, "_states", side_effect=claim_while_reading) as states:
+            result = work_store.snapshot_item(self.base, second["id"])
+            states.assert_called_once()
+        self.assertEqual(result["states"], {first["id"]: "open"})
+        self.assertEqual(work_store.item_states(self.base, [first["id"]]), {first["id"]: "claimed"})
+
+    def test_direct_reader_refuses_symlinked_sidecars_before_connect(self):
+        self.create(key="one")
+        self.migrate()
+        for suffix in ("-wal", "-shm"):
+            sidecar = self.base / "work" / (work_store.DATABASE + suffix)
+            sidecar.unlink(missing_ok=True)
+            sidecar.symlink_to(self.base / "missing")
+            with (
+                patch.object(work_store.room_store, "sqlite_qualified", return_value=True),
+                patch.object(work_store.sqlite3, "connect") as connect,
+            ):
+                with self.assertRaises(work_store.WorkStoreUnavailable):
+                    work_store.list_items(self.base)
+                connect.assert_not_called()
+            sidecar.unlink()
+
+    def test_owner_lookups_match_for_qualified_and_bridge_reads(self):
+        claimed = self.change(self.create(), self.worker, "claim")
+        self.change(self.create(key="other"), self.other, "claim")
+        self.migrate()
+        me = {**self.worker, "session": "new", "aliases": ["worker"]}
+        self.assertEqual([r["id"] for r in work.assigned(self.base, me)], [claimed["id"]])
+        with (
+            patch.object(work_store.room_store, "sqlite_qualified", return_value=False),
+            patch.object(work_store, "call", wraps=work_store.call) as bridge,
+        ):
+            self.assertEqual([r["id"] for r in work_store.list_items(self.base, owners=["worker"])], [claimed["id"]])
+            self.assertEqual([r["id"] for r in work.assigned(self.base, me)], [claimed["id"]])
+            self.assertEqual(self.read(claimed)["id"], claimed["id"])
+            self.assertEqual([c.args[1] for c in bridge.call_args_list], ["list", "list", "snapshot_item"])
+
+    def test_missing_presence_does_not_preempt_lease_on_migrated_board(self):
+        claimed = self.change(self.create(), self.worker, "claim")
+        self.migrate()
+        mailbox.unregister(self.base, "worker")
+        for action in ("claim", "reclaim"):
+            with self.assertRaisesRegex(mailbox.MailboxError, "already claimed"):
+                self.change(claimed, self.other, action)
+        recovered = self.change(claimed, self.lead, "recover", note="Confirmed previous work stopped")
+        self.change(recovered, self.other, "claim")
+        self.assertEqual(work.renew_leases(self.base, self.worker), 0)
+        with self.assertRaisesRegex(mailbox.MailboxError, "revision conflict"):
+            self.change(claimed, self.worker, "checkpoint", next_step="old worker")
+
     def test_pending_broken_corrupt_and_missing_stores_fail_closed(self):
         item = self.create()
         pending = self.base / "work" / work_store.PENDING

@@ -142,3 +142,15 @@ test("frontmatter parsing reads top-level keys and metadata.version", () => {
   });
   expect(parseFrontmatter("no frontmatter").error).toBe("missing frontmatter");
 });
+
+test("architecture links point to existing modules after replacements", () => {
+  const root = fixtureRepo();
+  write(
+    root,
+    "docs/ARCHITECTURE.md",
+    "[hook](../src/hook.rs#turn) [external](https://example.org)",
+  );
+  expect(validate(root)).toEqual(["docs/ARCHITECTURE.md: ../src/hook.rs does not exist"]);
+  write(root, "src/hook.rs", "");
+  expect(validate(root)).toEqual([]);
+});

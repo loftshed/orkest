@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import importlib.util
 import json
 import sys
@@ -60,8 +61,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def read_json(source: str) -> dict[str, Any]:
-    raw = sys.stdin.read() if source == "-" else Path(source).expanduser().read_text(encoding="utf-8")
+def read_json(source: str, *, expected_sha256: str | None = None) -> dict[str, Any]:
+    data = sys.stdin.read().encode() if source == "-" else Path(source).expanduser().read_bytes()
+    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise BriefSpecError("task specification changed since authorization")
+    raw = data.decode("utf-8")
     try:
         value = json.loads(raw)
     except json.JSONDecodeError as exc:

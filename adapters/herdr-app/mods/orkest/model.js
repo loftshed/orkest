@@ -1593,6 +1593,7 @@ export function buildTelemetrySnapshot(chiefData, quotaAccounts = []) {
       provider: acc.provider,
       pool: acc.pool,
       fetchedAt: acc.fetchedAt,
+      countdown: formatResetCountdown(acc.weekly == null ? acc.fiveResetAt : acc.weekResetAt),
       resetAt: acc.weekly == null ? acc.fiveResetAt : acc.weekResetAt,
       isRemaining: acc.isRemaining,
       fiveHour: acc.fiveHour,
@@ -1732,32 +1733,75 @@ export function usageSummary(
   return { label: "No quota data", warning: true };
 }
 
-// Never infer remote percentages from local accounts.
+function freshnessMs(provider) {
+  return provider === "Agy" ? 660_000 : 300_000;
+}
+
+const REMOTE_FIELDS = new Set(["at", "stale", "7d", "5h", "7dReset", "5hReset"]);
+
+function unavailableRemote(hint) {
+  return { label: "Remote · unavailable", hint, warning: true };
+}
+
+// Accept today's tuple and the v1 envelope before source hosts switch.
+// A failed decode never falls through to a local account.
+function usageLabel(parts, stale) {
+  const lastValue = parts.findLastIndex((part) => part.endsWith("%"));
+  if (lastValue !== -1) parts[lastValue] += " left";
+  return (stale ? "Stale · " : "") + (parts.join(" · ") || "Remote");
+}
+
 function remoteUsage(labels, now) {
+  if (labels["orkest.planner"] && labels["orkest.executor"])
+    return unavailableRemote("The planner and executor may use different accounts.");
   const raw = labels["orkest.quota"];
-  if (!raw || (labels["orkest.planner"] && labels["orkest.executor"])) return;
+  if (!raw) return unavailableRemote("No quota label from this remote session.");
+  const invalid = "Invalid remote quota label.";
+  if (typeof raw !== "string" || raw.length > 2048) return unavailableRemote(invalid);
   let data;
   try {
     data = JSON.parse(raw);
   } catch {
-    return;
+    return unavailableRemote(invalid);
   }
-  if (!Array.isArray(data)) return;
+  if (!Array.isArray(data)) {
+    if (!data || typeof data !== "object" || data.version == null)
+      return unavailableRemote(invalid);
+    if (data.version !== 1) return unavailableRemote("Unsupported remote quota version.");
+    if (Object.keys(data).length !== 5) return unavailableRemote(invalid);
+    data = [data.session, data.harness, data.model, data.reading];
+  }
   const [session, harness, model, row] = data;
   if (
+    data.length !== 4 ||
+    typeof session !== "string" ||
     !session ||
-    session !== labels["orkest.session"] ||
-    !["claude", "codex", "gemini"].includes(harness) ||
-    harness !== labels["orkest.harness"] ||
+    typeof model !== "string" ||
     !model ||
-    model !== labels["orkest.model"] ||
+    !["claude", "codex", "gemini"].includes(harness) ||
     !Number.isSafeInteger(row?.at) ||
+    row.at <= 0 ||
     typeof row.stale !== "boolean" ||
-    row.at > now ||
-    now - row.at >= 3_600_000
+    Object.keys(row).some(
+      (field) =>
+        !REMOTE_FIELDS.has(field) ||
+        (field !== "stale" && row[field] != null && !Number.isFinite(row[field])),
+    )
   )
-    return;
-  const stale = row.stale || now - row.at >= (harness === "gemini" ? 660_000 : 300_000);
+    return unavailableRemote(invalid);
+  if (
+    session !== labels["orkest.session"] ||
+    harness !== labels["orkest.harness"] ||
+    model !== labels["orkest.model"]
+  )
+    return unavailableRemote("Remote reading belongs to another session, harness or model.");
+  if (row.at > now) return unavailableRemote("Remote reading is dated in the future.");
+  const expiresAt = row.at + 3_600_000;
+  if (now >= expiresAt)
+    return unavailableRemote("Remote reading expired after one hour. Waiting for a new label.");
+  const staleAt = row.at + freshnessMs(harnessLabel(harness));
+  const stale = row.stale || now >= staleAt;
+  let validUntil = expiresAt;
   const parts = [];
   const resets = [];
   let warning = stale;
@@ -1767,19 +1811,20 @@ function remoteUsage(labels, now) {
     if (at != null && (!Number.isSafeInteger(at) || at <= now)) {
       warning = true;
       parts.push(period + " stale");
+      resets.push(period + " reset pending a new source reading.");
       continue;
     }
     if (!Number.isFinite(pct) || pct < 0 || pct > 100) continue;
-    parts.push(period + " " + Math.floor(pct) + "%");
+    parts.push((formatResetCountdown(at, now) || period) + " " + Math.floor(pct) + "%");
+    if (at != null) validUntil = Math.min(validUntil, at);
     resets.push(period + " " + quotaWindow(pct, true, "", at, now).reset);
     warning ||= pct <= 15;
   }
-  if (parts.length === 0 && !stale) return;
-  const lastValue = parts.findLastIndex((part) => part.endsWith("%"));
-  if (lastValue !== -1) parts[lastValue] += " left";
-  const label = (stale ? "Stale · " : "") + (parts.join(" · ") || "Remote");
+  if (parts.length === 0 && !stale)
+    return unavailableRemote("Remote label has no valid quota windows.");
+  const label = usageLabel(parts, stale);
   return {
-    remoteSnapshot: { raw, session, harness, model },
+    remoteSnapshot: { raw, session, harness, model, validUntil, staleAt: stale ? null : staleAt },
     label,
     warning,
     hint: [
@@ -1794,14 +1839,13 @@ function remoteUsage(labels, now) {
 // The active terminal, not the selected card, owns the collapsed reading.
 export function activeUsage(term, cache, now = Date.now()) {
   const labels = term?.labels || {};
+  if (term?.machine || term?.address?.includes("/")) return remoteUsage(labels, now);
   const model = labels["orkest.model"] || term?.program?.name || "";
   const harness = String(labels["orkest.harness"] || term?.program?.key || term?.app || "")
     .toLowerCase()
     .replace("claude-code", "claude");
   const name = compactModelLabel(model) || harnessLabel(harness);
   const state = (text) => ({ label: text, hint: name + " · " + text, warning: text === "Stale" });
-  if (term?.machine || term?.address?.includes("/"))
-    return remoteUsage(labels, now) ?? state("Remote · unavailable");
   if (cache === undefined) return state("Loading…");
   if (!cache || !term || (labels["orkest.planner"] && labels["orkest.executor"]))
     return state("Unavailable");
@@ -1817,8 +1861,7 @@ export function activeUsage(term, cache, now = Date.now()) {
   const age = now - row.fetchedAt;
   if (!Number.isFinite(row.fetchedAt)) return state("Unavailable");
   if (age < 0) return state("Stale");
-  const isStale =
-    row.ok === false || cache.readFailed || age >= (provider === "Agy" ? 660_000 : 300_000);
+  const isStale = row.ok === false || cache.readFailed || age >= freshnessMs(provider);
   let pool = "";
   switch (provider) {
     case "Codex": {
@@ -1841,7 +1884,10 @@ export function activeUsage(term, cache, now = Date.now()) {
   if (!selected) return state("Unavailable");
   const windowFor = (minutes) => {
     const candidates = row.windows.filter(
-      (w) => selected.windowIds.includes(w.id) && w.windowMins === minutes,
+      (w) =>
+        selected.windowIds.includes(w.id) &&
+        w.windowMins === minutes &&
+        (w.remainingPct != null || w.resetAwaitingRefresh),
     );
     const valid = candidates.filter(
       (w) =>
@@ -1849,7 +1895,8 @@ export function activeUsage(term, cache, now = Date.now()) {
         w.remainingPct >= 0 &&
         w.remainingPct <= 100 &&
         !w.resetAwaitingRefresh &&
-        (w.resetsAt == null || w.resetsAt > now),
+        (w.resetsAt == null ||
+          (typeof w.resetsAt === "number" ? w.resetsAt : Date.parse(w.resetsAt)) > now),
     );
     // A scoped Claude allowance and the account-wide allowance both apply.
     const limit = valid.sort((a, b) => a.remainingPct - b.remainingPct)[0];
@@ -1859,28 +1906,30 @@ export function activeUsage(term, cache, now = Date.now()) {
   const five = windowFor(300);
   const week = windowFor(10_080);
   const values = [five, week];
-  const format = (cell) => {
-    if (cell.status === "Awaiting refresh") return "stale";
-    return cell.value == null ? "—" : Math.round(cell.value) + "%";
-  };
   if (values.every((cell) => cell.value == null))
     return state(
       values.some((cell) => cell.status === "Awaiting refresh") ? "Stale" : "Unavailable",
     );
-  const label =
-    (isStale ? "Stale · " : "") +
-    "5h " +
-    format(five) +
-    (week.value == null ? " left" : "") +
-    " · 7d " +
-    format(week) +
-    (week.value == null ? "" : " left");
+  const parts = values
+    .map((cell, index) => {
+      const period = index === 0 ? "5h" : "7d";
+      if (cell.status === "Awaiting refresh") return period + " stale";
+      if (cell.value == null) return "";
+      return (cell.countdown || period) + " " + Math.round(cell.value) + "%";
+    })
+    .filter(Boolean);
+  const label = usageLabel(parts, isStale);
   const isWarning = values.some(
     (cell) => cell.status === "Awaiting refresh" || (cell.value != null && cell.value <= 15),
   );
   return {
     label,
     warning: isStale || isWarning,
+    localSnapshot: {
+      session,
+      harness: labels["orkest.harness"],
+      model: labels["orkest.model"],
+    },
     hint: [
       name,
       row.label,

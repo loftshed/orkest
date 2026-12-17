@@ -20,7 +20,7 @@ import peer_mailbox as mailbox
 import work_store
 
 SCHEMA = "orchestrate.workboard.v1"
-MAX_ITEMS = 1024
+MAX_ITEMS = work_store.MAX_ITEMS
 STORE_BYTES = 4 * 1024 * 1024
 PAGE_BYTES = 12 * 1024
 HELP_BOARD_IDLE_SECONDS = 15 * 60
@@ -89,31 +89,15 @@ def _project(me: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-_REQUIRED_FIELDS = {
-    "id",
-    "project",
-    "creator",
-    "integrator",
-    "owner",
-    "revision",
-    "state",
-    "dependencies",
-    "title",
-    "scope",
-    "acceptance",
-    "createdAt",
-    "updatedAt",
-    "key",
-    "fingerprint",
-}
-
-
 def _validated_items(items: Any) -> dict[str, Any]:
     if (
         not isinstance(items, list)
         or len(items) > MAX_ITEMS
         or any(
-            not isinstance(i, dict) or not _REQUIRED_FIELDS.issubset(i) or not isinstance(i["id"], str) or not i["id"]
+            not isinstance(i, dict)
+            or not work_store.REQUIRED_FIELDS.issubset(i)
+            or not isinstance(i["id"], str)
+            or not i["id"]
             for i in items
         )
         or len({i["id"] for i in items}) != len(items)
@@ -140,9 +124,14 @@ def _is_active(base: Path) -> bool:
         raise mailbox.MailboxError(str(error)) from error
 
 
-def _read_active(base: Path) -> dict[str, Any]:
+def _read_active(base: Path, *, owner: dict[str, Any] | None = None) -> dict[str, Any]:
+    sessions = None
+    if owner is not None:
+        aliases = owner.get("aliases")
+        candidates = [owner.get("session"), owner.get("clearedFrom"), *(aliases if isinstance(aliases, list) else [])]
+        sessions = [s for s in candidates if isinstance(s, str) and s]
     try:
-        items = work_store.list_items(base)
+        items = work_store.list_items(base, owners=sessions)
     except work_store.WorkStoreUnavailable as error:
         raise mailbox.MailboxError(str(error)) from error
     return _validated_items(items)
@@ -362,6 +351,7 @@ def _view(
         elif record["owner"] and lease_expired:
             recovery = "lease_expired"
     return {
+        "checkpointRevision": None,
         "leaseTtlSeconds": None,
         "leaseExpiresAt": None,
         "handoff": None,
@@ -424,14 +414,14 @@ def snapshot(base: Path, me: dict[str, Any], *, item: str | None = None) -> list
     return records
 
 
-def _load_board(base: Path) -> dict[str, Any]:
+def _load_board(base: Path, *, owner: dict[str, Any] | None = None) -> dict[str, Any]:
     if _is_active(base):
-        return _read_active(base)
+        return _read_active(base, owner=owner)
     return _read(base / "work" / "board.json")
 
 
 def _owned_records(base: Path, me: dict[str, Any], states: set[str]) -> list[dict[str, Any]]:
-    board = _load_board(base)
+    board = _load_board(base, owner=me)
     return [
         item
         for item in board["items"]
@@ -472,7 +462,7 @@ def renew_leases(base: Path, me: dict[str, Any], *, force: bool = True) -> int:
         active = _is_active(base)
         if not active and not path.exists():
             return 0
-        board = _read_active(base) if active else _read(path)
+        board = _read_active(base, owner=me) if active else _read(path)
         before = {record["id"]: copy.deepcopy(record) for record in board["items"]} if active else {}
         stamp = mailbox.stamp()
         current_now = mailbox.now()
@@ -742,13 +732,15 @@ def _transition(
                 leaseExpiresAt=_lease_expiry(ttl),
             )
         elif record["state"] in {"claimed", "blocked"} and record["owner"]:
-            owner_present = _present(base, record["owner"], record["project"], presence, alias_peers)
-            expired = _lease_expired(record)
-            if owner_present and not expired:
-                raise mailbox.MailboxError("work is already claimed")
+            # A missed heartbeat cannot establish that execution stopped. The integrator
+            # can still explicitly recover an absent owner after inspecting the work.
+            if not _lease_expired(record):
+                raise mailbox.MailboxError(
+                    "work is already claimed; wait for lease expiry or ask the integrator to recover"
+                )
             record["recovery"] = {
                 "previousOwner": record["owner"],
-                "reason": "lease_expired" if expired else "owner_absent",
+                "reason": "lease_expired",
                 "revision": record["revision"],
                 "at": mailbox.stamp(),
             }

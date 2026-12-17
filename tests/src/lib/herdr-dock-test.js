@@ -1,4 +1,4 @@
-import { appHome, hc, home, run, spaces, terminalRows } from "herdr";
+import { appHome, hc, home, run, setShared, spaces, terminalRows, terminals } from "herdr";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -27,7 +27,8 @@ vi.mock("herdr", () => ({
   hc: vi.fn(),
   terminalRows: vi.fn(),
   checking: () => true,
-  terminals: () => [],
+  terminals: vi.fn(() => []),
+  setShared: vi.fn(),
   spaces: vi.fn(() => []),
   agents: () => [],
   focused: () => null,
@@ -136,6 +137,8 @@ describe("desktop interactions", () => {
     });
     await dock.readPaneCache();
     expect(dock.showingCache).toBe(true);
+    dock.markQuotaFailure();
+    expect(dock.paneCache.readFailed).toBe(true);
     expect(dock.quotaFetchedAtMs).toBe(0);
     expect(dock.quotaAccounts[0]).toMatchObject({
       fiveHour: 0,
@@ -391,8 +394,8 @@ describe("desktop interactions", () => {
       },
     };
     await dock.refreshAll(cx);
-    const identical = dock.runCoalescedUsage(["quota", "--json", "--no-spending"], 45_000);
-    const identicalAgain = dock.runCoalescedUsage(["quota", "--json", "--no-spending"], 45_000);
+    const identical = dock.runCoalescedRead(["quota", "--json", "--no-spending"], 45_000);
+    const identicalAgain = dock.runCoalescedRead(["quota", "--json", "--no-spending"], 45_000);
     expect(identicalAgain).toBe(identical);
     expect(run.mock.calls.filter(([args]) => args.includes("--no-spending"))).toHaveLength(1);
     await dock.refreshAll(cx, { forceQuota: true });
@@ -701,8 +704,8 @@ describe("desktop interactions", () => {
       orkBin: "synthetic-ork",
       runOrkJson: runUsage,
     });
-    const readA = usageA.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000);
-    const readB = usageB.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000);
+    const readA = usageA.runCoalescedRead(["quota", "--json", "--no-spending"], 1000);
+    const readB = usageB.runCoalescedRead(["quota", "--json", "--no-spending"], 1000);
     expect(runUsage).toHaveBeenCalledTimes(1);
     pendingUsage.resolve({ sections: [], accounts: [] });
     await Promise.all([readA, readB]);
@@ -711,8 +714,8 @@ describe("desktop interactions", () => {
     const binA = Object.assign(new OrkestMod(), { orkBin: "bin-a", runOrkJson: isolated });
     const binB = Object.assign(new OrkestMod(), { orkBin: "bin-b", runOrkJson: isolated });
     await Promise.all([
-      binA.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000),
-      binB.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000),
+      binA.runCoalescedRead(["quota", "--json", "--no-spending"], 1000),
+      binB.runCoalescedRead(["quota", "--json", "--no-spending"], 1000),
     ]);
     expect(isolated).toHaveBeenCalledTimes(2);
 
@@ -727,8 +730,8 @@ describe("desktop interactions", () => {
       runOrkJson: isolated,
     });
     await Promise.all([
-      runtimeLegacy.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000),
-      runtimeSplit.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000),
+      runtimeLegacy.runCoalescedRead(["quota", "--json", "--no-spending"], 1000),
+      runtimeSplit.runCoalescedRead(["quota", "--json", "--no-spending"], 1000),
     ]);
     expect(isolated).toHaveBeenCalledTimes(4);
 
@@ -738,9 +741,9 @@ describe("desktop interactions", () => {
       runOrkJson: profileRun,
     });
     home.mockReturnValue("/tmp/orkest-profile-b");
-    const profileRead = profileDock.runCoalescedUsage(["quota", "--json", "--no-spending"], 1000);
+    const profileRead = profileDock.runCoalescedRead(["quota", "--json", "--no-spending"], 1000);
     home.mockReturnValue("/tmp/orkest-profile-a");
-    const profileReadAgain = profileDock.runCoalescedUsage(
+    const profileReadAgain = profileDock.runCoalescedRead(
       ["quota", "--json", "--no-spending"],
       1000,
     );
@@ -758,8 +761,8 @@ describe("desktop interactions", () => {
     });
     const mutationArgs = ["chief", "send", "--to", "session", "--", "hello"];
     await Promise.all([
-      mutationA.runCoalescedUsage(mutationArgs, 1000),
-      mutationB.runCoalescedUsage(mutationArgs, 1000),
+      mutationA.runCoalescedRead(mutationArgs, 1000),
+      mutationB.runCoalescedRead(mutationArgs, 1000),
     ]);
     expect(mutationRun).toHaveBeenCalledTimes(2);
   });
@@ -1068,6 +1071,9 @@ describe("space monitor", () => {
     term.labels["orkest.model"] = "sonnet";
     expect(activeUsage(term, cache, now).label).toBe("5h 82% · 7d 52% left");
     expect(activeUsage(term, cache, now + 300_000).label).toBe("Stale · 5h 82% · 7d 52% left");
+    sample.windows[1].resetsAt = now + 74 * 3_600_000;
+    sample.windows[0].resetsAt = now + 113 * 60_000;
+    expect(activeUsage(term, cache, now).label).toBe("1h 53m 82% · 3d 2h 52% left");
     sample.windows[0].resetsAt = now;
     expect(activeUsage(term, cache, now).label).toContain("5h stale");
     sample.windows = [];
@@ -1315,7 +1321,7 @@ it("does not substitute local quota for a remote agent and keeps stale windows s
   };
   expect(activeUsage(term, cache, 1100).label).toBe("5h 45% left · 7d stale");
   term.labels["orkest.model"] = "opus";
-  expect(activeUsage(term, cache, 1100).label).toBe("5h 20% left · 7d —");
+  expect(activeUsage(term, cache, 1100).label).toBe("5h 20% left");
   term.address = "another/t1";
   expect(activeUsage(term, cache, 1100).label).toContain("Remote");
 });
@@ -1337,13 +1343,14 @@ it("uses only the remote session's cached allowance, weekly first", () => {
     fuelStrip: [{ provider: "Claude", fetchedAt: Date.now(), pct: 99, windowLabel: "7d" }],
   };
   const pane = () =>
-    terminalUsage(telemetry, term.address, term, "claude", "opus-5-5", false).label;
+    terminalUsage(telemetry, term.address, term, "claude", "opus-5-5", false, now).label;
   expect(pane()).toBe("Remote · unavailable");
   telemetry.byTerminal = { [term.address]: read({ "7d": 47 }) };
   expect(pane()).toBe("7d 47% left");
   labels["orkest.session"] = "another";
   expect(pane()).toBe("Remote · unavailable");
   labels["orkest.session"] = "r1";
+  expect(read({ "7d": 47, "7dReset": now + 72 * 3_600_000 }).label).toBe("3d 47% left");
   expect(read({ "7d": 47 }).label).toBe("7d 47% left");
   expect(read({ "7d": 0, "5h": 92 })).toMatchObject({
     label: "7d 0% · 5h 92% left",
@@ -1361,4 +1368,238 @@ it("uses only the remote session's cached allowance, weekly first", () => {
   expect(activeUsage(term, {}, now).label).toBe("Remote · unavailable");
   labels["orkest.session"] = "r2";
   expect(read({ "7d": 47 }).label).toBe("Remote · unavailable");
+});
+
+describe("shared desktop quota contract", () => {
+  const now = 1_800_000_000_000;
+  const labels = {
+    "orkest.session": "sess",
+    "orkest.harness": "gemini",
+    "orkest.model": "gemini-fixture",
+  };
+  const envelope = {
+    version: 1,
+    session: "sess",
+    harness: "gemini",
+    model: "gemini-fixture",
+    reading: { at: now, stale: false, "7d": 42 },
+  };
+  const remote = (payload, overrides) => ({
+    address: "host/t1",
+    labels: { ...labels, "orkest.quota": JSON.stringify(payload), ...overrides },
+  });
+
+  it("aligns fallback, dock and remote freshness while keeping stale fallback hidden", () => {
+    const term = remote(envelope);
+    const cache = {
+      sessions: {},
+      accounts: [
+        {
+          provider: "agy",
+          id: "demo",
+          fetchedAt: now,
+          pools: [{ id: "gemini", windowIds: ["week"] }],
+          windows: [{ id: "week", windowMins: 10_080, remainingPct: 42 }],
+        },
+      ],
+    };
+    const fuelStrip = [
+      { provider: "Agy", pool: "gemini", windowLabel: "7d", pct: 42, fetchedAt: now },
+    ];
+    const local = activeUsage({ labels }, cache, now);
+    const snapshot = { byTerminal: { t1: local }, fuelStrip };
+    expect(terminalUsage(snapshot, "t1", { labels }, "gemini", envelope.model, false, now)).toBe(
+      local,
+    );
+    expect(
+      terminalUsage(
+        snapshot,
+        "t1",
+        { labels: { ...labels, "orkest.session": "reused" } },
+        "gemini",
+        envelope.model,
+        false,
+        now,
+      ),
+    ).toBeNull();
+    const telemetry = { fuelStrip, byTerminal: { [term.address]: activeUsage(term, cache, now) } };
+    for (const seconds of [299, 300, 400, 659, 660]) {
+      const at = now + seconds * 1000;
+      const isStale = seconds >= 660;
+      const reading = activeUsage(term, cache, at);
+      expect(activeUsage({ labels }, cache, at).label.startsWith("Stale")).toBe(isStale);
+      expect(reading.label.startsWith("Stale")).toBe(isStale);
+      expect(
+        terminalUsage(telemetry, term.address, term, "gemini", envelope.model, false, at).label,
+      ).toBe(reading.label);
+      expect(paneUsage(fuelStrip, "gemini", envelope.model, at)?.label).toBe(
+        isStale ? undefined : "7d 42% left",
+      );
+    }
+    expect(
+      terminalUsage(telemetry, term.address, term, "gemini", envelope.model, false, now + 3_600_000)
+        .label,
+    ).toBe("Remote · unavailable");
+  });
+
+  it("diagnoses missing, mismatched, expired and unsupported labels without local substitution", () => {
+    for (const [term, reason] of [
+      [remote(), "No quota label"],
+      [remote({ ...envelope, version: 2 }), "Unsupported"],
+      [remote(envelope, { "orkest.model": "other" }), "another session"],
+      [remote(envelope, { "orkest.harness": "claude" }), "another session"],
+      [remote(envelope, { "orkest.planner": "p", "orkest.executor": "e" }), "different accounts"],
+      [remote({ ...envelope, reading: { ...envelope.reading, at: now - 3_600_000 } }), "expired"],
+      [remote({ ...envelope, reading: { ...envelope.reading, at: now + 1 } }), "future"],
+      [remote({ ...envelope, reading: { ...envelope.reading, credit: "private" } }), "Invalid"],
+    ]) {
+      const reading = activeUsage(term, {}, now);
+      expect(reading.hint).toContain(reason);
+      expect(JSON.stringify(reading)).not.toContain("private");
+      const telemetry = {
+        byTerminal: { [term.address]: reading },
+        fuelStrip: [
+          { provider: "Agy", pool: "gemini", pct: 99, windowLabel: "7d", fetchedAt: now },
+        ],
+      };
+      expect(
+        terminalUsage(telemetry, term.address, term, "gemini", envelope.model, false, now),
+      ).toMatchObject({ label: "Remote · unavailable", hint: reading.hint });
+    }
+  });
+
+  it("drops a retained reading immediately on reset or reconnection", () => {
+    const term = remote({
+      ...envelope,
+      reading: { at: now, stale: false, "5h": 0, "5hReset": now + 100 },
+    });
+    const reading = activeUsage(term, undefined, now);
+    expect(reading.label).toBe("<1m 0% left");
+    const pane = (t, at) =>
+      terminalUsage(
+        { byTerminal: { [term.address]: reading } },
+        term.address,
+        t,
+        "gemini",
+        envelope.model,
+        false,
+        at,
+      );
+    expect(pane(term, now).label).toBe("<1m 0% left");
+    expect(pane(term, now + 100).label).toBe("Remote · unavailable");
+    expect(activeUsage(term, undefined, now + 100).hint).toContain("reset pending");
+    expect(pane(remote(envelope), now).label).toBe("Remote · unavailable");
+    expect(pane(null, now).label).toBe("Remote · unavailable");
+  });
+
+  it("shares overlapping status calls only within the same mailbox", async () => {
+    const read = vi.fn(async () => ({ rooms: [] }));
+    const desk = (mailboxRoot) =>
+      Object.assign(new OrkestMod(), {
+        mailboxRoot,
+        mode: "agents",
+        cacheChecked: Date.now(),
+        runOrkJson: read,
+        directory: () => ({ rows: [] }),
+      });
+    const views = [desk("a"), desk("a"), desk("b")];
+    await Promise.all(views.map((view) => view.refreshAll({ notify: vi.fn() })));
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(read.mock.calls[0][0]).toEqual(["chief", "status", "--no-quota", "--json"]);
+  });
+});
+
+it("propagates legacy flag detection to every view waiting on a shared read", async () => {
+  const execOrk = vi.fn(async () => ({ code: 1, stderr: "Unknown option --no-spending" }));
+  const views = Array.from({ length: 2 }, () => Object.assign(new OrkestMod(), { execOrk }));
+  const args = ["quota", "--json", "--no-spending"];
+  await Promise.all(views.map((view) => view.runCoalescedRead(args, 1000)));
+  expect(execOrk).toHaveBeenCalledOnce();
+  for (const view of views) expect(view.splitFlagsRejected(args)).toBe(true);
+});
+
+it("keeps a ten-minute active dock simulation bounded by polls across panes and compatible views", async () => {
+  const start = 1_800_000_000_000;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    for (const size of [1, 10, 50]) {
+      const panes = Array.from({ length: size }, (_, i) => ({
+        address: "remote/t" + i,
+        labels: {
+          "orkest.session": "s" + i,
+          "orkest.model": "m",
+          "orkest.harness": "codex",
+          "orkest.quota": JSON.stringify([
+            "s" + i,
+            "codex",
+            "m",
+            { at: start, stale: false, "7d": 24 },
+          ]),
+        },
+      }));
+      terminals.mockReturnValue(panes);
+      for (const count of [0, 1, 3]) {
+        const read = vi.fn(async ([command]) =>
+          command === "chief" ? { rooms: [] } : { sessions: {}, accounts: [] },
+        );
+        const views = Array.from({ length: count }, () =>
+          Object.assign(new OrkestMod(), {
+            mode: "agents",
+            quotaAccounts: [],
+            runOrkJson: read,
+            directory: () => ({ rows: [] }),
+          }),
+        );
+        setShared.mockClear();
+        for (let seconds = 0; seconds < 600; seconds += 5) {
+          clock.mockReturnValue(start + seconds * 1000);
+          await Promise.all(views.map((view) => view.refreshAll({ notify: () => {} })));
+          // Checking mode skips publishing. Exercise it explicitly with fake panes.
+          for (const view of views) view.publishTelemetry();
+        }
+        const calls = read.mock.calls.map(([args]) => args.join(" "));
+        expect(calls.filter((c) => c === "chief status --no-quota --json")).toHaveLength(
+          count ? 120 : 0,
+        );
+        expect(calls.filter((c) => c === "quota --json --pane-cache")).toHaveLength(count ? 14 : 0);
+        expect(calls).toHaveLength(count ? 134 : 0);
+        // No repeated writes for an unchanged display within the same minute.
+        expect(setShared.mock.calls.length).toBeLessThanOrEqual(count * 10);
+        if (!count) continue;
+        const last = setShared.mock.calls.at(-1)[1].byTerminal;
+        expect(Object.keys(last)).toHaveLength(size);
+        expect(last["remote/t0"].label).toBe("Stale · 7d 24% left");
+      }
+    }
+  } finally {
+    clock.mockRestore();
+    terminals.mockReturnValue([]);
+    setShared.mockClear();
+  }
+});
+
+it("omits an absent short window and keeps an exhausted weekly quota", () => {
+  const now = Date.now();
+  const term = { labels: { "orkest.harness": "codex", "orkest.model": "astra" } };
+  const cache = {
+    accounts: [
+      {
+        id: "x",
+        provider: "codex",
+        fetchedAt: now,
+        pools: [{ id: "codex", windowIds: ["a", "b"] }],
+        windows: [
+          { id: "a", windowMins: 300, remainingPct: null },
+          {
+            id: "b",
+            windowMins: 10_080,
+            remainingPct: 0,
+            resetsAt: new Date(now + 72 * 3_600_000).toISOString(),
+          },
+        ],
+      },
+    ],
+    sessions: {},
+  };
+  expect(activeUsage(term, cache, now)).toMatchObject({ label: "3d 0% left", warning: true });
 });

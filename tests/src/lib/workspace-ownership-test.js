@@ -1,5 +1,6 @@
 /* eslint-disable unicorn/no-incorrect-template-string-interpolation -- Embedded programs run in separate processes. */
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -77,10 +78,16 @@ function worktree(f, slug, status, { commit = false, managed = true } = {}) {
     git(wt, "add", "tracked.txt");
     git(wt, "commit", "-m", slug);
   }
-  if (managed) writeFoundryState(wt, { status, attemptCount: 1, maxAttempts: 3 });
   const specFile = resolveTaskSpecPath(wt);
   mkdirSync(path.dirname(specFile), { recursive: true });
   writeFileSync(specFile, JSON.stringify({ allow_paths: ["tracked.txt"], verify_command: "true" }));
+  if (managed)
+    writeFoundryState(wt, {
+      status,
+      attemptCount: 1,
+      maxAttempts: 3,
+      taskSpecSha256: createHash("sha256").update(readFileSync(specFile)).digest("hex"),
+    });
   writeFileSync(
     path.join(resolveWorktreeGitDir(wt), "orkest.json"),
     JSON.stringify({ disposable: true, slug, branch: slug, parentCwd: f.repo }),
@@ -331,7 +338,8 @@ describe("durable workspace adoption with retained real Git and process fixtures
       expect(readFoundryState(wt)).toMatchObject({
         status: "launch_uncertain",
         attemptCount: 1,
-        attempt: { number: 1, status: "uncertain" },
+        attempt: { number: 1, status: "uncertain", route: { accountId: "codex-test" } },
+        lastRun: { accountId: "codex-test", engine: "codex", sessionId: null },
       });
     } finally {
       writeFileSync(path.join(f.root, "release"), "release\n");

@@ -32,10 +32,17 @@ export function taskCaption(task, links) {
 }
 
 const PRIMARY = 14;
-const SECONDARY = 12;
 
 // A pane can change sessions before the dock publishes its next snapshot.
-export function terminalUsage(telemetry, address, term, harness, model, composite) {
+export function terminalUsage(
+  telemetry,
+  address,
+  term,
+  harness,
+  model,
+  composite,
+  now = Date.now(),
+) {
   const reading = telemetry.byTerminal?.[address];
   if (term?.machine || address?.includes("/")) {
     const snapshot = reading?.remoteSnapshot;
@@ -44,16 +51,40 @@ export function terminalUsage(telemetry, address, term, harness, model, composit
       snapshot &&
       labels &&
       !composite &&
+      (snapshot.validUntil == null || now < snapshot.validUntil) &&
       snapshot.raw === labels["orkest.quota"] &&
       snapshot.session === labels["orkest.session"] &&
       snapshot.harness === labels["orkest.harness"] &&
       snapshot.model === labels["orkest.model"]
-    )
+    ) {
+      if (snapshot.staleAt != null && now >= snapshot.staleAt)
+        return {
+          label: "Stale · " + reading.label,
+          warning: true,
+          hint: "Waiting for a newer remote reading.",
+        };
       return reading;
-    return { label: "Remote · unavailable", hint: "Waiting for remote usage" };
+    }
+    if (!snapshot && reading?.label === "Remote · unavailable") return reading;
+    return {
+      label: "Remote · unavailable",
+      hint: labels?.["orkest.quota"]
+        ? "Waiting for a matching remote reading."
+        : "No quota label from this remote session.",
+    };
   }
-  if (reading || telemetry.quotaFailed || composite) return reading ?? null;
-  return paneUsage(telemetry.fuelStrip, harness, model);
+  if (composite || reading?.remoteSnapshot) return null;
+  const local = reading?.localSnapshot;
+  if (
+    local &&
+    (!term ||
+      local.session !== term.labels?.["orkest.session"] ||
+      local.harness !== term.labels?.["orkest.harness"] ||
+      local.model !== term.labels?.["orkest.model"])
+  )
+    return null;
+  if (reading || telemetry.quotaFailed) return reading ?? null;
+  return paneUsage(telemetry.fuelStrip, harness, model, now);
 }
 
 // Pane identity is not an account selector. Only offer an unambiguous,
@@ -74,7 +105,9 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
   if (matches.length !== 1) return null;
   const [row] = matches;
   const age = now - row.fetchedAt;
-  if (row.stale || !Number.isFinite(row.fetchedAt) || age < 0 || age >= 300_000) return null;
+  // Separately installed mods cannot import one another. Match dock freshness.
+  const freshFor = row.provider === "Agy" ? 660_000 : 300_000;
+  if (row.stale || !Number.isFinite(row.fetchedAt) || age < 0 || age >= freshFor) return null;
   const stamp = new Date(row.fetchedAt).toISOString().slice(11, 16) + " UTC";
   const details = [row.label, "Recorded " + stamp];
   if (row.isCredits) {
@@ -99,7 +132,10 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
   if (row.windowLabel === "7d" && Number.isFinite(row.surplusPts))
     details.push((row.surplusPts > 0 ? "+" : "") + row.surplusPts + " vs even pace");
   const left = row.isRemaining === false ? 100 - row.pct : row.pct;
-  return { label: row.windowLabel + " " + Math.round(left) + "% left", hint: details.join(" · ") };
+  return {
+    label: (row.countdown || row.windowLabel) + " " + Math.round(left) + "% left",
+    hint: details.join(" · "),
+  };
 }
 
 const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
@@ -299,7 +335,7 @@ export default class OrkestPane extends View {
       .rounded(5)
       .bg(t.background)
       .cursor_pointer()
-      .text_size(SECONDARY)
+      .text_size(PRIMARY)
       .font_medium()
       .text_color(reading?.warning ? t.blocked : t.foreground)
       .accessibility_label("Open Usage" + (reading ? " · " + label + " · " + reading.hint : ""))
@@ -313,11 +349,11 @@ export default class OrkestPane extends View {
         run("layout.show", { id: "panel" });
         run("orkest.usage");
       })
-      .child(div().max_w(162).truncate().child(label));
+      .child(div().max_w(252).truncate().child(label));
   }
 
   renderEffortBadge(level, label, background, t) {
-    if (!level) return div().text_size(SECONDARY).text_color(t.muted).child(label);
+    if (!level) return div().text_size(PRIMARY).text_color(t.muted).child(label);
     const isMax = label === "max";
     const palette =
       contrastInk(channels(background)) === 0
@@ -353,7 +389,7 @@ export default class OrkestPane extends View {
       )
       .when(!isMax, (el) => el.px(6).border_1().border_color(`${ink}55`).bg(`${ink}18`))
       .child(bars)
-      .child(div().text_size(SECONDARY).font_semibold().text_color(ink).child(label));
+      .child(div().text_size(PRIMARY).font_semibold().text_color(ink).child(label));
   }
 
   appendZoomPill(container, paneId, paneInfo, allPanes, t) {
@@ -367,7 +403,7 @@ export default class OrkestPane extends View {
         .items_center()
         .rounded(5)
         .bg(`${t.accent}20`)
-        .text_size(SECONDARY)
+        .text_size(PRIMARY)
         .font_medium()
         .text_color(t.accent)
         .cursor_pointer()
@@ -442,7 +478,7 @@ export default class OrkestPane extends View {
       .gap(8)
       .items_center()
       .when(!background, (el) => el.bg(t.background))
-      .text_size(SECONDARY)
+      .text_size(PRIMARY)
       .on_hover((isHovered, cx) => {
         this.isHovered = isHovered;
         cx.notify();
@@ -573,7 +609,6 @@ export default class OrkestPane extends View {
     ]
       .filter(Boolean)
       .join("\n");
-    const links = taskLinks(rawTask, goal).slice(0, width >= 700 ? 2 : Number(width >= 360));
     const harness = field("harness") || paneInfo.program?.key || sharedAgent?.harness || "";
     const reading = terminalUsage(
       telemetry,
@@ -584,9 +619,16 @@ export default class OrkestPane extends View {
       planner && executor,
     );
     const isShowUsage = width >= 400;
-    const showGoal = width >= 790 && goal && goal !== task && links.length === 0;
+    const taskWidth = width - (isShowUsage && reading?.label?.length > 20 ? 100 : 0);
+    const links = taskLinks(rawTask, goal).slice(
+      0,
+      taskWidth >= 700 ? 2 : Number(taskWidth >= 360),
+    );
+    const showGoal = taskWidth >= 790 && goal && goal !== task && links.length === 0;
     const showStage =
-      width >= 465 && stage && !["working", "complete", "done", "idle", "blocked"].includes(stage);
+      taskWidth >= 465 &&
+      stage &&
+      !["working", "complete", "done", "idle", "blocked"].includes(stage);
     const progIcon = renderProgramIcon(paneInfo.program, 14, t.dim);
     const headerBackground = paneInfo.focused ? t.raised : t.canvas;
 
@@ -656,7 +698,7 @@ export default class OrkestPane extends View {
             el.child(
               div()
                 .flex_none()
-                .text_size(SECONDARY)
+                .text_size(PRIMARY)
                 .text_color(t.muted)
                 .max_w(105)
                 .px(5)
@@ -683,7 +725,7 @@ export default class OrkestPane extends View {
                       .truncate()
                       .max_w(available * 0.34)
                       .font_medium()
-                      .text_size(SECONDARY)
+                      .text_size(PRIMARY)
                       .text_color(t.dim)
                       .child(model),
                   ),
@@ -710,7 +752,7 @@ export default class OrkestPane extends View {
                     .min_w(0)
                     .max_w(available * 0.19)
                     .truncate()
-                    .text_size(SECONDARY)
+                    .text_size(PRIMARY)
                     .child(repo),
                 ),
             ),
@@ -724,7 +766,7 @@ export default class OrkestPane extends View {
                 .flex_none()
                 .gap(6)
                 .items_center()
-                .text_size(SECONDARY)
+                .text_size(PRIMARY)
                 .font_semibold()
                 .text_color(stateColor)
                 .child(div().size(7).rounded_full().bg(stateColor))
@@ -744,7 +786,7 @@ export default class OrkestPane extends View {
             el.child(
               div()
                 .flex_none()
-                .text_size(SECONDARY)
+                .text_size(PRIMARY)
                 .font_semibold()
                 .text_color(t.accent)
                 .max_w(width * 0.2)
@@ -759,11 +801,11 @@ export default class OrkestPane extends View {
                   .min_w(0)
                   .max_w(width * 0.25)
                   .truncate()
-                  .text_size(SECONDARY)
+                  .text_size(PRIMARY)
                   .text_color(t.muted)
                   .child(goal),
               )
-              .child(div().text_size(SECONDARY).text_color(t.dim).child("›")),
+              .child(div().text_size(PRIMARY).text_color(t.dim).child("›")),
           )
           .child(
             div()
@@ -787,7 +829,7 @@ export default class OrkestPane extends View {
                 .px(6)
                 .rounded(5)
                 .bg(t.background)
-                .text_size(SECONDARY)
+                .text_size(PRIMARY)
                 .font_semibold()
                 .text_color(t.working)
                 .cursor_pointer()

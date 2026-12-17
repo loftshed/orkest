@@ -117,12 +117,12 @@ def brief_renderer_module() -> Any:
 
 
 def read_task_spec(
-    source: str, *, repo: Path, inherited_user_scope: list[str] | None = None
+    source: str, *, repo: Path, inherited_user_scope: list[str] | None = None, expected_sha256: str | None = None
 ) -> tuple[str, dict[str, Any]]:
     """Render and validate a task spec whose root is exactly the execution repo."""
     renderer = brief_renderer_module()
     try:
-        raw = renderer.read_json(source)
+        raw = renderer.read_json(source, expected_sha256=expected_sha256)
         if inherited_user_scope:
             raw_scope = raw.get("user_scope")
             if raw_scope is None:
@@ -155,13 +155,20 @@ def resolve_execution_brief(
     args: argparse.Namespace, *, repo: Path, inherited_user_scope: list[str] | None = None
 ) -> tuple[str, dict[str, Any] | None]:
     """Return the standalone brief and, for specs, the normalized authoritative values."""
+    expected = getattr(args, "expected_task_sha256", None)
+    if expected is not None and not args.task_spec:
+        raise _runner_error("--expected-task-sha256 requires --task-spec", 4)
+    if getattr(args, "repair_context", None) and not getattr(args, "resume_result", None) and not expected:
+        raise _runner_error("fresh repair requires the original task specification digest", 4)
     if args.task_spec:
         if args.allow_path or args.track_path or getattr(args, "user_scope", None):
             raise _runner_error(
                 "--task-spec derives scope; do not also pass --allow-path, --track-path or --user-scope",
                 4,
             )
-        brief, task_spec = read_task_spec(args.task_spec, repo=repo, inherited_user_scope=inherited_user_scope)
+        brief, task_spec = read_task_spec(
+            args.task_spec, repo=repo, inherited_user_scope=inherited_user_scope, expected_sha256=expected
+        )
     else:
         brief, task_spec = read_brief(args.brief), None
     validate_brief_contract(brief)

@@ -32,6 +32,39 @@ class TelemetrySummaryTests(unittest.TestCase):
         run.mkdir(parents=True)
         (run / "result.json").write_text(json.dumps(value), encoding="utf-8")
 
+    def test_opencode_variant_takes_precedence_over_effort(self):
+        with tempfile.TemporaryDirectory() as root:
+            for index, variant in enumerate(("high", "max", "high")):
+                self.write_result(
+                    Path(root),
+                    str(index),
+                    {
+                        "model": "shared",
+                        "engine": "opencode",
+                        "variant": variant,
+                        "effort": {"bound": None if index == 0 else "high"},
+                        "status": "COMPLETE",
+                    },
+                )
+            rows = TELEMETRY.summarize_runs(Path(root))["groups"]
+            self.assertEqual({r["effort"]: r["runs"] for r in rows}, {"high": 2, "max": 1})
+
+    def test_same_model_profiles_and_legacy_receipts_keep_separate_health(self):
+        with tempfile.TemporaryDirectory() as root:
+            for index, scope in enumerate(("a", "b", None)):
+                self.write_result(
+                    Path(root),
+                    str(index),
+                    {
+                        "model": "shared",
+                        "engine": "codex",
+                        "profile_scope": scope,
+                        "status": "FAILED" if index == 0 else "COMPLETE",
+                    },
+                )
+            rows = TELEMETRY.summarize_runs(Path(root))["groups"]
+            self.assertEqual({r.get("profile_scope"): r["accepted_runs"] for r in rows}, {"a": 0, "b": 1, None: 1})
+
     def test_summarize_groups_receipts_and_computes_rates_and_median(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             runs = Path(temporary)
