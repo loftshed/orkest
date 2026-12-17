@@ -3,46 +3,77 @@
 @@ -2 +2 @@
 -import { h_flex } from "gpui-base";
 +import { h_flex, v_flex } from "gpui-base";
+@@ -62 +62 @@
+-    .bg(t.blocked + "26").text_color(t.blocked).text_size(10.5).font_semibold().child(compact ? "!" : "Needs you");
++    .bg(t.blocked + "26").text_color(t.blocked).text_size(12).font_semibold().child(compact ? "!" : "Needs you");
+@@ -64 +64 @@
+-  if (status === "working") return slot.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900));
++  if (status === "working") return slot.child(div().size(6).rounded_full().bg(t.muted).tooltip("Working"));
 @@ -187 +187 @@
 -  row(t, a, { label, detail }, members, now, byPriority, folded, forced) {
 +  row(t, a, { label, detail }, members, now, byPriority, folded, forced, labels) {
-@@ -197,0 +198,4 @@
+@@ -197,0 +198,5 @@
 +    const agent = labels?.["orkest.agent"]?.split("-")[0];
-+    const name = agent && agent !== title ? (full ? agent + "  ·  " + title : agent) : title;
++    const identity = a.pane_name || agent;
++    const name = identity && identity !== title ? (full ? identity + "  ·  " + title : identity) : title;
 +    const task = labels?.["orkest.task"] || detail;
 +    const subtitle = task && task !== name && task !== title ? task : (name !== title && !full ? title : "");
-@@ -199,2 +203,2 @@
+@@ -199,2 +204,2 @@
 -    return h_flex().id(`agent-${a.address}`).h(30).px(8).gap(7).rounded(7).flex_none().items_center()
 -      .when(a.focused, el => el.bg(t.selected))
 +    return h_flex().id(`agent-${a.address}`).relative().h(subtitle ? 44 : 32).px(8).gap(7).rounded(7).flex_none().items_center()
 +      .when(a.focused, el => el.bg(t.selected).child(div().absolute().left(0).top(6).bottom(6).w(3).rounded(2).bg(t.accent)))
-@@ -202 +206 @@
+@@ -202 +207,2 @@
 -      .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))
++      .accessibility_label([name, a.space_name, a.focused && "Current", a.status === "blocked" ? "Needs you" : a.status, task].filter(Boolean).join(" · "))
 +      .tooltip([a.space_name, labels?.["orkest.agent"], task, machine].filter(Boolean).join(" · "))
-@@ -211,4 +215,4 @@
+@@ -211,4 +217,4 @@
 -      .child(h_flex().flex_1().min_w(0).items_center().gap(5)
 -        .child(div().min_w(0).max_w(full && detail ? 112 : 200).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
 -        .when(full && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
 -      .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
 +      .child(v_flex().flex_1().min_w(0)
-+        .child(div().truncate().text_size(13.5).font_semibold().text_color(a.focused ? t.accent : t.foreground).child(name))
-+        .when(Boolean(subtitle), el => el.child(div().truncate().text_size(12).text_color(t.dim).child(subtitle))))
++        .child(div().truncate().text_size(14).font_semibold().text_color(a.focused ? t.accent : t.foreground).child(name))
++        .when(Boolean(subtitle), el => el.child(div().truncate().text_size(12).text_color(t.muted).child(subtitle))))
 +      .when(Boolean(machine), el => el.child(svg("mods/workspace-chrome/server.svg").size(13).flex_none().text_color(t.dim)))
-@@ -259,0 +264 @@
+@@ -216 +222 @@
+-        .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
++        .text_size(12).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
+@@ -231 +237 @@
+-      .when(this.hovered !== a.address, el => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration)))
++      .when(this.hovered !== a.address, el => el.child(div().flex_none().text_size(12).text_color(t.dim).child(duration)))
+@@ -251 +257,4 @@
+-    const list = agents().map(agent => {
++    const focus = focused();
++    const shown = focus?.shown || focus?.terminal || (!focus?.pane && focus?.agent);
++    const list = agents().map(source => {
++      const agent = focus ? { ...source, focused: shown === source.address } : source;
+@@ -259,0 +269 @@
 +    const labelsByAddress = new Map(all.map(k => [k.address, k.labels]));
-@@ -312,2 +317,2 @@
+@@ -299 +308,0 @@
+-    const shown = focused()?.agent;
+@@ -312,2 +321,3 @@
 -      const header = h_flex().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(11.5)
 -        .text_color(idle ? t.muted : t[state] ?? t.dim).child(div().font_medium().truncate().child(label))
++      const current = members.some(({ agent }) => agent.focused || helpers.get(agent.address).some(k => k.terminal.address === shown));
 +      const header = h_flex().id(`agent-section-${id}`).mt(4).h(26).px(8).gap(7).flex_none().items_center().text_size(13)
-+        .text_color(idle ? t.muted : t[state] ?? t.dim).child(div().font_semibold().truncate().child(label))
-@@ -326 +331 @@
++        .text_color(state === "blocked" ? t.blocked : t.muted).child(div().font_semibold().truncate().child(label))
+@@ -324,0 +335 @@
++        .when(!open && current, el => el.child(div().text_size(12).text_color(t.accent).child("Current")))
+@@ -326 +337 @@
 -        .when(!open || idle, el => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim)));
 +        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).text_color(t.dim));
-@@ -333 +338 @@
+@@ -330 +341 @@
+-        const forced = kids.some(k => k.status === "blocked");
++        const forced = kids.some(k => k.status === "blocked" || k.terminal.address === shown);
+@@ -333 +344 @@
 -        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced),
 +        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced, labelsByAddress.get(a.address)),
 --- a/spaces.js
 +++ b/spaces.js
+@@ -353 +353 @@
+-    openOverlay({ mod: "sheet-side", kind: "popup", width: 216, height: 260, props: { menu: "space", space: w.id } });
++    openOverlay({ mod: "orkest-side", kind: "popup", width: 216, height: 260, props: { menu: "space", space: w.id } });
 @@ -534 +534 @@
 -      .h(tree ? 28 : 30)
 +      .h(tree ? 29 : 32)
@@ -57,6 +88,9 @@
 @@ -68 +68 @@
 -      .text_size(11.5).font_medium().text_color(t.dim).child(title);
 +      .text_size(15).font_semibold().text_color(t.foreground).child(title);
+@@ -74 +74 @@
+-    const openMachines = () => openOverlay({ mod: "sheet-side", kind: "popup", width: 220, height: 320,
++    const openMachines = () => openOverlay({ mod: "orkest-side", kind: "popup", width: 220, height: 320,
 @@ -118 +118 @@
 -      .child(this.heading(t, narrow ? "" : "Spaces").mt(1).mx(narrow ? 0 : 8)
 +      .child(this.heading(t, narrow ? "" : `Spaces   ${allSpaces.length}`).mt(1).mx(narrow ? 0 : 8)

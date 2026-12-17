@@ -1,6 +1,11 @@
 // Pure view-model helpers for the Orkest Herdr Desktop GPUI mod.
 // No `gpui-kit` or `herdr` runtime imports so this module is directly unit-testable in Node.
 
+// An agent block can retain an agent while the user works in another pane.
+export function activeTerminal(focus) {
+  return focus?.shown || focus?.terminal || (!focus?.pane && focus?.agent) || "";
+}
+
 export function destination(command) {
   return ["quota", "usage"].includes(command) ? "usage" : "agents";
 }
@@ -96,21 +101,28 @@ export function agentDirectory({
   );
   const peerBySession = new Map(peers.map((p) => [p.session, p]));
   const rows = [];
-  const addressBySession = new Map(
-    terminals
-      .filter((term) => term.labels?.["orkest.session"])
-      .map((term) => [term.labels["orkest.session"], term.address]),
-  );
+  const addressBySession = new Map();
+  for (const term of terminals) {
+    const session = term.labels?.["orkest.session"];
+    if (session) addressBySession.set(session, addressBySession.has(session) ? null : term.address);
+  }
   const linked = new Set();
   const sessions = new Set();
   function add(row) {
-    const peer = peerBySession.get(row.session) || peerByTerminal.get(row.terminal);
-    const terminal = addressBySession.get(row.session) || row.terminal || peer?.hcTerminalId || "";
+    const peer = row.session ? peerBySession.get(row.session) : peerByTerminal.get(row.terminal);
     const session = row.session || peer?.session || "";
-    if (linked.has(terminal) || sessions.has(session)) return;
+    const direct = row.terminal || peer?.hcTerminalId || "";
+    const bound = byTerminal.get(direct)?.labels?.["orkest.session"];
+    // Only rebind by session when there is exactly one match. A reused terminal
+    // must never receive an action addressed to the previous session.
+    const match = addressBySession.get(session);
+    const terminal =
+      bound === session && direct ? direct : match || (bound && session ? "" : direct);
+    if (linked.has(terminal) || (!terminal && sessions.has(session))) return;
     if (terminal) linked.add(terminal);
     if (session) sessions.add(session);
     const agent = live.get(terminal);
+    const paneName = cleanText(agent?.pane_name, 120);
     const cwd = row.cwd || peer?.cwd || byTerminal.get(terminal)?.cwd;
     if (!inSpace(terminal, cwd)) return;
     const id = JSON.stringify([terminal, session || row.fullName]);
@@ -121,6 +133,7 @@ export function agentDirectory({
       agentLifetimeSince(row) ?? agentLifetimeSince(peer) ?? agentLifetimeSince(term);
     rows.push({
       ...row,
+      shortName: paneName || row.shortName,
       terminal,
       session,
       hasPane: paneTabs.has(terminal),
@@ -665,7 +678,7 @@ export function buildSwarmRows({
         120,
       );
       const status = normalizeStatus(
-        liveTerm?.status || conductor.status || room.stage || peer?.state,
+        liveTerm?.status || conductor.status || peer?.state || room.stage,
         conductor.runtimeState,
       );
       const rawHarness = conductor.engine || peer?.harness || labels["orkest.harness"];
@@ -734,7 +747,7 @@ export function buildSwarmRows({
         120,
       );
       const status = normalizeStatus(
-        liveTerm?.status || agent.progress?.stage || agent.status,
+        liveTerm?.status || agent.status || agent.progress?.stage,
         agent.runtimeState,
       );
       const rawHarness = agent.engine || peer?.harness || labels["orkest.harness"];
@@ -888,8 +901,7 @@ export function attentionInbox(rows, agents, snoozes, now = Date.now()) {
   for (const row of rows) {
     const agent = byAddress.get(row.terminal);
     const status = normalizeStatus(agent?.status || row.status);
-    const isWaiting =
-      status === "blocked" || (status !== "working" && normalizeStatus(row.stage) === "blocked");
+    const isWaiting = status === "blocked";
     const since = agent?.since ?? row.since;
     const isRecent =
       status === "done" && Number.isFinite(since) && since <= now && now - since < 60 * 60_000;
@@ -1946,10 +1958,7 @@ export function activeUsage(term, cache, now = Date.now()) {
 export function monitorRows(rows, status, query) {
   const needle = query.trim().toLowerCase();
   return rows.filter((row) => {
-    const isWaiting =
-      row.status === "blocked" ||
-      (row.status !== "working" && normalizeStatus(row.stage) === "blocked");
-    if (status && (isWaiting ? "blocked" : row.status) !== status) return false;
+    if (status && row.status !== status) return false;
     return (
       !needle ||
       [

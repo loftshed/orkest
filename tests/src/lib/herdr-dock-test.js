@@ -1,14 +1,28 @@
-import { appHome, hc, home, run, setShared, spaces, terminalRows, terminals } from "herdr";
+import {
+  appHome,
+  focused,
+  hc,
+  home,
+  panes,
+  run,
+  setShared,
+  spaces,
+  terminalRows,
+  terminals,
+} from "herdr";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  paneContext,
   paneUsage,
+  resolveStage,
   taskCaption,
   taskLinks,
   terminalUsage,
 } from "../../../adapters/herdr-app/mods/orkest-pane/main.js";
 import OrkestMod from "../../../adapters/herdr-app/mods/orkest/main.js";
 import {
+  activeTerminal,
   activeUsage,
   agentAge,
   agentDirectory,
@@ -31,7 +45,8 @@ vi.mock("herdr", () => ({
   setShared: vi.fn(),
   spaces: vi.fn(() => []),
   agents: () => [],
-  focused: () => null,
+  focused: vi.fn(() => null),
+  panes: vi.fn(() => []),
   home: vi.fn(() => "/tmp/orkest-test-home"),
   appHome: vi.fn(() => "/tmp/orkest-test-app-home"),
   setBadge: vi.fn(),
@@ -872,7 +887,7 @@ describe("terminal previews", () => {
       screenRequest: 0,
       inboxKey: "a",
       inbox: () => ({ visible: [row] }),
-      inboxInput: { set_value: vi.fn() },
+      inboxInput: { value: () => "", set_value: vi.fn() },
     });
   }
   it("shows a bounded opening state on keyboard and pointer requests and reports failures", () => {
@@ -943,7 +958,7 @@ it("reveals the selected idle result after open and closed headings, with keyboa
     screenRequest: 0,
     inbox: () => inbox,
     focusHandle: { is_focused: () => true },
-    inboxInput: { set_value: vi.fn() },
+    inboxInput: { value: () => "", set_value: vi.fn() },
     agentScroll: { scroll_to_item: vi.fn() },
   });
   dock.handleKeyDown({ key: "down" }, { notify: vi.fn() });
@@ -1602,4 +1617,153 @@ it("omits an absent short window and keeps an exhausted weekly quota", () => {
     sessions: {},
   };
   expect(activeUsage(term, cache, now)).toMatchObject({ label: "3d 0% left", warning: true });
+});
+
+describe("agent focus and inspection", () => {
+  it("prefers the actual pane over a retained agent block, including shown and peek terminals", () => {
+    expect(activeTerminal({ pane: "p", terminal: "t", agent: "old" })).toBe("t");
+    expect(activeTerminal({ pane: "p", terminal: "t", shown: "child" })).toBe("child");
+    expect(activeTerminal({ pane: null, terminal: "peek", agent: "old" })).toBe("peek");
+    expect(activeTerminal({ pane: "mod", terminal: null, agent: "old" })).toBe("");
+    expect(activeTerminal(null)).toBe("");
+  });
+  it("keeps duplicate sessions on their own machines and scopes before selecting", () => {
+    const terminals = ["t", "remote/t"].map((address) => ({
+      address,
+      status: "working",
+      labels: { "orkest.agent": "same-name", "orkest.session": "s" },
+    }));
+    const args = {
+      terminals,
+      panes: [],
+      agents: terminals.map(({ address }) => ({ address, space: address })),
+      peers: [],
+      rooms: [],
+      space: { id: "remote/t" },
+    };
+    expect(agentDirectory(args).rows.map((r) => r.terminal)).toEqual(["remote/t"]);
+    expect(agentDirectory({ ...args, allSpaces: true }).rows.map((r) => r.terminal)).toEqual([
+      "t",
+      "remote/t",
+    ]);
+  });
+  it("keeps live state ahead of stale stage hints", () => {
+    for (const status of ["idle", "done", "working"]) {
+      expect(resolveStage("blocked", status)).toBe(status);
+      expect(monitorRows([{ status, stage: "waiting" }], "blocked", "")).toEqual([]);
+    }
+    expect(resolveStage("working", "blocked")).toBe("blocked");
+  });
+  it("follows an open inspector without switching panes or retargeting a draft", () => {
+    const dock = Object.assign(new OrkestMod(), {
+      inboxKey: "a",
+      lastTerminal: "a",
+      inboxInput: { value: () => "", set_value: vi.fn() },
+      revealSelection: vi.fn(),
+    });
+    const next = { current: "b", visible: [{ key: "b", current: true }] };
+    dock.focusSession = vi.fn();
+    dock.followFocus(next);
+    expect(dock.inboxKey).toBe("b");
+    expect(dock.focusSession).not.toHaveBeenCalled();
+    dock.composing = true;
+    dock.followFocus({ current: "c", visible: [{ key: "c", current: true }] });
+    expect(dock.inboxKey).toBe("b");
+    dock.composing = false;
+    dock.followFocus({ current: "d", visible: [] });
+    expect(dock.inboxKey).toBe("");
+  });
+  it("targets the current tab on Enter and does not steal keys from inputs", () => {
+    const dock = Object.assign(new OrkestMod(), {
+      mode: "agents",
+      focusHandle: { is_focused: () => true },
+      inbox: () => ({ visible: [{ terminal: "t", key: "k", current: true }] }),
+    });
+    panes.mockReturnValueOnce([
+      { pane: "other", terminal: "t", tab: "a" },
+      { pane: "here", terminal: "t", tab: "b" },
+    ]);
+    focused.mockReturnValue({ tab: "b" });
+    try {
+      dock.handleKeyDown({ key: "enter" }, {});
+      expect(run).toHaveBeenLastCalledWith("pane.focus", { pane: "here" });
+    } finally {
+      focused.mockReturnValue(null);
+    }
+  });
+});
+
+it("keeps message drafts with their recipients and separates snooze events from inspection", () => {
+  let text = "";
+  const row = {
+    terminal: "t",
+    session: "s",
+    id: "agent",
+    key: "agent",
+    status: "blocked",
+    since: 1,
+  };
+  const dock = Object.assign(new OrkestMod(), {
+    mode: "agents",
+    openGroups: {},
+    focusHandle: { is_focused: () => true },
+    agentSearch: { value: () => "" },
+    inboxInput: {
+      value: () => text,
+      set_value: (v) => {
+        text = v;
+      },
+    },
+    directory: () => ({ rows: [row], rooms: [] }),
+  });
+  const cx = { notify: vi.fn(), stop_propagation: vi.fn() };
+  vi.stubGlobal("localStorage", { getItem: () => null });
+  focused.mockReturnValue({ terminal: "t", pane: "p" });
+  try {
+    dock.handleKeyDown({ key: "space" }, cx);
+    const event = dock.inboxSelection(dock.inbox());
+    expect(event).toMatchObject({ key: "agent", status: "blocked", current: true });
+    row.since++;
+    expect(dock.inboxSelection(dock.inbox()).eventKey).not.toBe(event.eventKey);
+    row.status = "working";
+    expect(dock.inboxSelection(dock.inbox()).key).toBe("agent");
+    text = "draft";
+    dock.mailOnly = true;
+    dock.selectAgent({ key: "other" });
+    expect(text).toBe("");
+    expect(dock.mailOnly).toBe(false);
+    dock.selectAgent(row);
+    expect(text).toBe("draft");
+    expect(dock.mailOnly).toBe(true);
+  } finally {
+    focused.mockReturnValue(null);
+    vi.unstubAllGlobals();
+  }
+});
+
+it("isolates a shown terminal to its host pane and leaves both bars intact for a floating peek", () => {
+  const a = { pane: "a", terminal: "t1", name: "Atlas", status: "working" };
+  const b = { pane: "b", terminal: "t2", name: "Luna", status: "idle" };
+  const focus = { pane: "a", shown: "child" };
+  const list = [{ address: "child", status: "blocked", title: "Approval" }];
+  expect(paneContext(a, focus, list).paneInfo).toMatchObject({
+    pane: "a",
+    terminal: "child",
+    name: null,
+    status: "blocked",
+  });
+  expect(paneContext(b, focus, list).paneInfo).toBe(b);
+  expect(paneContext(a, { pane: null, terminal: "child" }, list).paneInfo).toBe(a);
+});
+it("never links a stale mailbox record to a reused terminal", () => {
+  const { rows } = agentDirectory({
+    allSpaces: true,
+    rooms: [],
+    agents: [],
+    panes: [],
+    terminals: [{ address: "t", labels: { "orkest.session": "new", "orkest.agent": "new-agent" } }],
+    peers: [{ session: "old", name: "old-agent", hcTerminalId: "t" }],
+  });
+  expect(rows.find((r) => r.session === "old").terminal).toBe("");
+  expect(rows.find((r) => r.session === "new").terminal).toBe("t");
 });

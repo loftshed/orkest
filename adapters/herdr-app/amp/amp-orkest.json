@@ -1,0 +1,10 @@
+{
+  "name": "Herdr Amp Orkest",
+  "about": "Winamp-styled agent attention, missions, mailbox and usage",
+  "place": "none",
+  "focusable": true,
+  "overlay": {
+    "width": 480,
+    "height": 640
+  }
+}

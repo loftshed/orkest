@@ -40,10 +40,30 @@ import {
 const TAB_HEIGHT = 35;
 const PANELS_STORAGE_KEY = "orkest.panels";
 
+export function tabLabelMaxWidth(tabWidth, tabCount, isActive, isCompact, shouldSqueeze) {
+  let chrome = 72;
+  if (shouldSqueeze) chrome = 30;
+  else if (isActive) chrome = 92;
+  if (!Number.isFinite(tabWidth)) return isActive ? 360 : 220;
+  const dragReserve = isCompact ? 0 : 48;
+  const usable = Math.max(0, tabWidth - dragReserve);
+  const count = Math.max(1, tabCount);
+  const singleCap = Math.max(24, tabWidth - (isCompact ? 12 : 24) - chrome);
+  if (count === 1) {
+    return Math.min(460, singleCap, Math.max(24, usable - chrome));
+  }
+  const slot = usable / count;
+  const share = Math.floor(slot * (isActive ? 1.15 : 0.95)) - chrome;
+  const maxCap = isActive ? 340 : 240;
+  const minFloor = isActive ? 160 : 130;
+  return Math.min(singleCap, Math.max(Math.min(minFloor, singleCap), Math.min(maxCap, share)));
+}
+
 function cleanTitle(raw) {
   return (raw ?? "")
     .replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "")
     .replace(/^\[ [!.] \] /u, "")
+    .replace(/\s*\|\s*[0-9a-f]{6,}[0-9a-f-….]*$/iu, "")
     .trim();
 }
 
@@ -479,6 +499,13 @@ export default class OrkestTabs extends View {
       const hasProgramSheet = Boolean(tabInfo.active && sheetColor);
       const ink = tabInfo.active ? (sheetInk ?? t.foreground) : t.muted;
       const shouldSqueeze = Boolean(tabInfo.active && isNarrowTab);
+      const labelMaxW = tabLabelMaxWidth(
+        tabWidth,
+        shown.length,
+        tabInfo.active,
+        isCompact,
+        shouldSqueeze,
+      );
       const tabEl = h_flex()
         .id(`tab-${tabInfo.id}`)
         .h(TAB_HEIGHT)
@@ -488,12 +515,13 @@ export default class OrkestTabs extends View {
         .items_center()
         .flex_none()
         .text_size(12.5)
+        .tooltip(name)
         .when(tabInfo.active, (el) =>
           el
             .bg(sheetColor ?? t.background)
             .font_medium()
             .when(Number.isFinite(tabWidth), (inner) =>
-              inner.max_w(Math.max(0, tabWidth - (isCompact ? 0 : 18))).tooltip(name),
+              inner.max_w(Math.max(0, tabWidth - (isCompact ? 0 : 18))),
             ),
         )
         .when(!hasProgramSheet, (el) => el.hover((s) => s.bg(t.hover)))
@@ -533,7 +561,7 @@ export default class OrkestTabs extends View {
               ),
           ),
         )
-        .child(div().min_w(0).max_w(170).truncate().child(name))
+        .child(div().min_w(0).max_w(labelMaxW).truncate().child(name))
         .when(!shouldSqueeze && Boolean(tabInfo.zoomed), (el) =>
           el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)),
         )
