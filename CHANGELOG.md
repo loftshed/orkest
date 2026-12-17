@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.112.0
+
+- feat: harden mailbox wakes and rehearse SQLite migrations (#311)
+
 ## 0.111.0
 
 - feat: link HERDR agent navigation, pane context and inspection (#310)
