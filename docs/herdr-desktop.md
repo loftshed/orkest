@@ -33,6 +33,12 @@ herdr-app check ~/.config/herdr-app/mods/orkest-tabs
 herdr-app check ~/.config/herdr-app/mods/orkest-pane
 ```
 
+### Optional AMP layout
+
+After the standard install, run `python3 adapters/herdr-app/amp/install.py --check` from the checkout. Remove `--check` to install, then select **orkest-amp** in **Settings → Look**. This adds four separate mods and the Subtle, Amber and Silver themes. The layout uses Subtle in dark mode and Silver in light mode.
+
+The installer needs Git, `herdr-app` on PATH and a compatible stock `sheet-side` (tested with 0.1.21). It builds from the repository layout and validates all four mods before writing. Use `--home PATH` for a separate profile. For upgrades, back up and move any conflicting AMP files first. The standard installer leaves these optional files alone.
+
 ## Workspace layout, launchers, and shortcuts
 
 - **Switch to the Orkest layout**: Open **Settings → Look** (or run `herdr-app do layout.switch '{"name":"orkest"}'`) and choose **orkest**.
@@ -49,7 +55,7 @@ herdr-app check ~/.config/herdr-app/mods/orkest-pane
 
 Inside any Herdr Desktop terminal (`HC_TERMINAL_ID` set):
 
-- **Direct execution**: `ork claude`, `ork codex`, `ork agy`, `ork opencode`, and `ork label` exec the agent directly in the pane with no nested private tmux wrapper. Codex receives `--no-daemon`. The Orkest status provider suppresses its duplicate row for recognized Desktop sessions when the Orkest layout and bottom bar are installed and active. Other layouts retain their fallback. Already-running providers load the change on restart.
+- **Direct execution**: `ork claude`, `ork codex`, `ork agy`, `ork opencode`, and `ork label` exec the agent directly in the pane with no nested private tmux wrapper. Codex receives `--no-daemon`. The Orkest status provider suppresses its duplicate row for recognized Desktop sessions when the active layout uses an installed `orkest-pane` or `amp-pane` bottom bar, including personal layout copies. Layouts without that mod retain their fallback. Already-running providers load the change on restart.
 - **Desktop status lines** — Codex checks for the native bar before its first session lookup. For `ork claude`, a process-only setting silences the status command, including third-party status integrations, unless you pass your own `--settings`. Direct Claude launches outside Orkest keep their settings. Standalone `ork kiro` skips the private tmux footer with the native bar active. The legacy HERDR TUI is unchanged.
 - **Live terminal labels**: Orkest hooks sync compact labels (`orkest.agent`, `orkest.harness`, `orkest.model`, `orkest.role`, `orkest.stage`, `orkest.task`, `orkest.room`, `orkest.session`) onto the terminal via `hc label`.
 - **Nested child workers (`--parent`)**: When `run_agent.py` runs a delegated worker from inside a Herdr Core terminal, it spawns a companion child terminal (`--parent <caller_hc>`) reporting live OSC 7501 status (`app=claude|codex|antigravity|opencode|kiro`) and streaming progress so workers nest directly under their parent in Herdr's left **Agents** sidebar with working **Peek** and **Keep**. (Set `ORKEST_HC_MIRROR=0` to disable.)
@@ -60,7 +66,7 @@ Inside any Herdr Desktop terminal (`HC_TERMINAL_ID` set):
 
 - **Agents** monitors the current space, a specific space, or all spaces including unplaced peers. Filter by status and search across tasks, names, activity and projects. Needs you starts expanded. Section choices persist locally. Snooze hides an attention item for 15 minutes. Select a room to narrow the list.
 - **+ New agent** starts an interactive room coordinator through Chief. In All spaces, choose the destination first. Chief checks that the local space still points at the selected repository root, then opens a background tab there. Remote spaces and folders without a repository root are unsupported.
-- **Current** marks the focused agent. Select a linked card or its name to focus the session. The chevron reveals Message and Preview. Preview opens HERDR’s live overlay. More actions includes copying the agent name, recent terminal output and Keep or Park.
+- **Current** marks the focused agent. The left rail switches sessions. Each pane bar shows its own context. In Agents, select the card or chevron to inspect without switching, or select the linked name to focus the session. An open inspector follows focus within the visible results unless you are composing, previewing or using its menu. Drafts stay in memory for that view and agent. Preview opens HERDR’s live overlay. More actions includes copying the agent name, recent terminal output and Keep or Park.
 - **Message** addresses the selected agent. Send submits text with Enter only when the terminal is idle. If the terminal refuses, Orkest uses the linked mailbox when available. Mailbox only skips terminal submission. Chief needs a sender session for mail and can wake the recipient. A delivery failure leaves the draft in place.
 - HERDR’s agent rail retains navigation, pins, helper folding and grouping by space.
 - **Usage** expands from the bottom of the dock. The toggle stays pinned below the drawer. Usage scrolls independently and takes 60% of the panel body, or half when agent details are open. The agent list stays usable above it. At 640 pixels or wider, API balances and spending sit side by side.
@@ -77,7 +83,7 @@ Inside any Herdr Desktop terminal (`HC_TERMINAL_ID` set):
 
 - Use Tab to focus controls. Escape from a balance editor cancels the edit and focuses the drawer toggle. Escape from the open toggle collapses the drawer. Text fields keep their own keyboard input.
 - `1` opens Agents and `4` toggles Usage when the dock or drawer toggle has focus. Legacy shortcuts `2`, `3` and `5` open New agent, all-space Agents and current-space Agents respectively.
-- `↑` / `↓` or `j` / `k` select an agent. `Enter` focuses the session, `p` peeks and `s` toggles the screen preview.
+- `↑` / `↓` or `j` / `k` select an agent. `Space` toggles inspection for the current or selected agent. `Enter` focuses the session, `p` peeks and `s` toggles the screen preview.
 - `r` refreshes the current view. `Esc` dismisses the agent form, preview or overlay.
 
 ## Optional read-only API spending

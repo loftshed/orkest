@@ -158,9 +158,9 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
       stage: agent.address === "t6" ? "waiting" : "",
     }));
     const first = attentionInbox(rows, agents, {}, now);
-    expect(first.waiting.map((item) => item.terminal)).toEqual(["t6", "t2"]);
-    expect(first.recent.map((item) => item.terminal)).toEqual(["t5", "t1"]);
-    const snoozes = { [first.waiting[1].key]: now + 900_000 };
+    expect(first.waiting.map((item) => item.terminal)).toEqual(["t2"]);
+    expect(first.recent.map((item) => item.terminal)).toEqual(["t5", "t1", "t6"]);
+    const snoozes = { [first.waiting[0].key]: now + 900_000 };
     expect(attentionInbox(rows, agents, snoozes, now).snoozed).toMatchObject([
       { terminal: "t2", space: "Second" },
     ]);

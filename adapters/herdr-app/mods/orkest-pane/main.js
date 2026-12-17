@@ -4,7 +4,7 @@
 
 import { Button, h_flex, v_flex } from "gpui-base";
 import { div, image, svg, View } from "gpui-kit";
-import { home, panes, props, run, settings, shared, terminals, theme } from "herdr";
+import { focused, home, panes, props, run, settings, shared, terminals, theme } from "herdr";
 
 // Only existing HTTPS destinations from agent progress. Never infer a host from a ticket number.
 export function taskLinks(task, goal) {
@@ -232,7 +232,29 @@ function parseIdentity(fullName, rawModel, rawEffort) {
   };
 }
 
-function resolveStage(rawStage, liveStatus) {
+// A replacement belongs only to its host pane. A floating peek has no pane.
+export function paneContext(source, focus, list) {
+  const shown = source && focus?.pane === source.pane && focus?.shown;
+  const address = shown || source?.terminal;
+  const liveTerm = address ? list.find((item) => item.address === address) : null;
+  if (!shown || shown === source.terminal) return { paneInfo: source, liveTerm };
+  return {
+    liveTerm,
+    paneInfo: {
+      ...source,
+      terminal: shown,
+      name: null,
+      title: liveTerm?.title,
+      cwd: liveTerm?.cwd,
+      program: liveTerm?.program,
+      status: liveTerm?.status,
+    },
+  };
+}
+
+export function resolveStage(rawStage, liveStatus) {
+  if (liveStatus === "blocked") return "blocked";
+  if (liveStatus === "idle" || liveStatus === "done") return liveStatus;
   const clean = typeof rawStage === "string" ? rawStage.trim().toLowerCase() : "";
   if (
     liveStatus === "working" &&
@@ -240,7 +262,8 @@ function resolveStage(rawStage, liveStatus) {
   ) {
     return "working";
   }
-  if (liveStatus === "blocked") return "blocked";
+  if (["blocked", "waiting", "needs_input", "error", "failed"].includes(clean))
+    return liveStatus || "";
   return clean;
 }
 
@@ -509,7 +532,8 @@ export default class OrkestPane extends View {
   render() {
     const paneId = props()?.pane;
     const allPanes = panes();
-    const paneInfo = allPanes.find((item) => item.pane === paneId);
+    const source = allPanes.find((item) => item.pane === paneId);
+    const { paneInfo, liveTerm } = paneContext(source, focused(), terminals());
     if (!paneInfo) {
       return div();
     }
@@ -518,9 +542,6 @@ export default class OrkestPane extends View {
     const background = paneInfo.program_background;
     const t = base;
 
-    const liveTerm = paneInfo.terminal
-      ? terminals().find((item) => item.address === paneInfo.terminal)
-      : null;
     const labels = liveTerm?.labels && typeof liveTerm.labels === "object" ? liveTerm.labels : {};
 
     const rawAgentName =
@@ -542,11 +563,11 @@ export default class OrkestPane extends View {
     const telemetry = shared("orkest.telemetry") || {};
     const sessionKey =
       typeof labels["orkest.session"] === "string" ? labels["orkest.session"].trim() : "";
-    const shortGuess = shortMartian(rawAgentName, "");
+    // Short names can collide across spaces and machines.
     const sharedAgent =
-      (sessionKey && telemetry?.agentsBySession?.[sessionKey]) ||
-      (shortGuess && telemetry?.agentsByShort?.[shortGuess]) ||
-      null;
+      sessionKey && !paneInfo.terminal?.includes("/")
+        ? telemetry?.agentsBySession?.[sessionKey]
+        : null;
 
     const fullAgentName =
       rawAgentName || sharedAgent?.fullName || paneInfo.program?.name || "agent";
@@ -570,7 +591,8 @@ export default class OrkestPane extends View {
 
     const rawStage =
       typeof labels["orkest.stage"] === "string" ? labels["orkest.stage"].trim() : "";
-    const stage = resolveStage(rawStage, paneInfo.status);
+    const st = paneInfo.status === "error" ? "blocked" : paneInfo.status;
+    const stage = resolveStage(rawStage, st);
     const field = (key) =>
       typeof labels["orkest." + key] === "string" ? labels["orkest." + key].trim() : "";
     const rawTask = field("task");
@@ -592,11 +614,11 @@ export default class OrkestPane extends View {
       width - (this.isHovered ? 94 : 0) - (paneInfo.zoomed && width >= 350 ? 96 : 0);
     const model = planner && executor ? planner + " → " + executor : identity.modelShort;
     const effort = identity.effortLabel || rawEffort;
-    const st = paneInfo.status;
     const state =
       { working: "Working", blocked: "Needs you", done: "Done", idle: "Idle" }[st] || "Unknown";
-    const stateColor = t[st] || t.muted;
-    const botTint = paneInfo.focused ? sigColor : t.muted;
+    const stateColor = st === "blocked" ? t.blocked : t.muted;
+    const tint = paneInfo.focused ? sigColor : t.muted;
+    const botTint = st === "blocked" ? t.blocked : tint;
     const details = [
       fullAgentName,
       state,
@@ -639,7 +661,7 @@ export default class OrkestPane extends View {
       .justify_center()
       .gap(2)
       .border_l_4()
-      .border_color(paneInfo.focused ? sigColor : t.border)
+      .border_color(paneInfo.focused ? t.accent : t.border)
       .bg(headerBackground)
       .on_size_change(({ width }, cx) => {
         if (Math.abs(width - this.barWidth) < 4) return;
@@ -767,9 +789,15 @@ export default class OrkestPane extends View {
                 .gap(6)
                 .items_center()
                 .text_size(PRIMARY)
-                .font_semibold()
+                .when(st === "blocked", (el) => el.font_semibold())
                 .text_color(stateColor)
-                .child(div().size(7).rounded_full().bg(stateColor))
+                .accessibility_label(state)
+                .when(st === "blocked", (el) =>
+                  el.child(svg("mods/orkest/bot-alert.svg").size(14).text_color(stateColor)),
+                )
+                .when(st !== "blocked", (el) =>
+                  el.child(div().size(6).rounded_full().bg(stateColor)),
+                )
                 .tooltip(state)
                 .when(available >= 205, (line) => line.child(state)),
             ),

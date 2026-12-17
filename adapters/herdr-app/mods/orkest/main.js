@@ -31,6 +31,7 @@ import {
 } from "herdr";
 
 import {
+  activeTerminal,
   activeUsage,
   agentAge,
   agentDetails,
@@ -890,15 +891,24 @@ export default class OrkestMod extends View {
   }
 
   selectAgent(item) {
+    // Drafts are view-local and keyed by both terminal and session. Never
+    // carry a draft or its delivery mode into a different conversation.
+    const drafts = (this.drafts ??= new Map());
+    if (this.inboxKey) {
+      const text = this.inboxInput.value();
+      if (text) drafts.set(this.inboxKey, { text, mailOnly: this.mailOnly });
+      else drafts.delete(this.inboxKey);
+    }
     this.inspectorHeight = 0;
     this.inboxKey = item?.key || "";
+    const draft = drafts.get(this.inboxKey);
     this.moreActions = false;
     this.composing = false;
     this.screenRequest++;
     this.screenLoading = false;
     this.screenError = false;
-    this.inboxInput.set_value("");
-    this.mailOnly = false;
+    this.inboxInput.set_value(draft?.text || "");
+    this.mailOnly = Boolean(draft?.mailOnly);
     this.showScreen = false;
     this.screenLines = [];
     this.screenTerminal = "";
@@ -953,7 +963,11 @@ export default class OrkestMod extends View {
       return;
     }
     this.bannerText = "";
-    const pane = panes().find((candidate) => candidate.terminal === terminal);
+    const matches = panes().filter((candidate) => candidate.terminal === terminal);
+    const pane =
+      matches.find((item) => item.focused) ||
+      matches.find((item) => item.tab === focused()?.tab) ||
+      matches[0];
     if (pane) {
       run("pane.focus", { pane: pane.pane });
     } else {
@@ -1079,6 +1093,7 @@ export default class OrkestMod extends View {
           }
         }
         this.setBanner(queued ? `Mailed to ${row.shortName}` : `Sent to ${row.shortName}`, "done");
+        if (this.drafts?.get(row.key)?.text.trim() === text) this.drafts.delete(row.key);
         if (this.inboxKey === row.key && input.value().trim() === text) {
           input.set_value("");
           this.composing = false;
@@ -1283,7 +1298,9 @@ export default class OrkestMod extends View {
     const inbox = this.inbox();
     const rows = inbox.visible;
     if (rows.length === 0) return;
-    const currentIdx = rows.findIndex((r) => r.key === this.inboxKey);
+    const currentIdx = this.inboxKey
+      ? rows.findIndex((r) => r.key === this.inboxKey)
+      : rows.findIndex((r) => r.current);
     switch (key) {
       case "down":
       case "j": {
@@ -1301,6 +1318,15 @@ export default class OrkestMod extends View {
         cx.notify();
         break;
       }
+      case "space": {
+        const row = rows[currentIdx];
+        if (row) {
+          cx.stop_propagation();
+          this.selectAgent(this.inboxKey ? null : row);
+          cx.notify();
+        }
+        break;
+      }
       case "enter": {
         const row = rows[currentIdx];
         if (row?.terminal) this.focusSession(row.terminal);
@@ -1312,18 +1338,21 @@ export default class OrkestMod extends View {
         break;
       }
       case "s": {
-        if (rows[currentIdx]?.terminal) this.toggleScreen(cx);
+        if (rows[currentIdx]?.terminal) {
+          if (!this.inboxKey) this.selectAgent(rows[currentIdx]);
+          this.toggleScreen(cx);
+        }
         break;
       }
     }
   }
 
-  revealSelection(inbox) {
+  revealSelection(inbox, key = this.inboxKey) {
     let index = 1;
     for (const section of inbox.sections) {
       index++;
       if (!section.open) continue;
-      const offset = section.items.findIndex((item) => item.key === this.inboxKey);
+      const offset = section.items.findIndex((item) => item.key === key);
       if (offset !== -1) {
         this.agentScroll.scroll_to_item(index + offset);
         return;
@@ -1425,7 +1454,7 @@ export default class OrkestMod extends View {
             .min_w(0)
             .truncate()
             .text_size(TYPE.meta)
-            .text_color(counts.blocked ? t.blocked : t.working)
+            .text_color(counts.blocked ? t.blocked : t.muted)
             .child(
               counts.blocked
                 ? "· " + counts.blocked + " waiting"
@@ -1458,7 +1487,7 @@ export default class OrkestMod extends View {
   renderUsageToggle(t) {
     const isOpen = this.mode === "usage";
     const focus = focused();
-    const address = focus?.shown || focus?.agent || focus?.terminal;
+    const address = activeTerminal(focus);
     const term = terminals().find((item) => item.address === address);
     const summary = activeUsage(term, this.paneCache);
     const summaryText = summary.label;
@@ -1523,7 +1552,7 @@ export default class OrkestMod extends View {
     const query = this.agentSearch.value();
     const rows = monitorRows(directory.rows, this.statusFilter, query);
     const focus = focused();
-    const current = focus?.shown || focus?.agent || focus?.terminal;
+    const current = activeTerminal(focus);
     for (const row of rows) row.current = Boolean(current && current === row.terminal);
     const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
     const grouped = groupInbox(
@@ -1532,6 +1561,11 @@ export default class OrkestMod extends View {
       this.openGroups.idle,
       this.inboxKey,
     );
+    // A snooze belongs to a particular event. Inspection follows the agent across turns.
+    for (const item of [...grouped.waiting, ...grouped.recent, ...grouped.snoozed]) {
+      item.eventKey = item.key;
+      item.key = item.id;
+    }
     const rooms = query || this.statusFilter ? [] : directory.rooms;
     const sections = [
       ["waiting", "Needs you", grouped.waiting, true],
@@ -1557,7 +1591,26 @@ export default class OrkestMod extends View {
     const visible = sections
       .filter((section) => section.open && !["rooms", "snoozed"].includes(section.id))
       .flatMap((section) => section.items);
-    return { rows, sections, visible };
+    return { rows, sections, visible, current };
+  }
+
+  followFocus(inbox) {
+    const previous = this.lastTerminal;
+    this.lastTerminal = inbox.current;
+    if (
+      !inbox.current ||
+      previous === inbox.current ||
+      this.composing ||
+      this.showScreen ||
+      this.moreActions ||
+      this.inboxInput.value()
+    )
+      return;
+    const active = inbox.visible.find((row) => row.current);
+    // Keep a closed inspector closed. A focus change never opens a folded
+    // section, changes scope, or sends focus back to the terminal.
+    if (this.inboxKey && this.inboxKey !== active?.key) this.selectAgent(active);
+    if (active && previous !== undefined) this.revealSelection(inbox, active.key);
   }
 
   inboxSelection(inbox) {
@@ -1603,6 +1656,9 @@ export default class OrkestMod extends View {
           .font_semibold()
           .text_color(id === "waiting" ? t.blocked : t.foreground)
           .child(title),
+      )
+      .when(!open && items.some((item) => item.current), (el) =>
+        el.child(this.agentLabel("Current", t.accent)),
       )
       .child(div().text_size(TYPE.meta).text_color(t.muted).child(String(items.length)));
   }
@@ -2009,7 +2065,7 @@ export default class OrkestMod extends View {
       .gap(2)
       .tooltip(context)
       .text_size(TYPE.meta)
-      .text_color(t.dim)
+      .text_color(t.muted)
       .child(
         h_flex()
           .w_full()
@@ -2034,7 +2090,7 @@ export default class OrkestMod extends View {
 
   renderInboxItem(t, item, isSelected) {
     const isSnoozed = item.until > Date.now();
-    const isEvent = item.key !== item.id;
+    const isEvent = Boolean(item.eventKey);
     const repo = repoBasename(item.cwd);
     let report = item.activity;
     if (item.status === "blocked") {
@@ -2063,33 +2119,35 @@ export default class OrkestMod extends View {
     const isCompact = item.status === "idle" && !isSelected && !item.current;
     const isShowFooter = Boolean(context || (!isCompact && (age || isEvent)));
     const surface = isEvent ? t.surface : t.canvas;
-    const status = item.status === "blocked" ? "Waiting" : statusLabel(item.status);
+    const isNeedsYou = item.status === "blocked";
+    const status = isNeedsYou ? "Needs you" : statusLabel(item.status);
+    const edge = item.current ? t.accent : t.muted;
     const row = v_flex()
       .w_full()
       .flex_none()
       .rounded(6)
-      .bg(isSelected ? t.canvas : surface)
-      .when(isEvent || isSelected, (el) =>
-        el.border_l(3).border_color(isEvent ? t[item.status] : t.accent),
+      .bg(isSelected ? t.selected : surface)
+      .when(isNeedsYou || item.current || isSelected, (el) =>
+        el.border_l(3).border_color(isNeedsYou ? t.blocked : edge),
       );
     const card = v_flex()
       .w_full()
-      .pl(isSelected || isEvent ? 5 : 8)
+      .pl(isSelected || isNeedsYou || item.current ? 5 : 8)
       .pr(8)
       .py(isCompact ? 4 : 6)
       .gap(2)
       .rounded(6)
       .id(`inbox-${item.id}`)
-      .tooltip(item.terminal ? "Open session" : "Show details")
-      .cursor_pointer()
-      .hover((el) => el.bg(t.hover))
-      .on_click((_ev, cx) => {
-        if (item.terminal) this.focusSession(item.terminal);
-        else if (!isSnoozed) {
-          this.selectAgent(item);
-          cx.notify();
-        }
-      })
+      .when(!isSnoozed, (card) =>
+        card
+          .tooltip(isSelected ? "Hide actions" : "Show actions and details")
+          .cursor_pointer()
+          .hover((el) => el.bg(t.hover))
+          .on_click((_ev, cx) => {
+            this.selectAgent(isSelected ? null : item);
+            cx.notify();
+          }),
+      )
       .child(
         h_flex()
           .items_center()
@@ -2103,9 +2161,14 @@ export default class OrkestMod extends View {
               .items_center()
               .gap(3)
               .accessibility_label(
-                (item.terminal ? "Open session for " : "Details for ") + item.shortName,
+                (item.terminal ? "Open session for " : "Details for ") +
+                  item.shortName +
+                  (item.current ? " · Current" : "") +
+                  " · " +
+                  status,
               )
               .tooltip(item.fullName + (item.terminal ? " · Open session" : ""))
+              .hover((el) => el.bg(t.hover))
               .on_click((_ev, cx) => {
                 cx.stop_propagation();
                 if (item.terminal) this.focusSession(item.terminal);
@@ -2128,13 +2191,28 @@ export default class OrkestMod extends View {
               ),
           )
           .child(div().flex_1())
-          .when(item.current, (el) => el.child(this.agentLabel("Current", t.accent)))
+          .when(item.current, (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .text_size(TYPE.meta)
+                .font_semibold()
+                .text_color(t.accent)
+                .tooltip("Current session")
+                .child(this.deckWidth >= 330 ? "Current" : "◆"),
+            ),
+          )
           .child(
             isCompact
               ? this.agentLabel(compactAge, t.muted, true).when(Boolean(compactAge), (el) =>
                   el.tooltip(ageTooltip),
                 )
-              : this.agentLabel(status, t[item.status] || t.muted),
+              : div()
+                  .flex_none()
+                  .text_size(TYPE.meta)
+                  .text_color(isNeedsYou ? t.blocked : t.muted)
+                  .when(isNeedsYou, (el) => el.font_semibold())
+                  .child(status),
           )
           .when(!isSnoozed, (el) =>
             el.child(
@@ -2177,7 +2255,7 @@ export default class OrkestMod extends View {
             .line_height("18px")
             .text_size(TYPE.body)
             .font_medium()
-            .text_color(item.status === "blocked" ? t.blocked : t.foreground)
+            .text_color(t.foreground)
             .child(report),
         ),
       )
@@ -2215,7 +2293,7 @@ export default class OrkestMod extends View {
           div()
             .w_full()
             .text_size(TYPE.meta)
-            .text_color(t.dim)
+            .text_color(t.muted)
             .whitespace_normal()
             .line_height("16px")
             .child(details.join(" · ")),
@@ -2226,7 +2304,7 @@ export default class OrkestMod extends View {
           div()
             .w_full()
             .text_size(TYPE.meta)
-            .text_color(t.dim)
+            .text_color(t.muted)
             .whitespace_normal()
             .line_height("16px")
             .child(timing.lifetimeDetail),
@@ -2238,7 +2316,7 @@ export default class OrkestMod extends View {
             .w_full()
             .items_center()
             .gap(6)
-            .text_color(t.dim)
+            .text_color(t.muted)
             .tooltip(branch)
             .child(svg("mods/workspace-chrome/git-branch.svg").size(13).flex_none())
             .child(div().flex_1().min_w(0).truncate().text_size(TYPE.meta).child(branch)),
@@ -2272,8 +2350,8 @@ export default class OrkestMod extends View {
       const snoozes = parseJsonSafe(localStorage.getItem("inbox.snoozes")) || {};
       const now = Date.now();
       for (const key of Object.keys(snoozes)) if (snoozes[key] <= now) delete snoozes[key];
-      if (restore) delete snoozes[item.key];
-      else snoozes[item.key] = now + 15 * 60_000;
+      if (restore) delete snoozes[item.eventKey];
+      else snoozes[item.eventKey] = now + 15 * 60_000;
       localStorage.setItem("inbox.snoozes", JSON.stringify(snoozes));
       if (item.key === this.inboxKey) this.selectAgent(null);
       cx.notify();
@@ -3196,6 +3274,7 @@ export default class OrkestMod extends View {
     }
     const t = theme();
     const inbox = this.inbox();
+    this.followFocus(inbox);
     const counts = summarizeCounts(inbox.rows);
     const selected = this.inboxSelection(inbox);
     const drawerHeight = Math.round(this.deckHeight * (selected ? 0.5 : 0.6));

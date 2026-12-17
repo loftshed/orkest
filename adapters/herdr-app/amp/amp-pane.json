@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Herdr Amp pane bar",
+  "palette": [
+    {
+      "title": "Amp: Toggle WindowShade",
+      "command": "amp-pane.shade",
+      "words": "winamp shade compact collapse agent bar"
+    }
+  ]
+}

@@ -893,18 +893,33 @@ fn has_agent_bar(home: &Path) -> bool {
         let bytes = std::fs::read(home.join(path)).ok()?;
         serde_json::from_slice(&bytes).ok()
     };
-    fn contains_bar(node: &Value) -> bool {
+    fn contains_bar(node: &Value, home: &Path) -> bool {
+        if node["hidden"] == true {
+            return false;
+        }
         let header = &node["content"]["pane"]["header"];
-        (header["content"]["mod"] == "orkest-pane" && header["position"] == "bottom")
-            || node["children"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(contains_bar))
+        if header["position"] == "bottom"
+            && let Some(name @ ("orkest-pane" | "amp-pane")) = header["content"]["mod"].as_str()
+            && home.join("mods").join(name).join("main.js").is_file()
+        {
+            return true;
+        }
+        node["children"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|child| contains_bar(child, home)))
     }
-    read("shared.json").is_some_and(|v| v["layout"] == "orkest")
-        && home.join("mods/orkest-pane/main.js").is_file()
-        && read("layouts/orkest.json")
-            .as_ref()
-            .is_some_and(contains_bar)
+    let Some(shared) = read("shared.json") else {
+        return false;
+    };
+    let Some(layout) = shared["layout"].as_str() else {
+        return false;
+    };
+    if layout.is_empty() || layout.contains(['/', '\\']) || layout.contains("..") {
+        return false;
+    }
+    read(&format!("layouts/{layout}.json"))
+        .as_ref()
+        .is_some_and(|tree| contains_bar(tree, home))
 }
 
 pub(crate) fn desktop_bar_draws() -> bool {
@@ -1367,7 +1382,40 @@ mod tests {
         assert!(!has_agent_bar(&root));
         fs::write(root.join("mods/orkest-pane/main.js"), "").unwrap();
         assert!(has_agent_bar(&root));
+        fs::copy(
+            root.join("layouts/orkest.json"),
+            root.join("layouts/personal.json"),
+        )
+        .unwrap();
+        fs::write(root.join("shared.json"), r#"{"layout":"personal"}"#).unwrap();
+        assert!(has_agent_bar(&root));
+        fs::write(
+            root.join("shared.json"),
+            r#"{"layout":"../layouts/personal"}"#,
+        )
+        .unwrap();
+        assert!(!has_agent_bar(&root));
         fs::write(root.join("shared.json"), r#"{"layout":"main"}"#).unwrap();
+        assert!(!has_agent_bar(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn desktop_amp_requires_its_own_visible_bottom_bar() {
+        let root = env::temp_dir().join(format!("ork-amp-bar-{}", std::process::id()));
+        fs::create_dir_all(root.join("layouts")).unwrap();
+        fs::create_dir_all(root.join("mods/amp-pane")).unwrap();
+        fs::write(root.join("shared.json"), r#"{"layout":"orkest-amp"}"#).unwrap();
+        let path = root.join("layouts/orkest-amp.json");
+        let bar =
+            r#"{"content":{"pane":{"header":{"position":"bottom","content":{"mod":"amp-pane"}}}}}"#;
+        fs::write(&path, bar).unwrap();
+        assert!(!has_agent_bar(&root));
+        fs::write(root.join("mods/amp-pane/main.js"), "").unwrap();
+        assert!(has_agent_bar(&root));
+        fs::write(&path, format!(r#"{{"hidden":true,"children":[{bar}]}}"#)).unwrap();
+        assert!(!has_agent_bar(&root));
+        fs::write(&path, bar.replace("bottom", "top")).unwrap();
         assert!(!has_agent_bar(&root));
         fs::remove_dir_all(root).unwrap();
     }
