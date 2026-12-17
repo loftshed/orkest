@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -396,11 +397,16 @@ describe("foundry re-exports and factory fixes", () => {
     expect(result.executed).toBe(true);
     expect(capturedArgs).not.toContain("run");
     expect(capturedArgs).not.toContain("--verify");
+    const taskFile = path.join(gitDir, "orkest", "task-spec.json");
     expect(capturedArgs).toEqual([
       "--cwd",
       worktreePath,
       "--task-spec",
-      path.join(gitDir, "orkest", "task-spec.json"),
+      taskFile,
+      "--expected-task-sha256",
+      createHash("sha256")
+        .update(await readFile(taskFile))
+        .digest("hex"),
       "--route",
       "debug-invariants",
       "--engine",
@@ -509,11 +515,16 @@ describe("foundry re-exports and factory fixes", () => {
     expect(result.executed).toBe(true);
     expect(result.pool.accountId).toBe("codex-2");
     expect(result.selectedRoute.accountId).toBe("codex-2");
+    const taskFile = path.join(gitDir, "orkest", "task-spec.json");
     expect(capturedArgs).toEqual([
       "--cwd",
       worktreePath,
       "--task-spec",
-      path.join(gitDir, "orkest", "task-spec.json"),
+      taskFile,
+      "--expected-task-sha256",
+      createHash("sha256")
+        .update(await readFile(taskFile))
+        .digest("hex"),
       "--route",
       "debug-invariants",
       "--engine",
