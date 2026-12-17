@@ -1532,6 +1532,7 @@ class MailboxTests(unittest.TestCase):
             {**payload, "hook_event_name": "UserPromptSubmit"}, base=self.base, pid=os.getpid()
         )
         self.assertIn("review my diff?", delivered["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("wake-receive", delivered["hookSpecificOutput"]["additionalContext"])
         self.assertNotIn("Your agent name is", delivered["hookSpecificOutput"]["additionalContext"])
         # Every delivered message names its recipient, so the session sees its own name when it replies.
         self.assertIn(f'recipient="{me["name"]}"', delivered["hookSpecificOutput"]["additionalContext"])

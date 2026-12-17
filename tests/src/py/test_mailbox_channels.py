@@ -449,6 +449,7 @@ class ChannelTests(unittest.TestCase):
             {**payload, "hook_event_name": "UserPromptSubmit"}, harness="claude", base=self.base, pid=os.getpid()
         )
         self.assertIn("FYI progress update", started["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("wake-receive", started["hookSpecificOutput"]["additionalContext"])
 
 
 if __name__ == "__main__":

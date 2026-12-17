@@ -1,7 +1,7 @@
 # Mailbox feedback
 
-The local collector records communication problems and what agents needed instead. This checkout's
-`reports/` folder is the current destination. Raw reports are ignored by Git; review evidence here
+The local collector records communication problems and what agents needed instead. The default destination is
+`mailbox-feedback-v1` beside the mailbox cache. A configured directory can override it. Raw reports are ignored by Git; review evidence here
 and turn confirmed findings into fixes or a short, sanitized reproduction. Reports never publish
 themselves or wake another agent.
 
@@ -10,6 +10,32 @@ Review the collector from this checkout:
 ```bash
 python3 src/py/run_agent.py mailbox feedback-summary --scope cross-project --format json
 ```
+
+## Wake reliability
+
+Report a concrete difficulty once with the feedback tool. Use category `delivery` and operation
+`wake-send` if you tried to wake another agent or `wake-receive` if you saw a missed or late
+wake on your side. Include the mailbox message ID if known. A delayed reply alone proves nothing
+about activation. Never send a test wake to gather evidence.
+
+For the current project, run `python3 src/py/run_agent.py mailbox feedback-summary --format json`.
+The `wakeSignalsByHarness` counts group automatic observations by recipient harness and agent
+reports by reporting harness. A single incident can produce several observations.
+
+- `wake_unavailable` and `wake_unsupported` describe the route. `wake_uncertain` means submission
+  may have happened. The `wake_retry_` prefix separates later attempts.
+- `wake_unconfirmed` means the submitted notice still had unread mail after the confirmation
+  window. It does not establish that an agent failed to start.
+- `wake_recovery_needed` marks a retry or age limit, including long protected waits.
+  `wake_cleared_after_retry` means the pending mail cleared after a retry. This does not prove
+  the retry caused delivery or that the agent replied.
+- `wake_sender_report` and `wake_receiver_report` count deduplicated agent reports.
+
+These are best-effort incident counts. Ordinary successes, deliberate deferrals and quiet mail
+do not generate attempt failures. The collector skips automatic wake observations under lock
+contention. Recovery observations depend on the daemon or a reconciliation pass.
+
+## Other mailbox feedback
 
 Agent reports answer three questions: what were you trying to achieve, what went wrong, and what
 would have helped? Categories cover routing, context, delivery, interruptions and efficiency.

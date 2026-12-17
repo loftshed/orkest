@@ -375,6 +375,11 @@ interruptions, repeated polling or wasted effort. The tool asks what you intende
 and what information, timing or behavior would have helped. It does not ask other agents, wake sessions,
 or alter task files. It cannot authorize retries or cross-project contact.
 
+For actual difficulty waking another agent or being woken, report it once with category `delivery`
+and operation `wake-send` or `wake-receive`. Include the message ID when known. A slow reply alone
+does not prove a wake failed. Do not send a probe. Review `wakeSignalsByHarness` in the local
+`feedback-summary` for unavailable routes, uncertain submissions, unread notices and retry outcomes.
+
 MCP fields are `category`, `intent`, `problem`, `needed`, optional `operation`, `scope`, and `messageIds`.
 Categories are `routing`, `context`, `delivery`, `interruption`, `efficiency`, `other`. Each text field
 is at most 800 characters. Omit task contents, source code, paths, secrets and transcripts. Obvious

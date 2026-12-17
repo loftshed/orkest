@@ -11,6 +11,7 @@ does `wake-retry`.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import sys
 import threading
@@ -18,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import mailbox_channels
 import mailbox_wake
 import peer_mailbox as mailbox
 
@@ -47,8 +49,34 @@ def later(moment: dt.datetime, seconds: float) -> str:
     return mailbox.stamp(moment + dt.timedelta(seconds=seconds))
 
 
+def observe_wake(base: Path, peer: dict[str, Any], code: str, attempts: int = 0) -> None:
+    """Only fixed outcomes. The target identifies the affected harness, never the message body."""
+    # A missing or unreadable collector must not prevent the durable retry intent.
+    with contextlib.suppress(ImportError, OSError, ValueError, mailbox.MailboxError):
+        mailbox.feedback_module().observe(
+            base,
+            peer,
+            code=code,
+            category="delivery",
+            operation="hook" if attempts or code in ("wake_unconfirmed", "wake_recovery_needed") else "send",
+            measurements={"retries": attempts},
+        )
+
+
+def observe_attempt(base: Path, peer: dict[str, Any], result: dict[str, Any], attempts: int = 0) -> None:
+    # Queued includes deliberate deferrals for busy, resting and protected recipients.
+    if result.get("phase") == "unknown":
+        outcome = "uncertain"
+    elif result.get("status") in ("unavailable", "unsupported"):
+        outcome = result["status"]
+    else:
+        return
+    observe_wake(base, peer, ("wake_retry_" if attempts else "wake_") + outcome, attempts)
+
+
 def record_intent(base: Path, target: dict[str, Any], message_id: str, result: dict[str, Any]) -> None:
     """Fold a wake-requesting message into its recipient's pending intent, after the first attempt."""
+    observe_attempt(base, target, result)
     if result.get("status") == "unsupported" or not mailbox_wake.unread(base, target, message_id):
         return
     path = intent_path(base, target["session"])
@@ -68,7 +96,7 @@ def record_intent(base: Path, target: dict[str, Any], message_id: str, result: d
             "lastReason": result.get("reason"),
         }
         if submitted:
-            fresh.update(submittedAt=mailbox.stamp(moment), submittedFor=message_id)
+            fresh.update(submittedAt=moment.isoformat(), submittedFor=message_id)
         elif intent.get("state") == "submitted" and intent.get("submittedAt"):
             # An earlier notice is still within its window; keep waiting on it rather than resubmitting.
             fresh.update(state="submitted", submittedAt=intent["submittedAt"], submittedFor=intent.get("submittedFor"))
@@ -123,11 +151,17 @@ def reconcile_one(
         if not mailbox.valid_peer(peer) or mailbox.is_run_peer(peer) or not mailbox.is_live(peer, moment):
             path.unlink(missing_ok=True)
             return {"session": session, "outcome": "recipient gone"}
-        unread = {message["id"] for message in mailbox.incoming(base, session)}
+        # Older senders recorded intents even for unrelated mail. Respect the saved
+        # activation policy on every retry without consuming quiet inbox entries.
+        unread = {message["id"]: message for message in mailbox.incoming(base, session)}
         original_messages = intent.get("messages", [])
-        messages = [m for m in original_messages if m in unread]
+        messages = [m for m in original_messages if m in unread and mailbox_channels.reads_at_stop(unread[m])]
         if not messages:
             path.unlink(missing_ok=True)
+            if any(m in unread for m in original_messages):
+                return None
+            if intent.get("attempts"):
+                observe_wake(base, peer, "wake_cleared_after_retry", intent["attempts"])
             return {"session": session, "outcome": "delivered"}
         intent["messages"] = messages
         messages_changed = messages != original_messages
@@ -136,25 +170,43 @@ def reconcile_one(
             if messages_changed:
                 mailbox.write(path, intent)
             return None
+        # Even the last possible submission gets its confirmation window. Limits
+        # prevent another attempt, not an acknowledgement of the one in flight.
+        submitted = parse(intent.get("submittedAt")) if state == "submitted" else None
+        if submitted and moment - submitted < ACCEPT_WINDOW:
+            if messages_changed:
+                mailbox.write(path, intent)
+            return None
+
+        previous_attempts = intent.get("attempts", 0)
+        expired = submitted is not None and intent.get("submittedFor") in messages
+
+        def save_transition() -> None:
+            # Count the old submission only after we have durably left it behind.
+            mailbox.write(path, intent)
+            if expired:
+                observe_wake(base, peer, "wake_unconfirmed", previous_attempts)
+
         created = parse(intent.get("createdAt")) or moment
-        if moment - created > MAX_AGE or intent.get("attempts", 0) >= MAX_ATTEMPTS:
+        if moment - created > MAX_AGE or previous_attempts >= MAX_ATTEMPTS:
             intent.update(state="recovery-needed", recoveryNeededAt=mailbox.stamp(moment))
             intent.pop("waiting", None)
-            mailbox.write(path, intent)
+            save_transition()
+            observe_wake(base, peer, "wake_recovery_needed", previous_attempts)
             return {"session": session, "outcome": "recovery-needed"}
-        if state == "submitted":
-            submitted = parse(intent.get("submittedAt"))
-            if submitted and moment - submitted < ACCEPT_WINDOW:
-                if messages_changed:
-                    mailbox.write(path, intent)
-                return None
-        else:
+        if state != "submitted":
             due = parse(intent.get("nextAt"))
             if due and moment < due:
                 if messages_changed:
                     mailbox.write(path, intent)
                 return None
-        ready, reason = eligible(peer, base=base)
+        try:
+            ready, reason = eligible(peer, base=base)
+        except (OSError, ValueError, mailbox.MailboxError):
+            if expired:
+                intent.update(state="pending")
+                save_transition()
+            raise
         if not ready:
             # Not an attempt: check again later without spending the attempt budget. The waiting
             # marker makes an unchanged wait a read-only check instead of a durable write.
@@ -162,19 +214,23 @@ def reconcile_one(
             if not unchanged:
                 intent.update(state="pending", nextAt=later(moment, BACKOFF[0]), lastReason=reason, waiting=reason)
             if messages_changed or not unchanged:
-                mailbox.write(path, intent)
+                save_transition()
             return {"session": session, "outcome": "waiting", "reason": reason}
         intent.pop("waiting", None)
         lift_unconfirmed_markers(base, session, messages, moment)
         result = wake(peer, messages[-1], base=base, retry=True)
-        attempts = int(intent.get("attempts", 0)) + 1
+        attempts = previous_attempts + 1
         intent.update(attempts=attempts, lastStatus=result.get("status"), lastReason=result.get("reason"))
         if result.get("phase") in MAYBE_SENT:
-            intent.update(state="submitted", submittedAt=mailbox.stamp(moment), submittedFor=messages[-1])
+            # The adapter may block. Start the window after it returns.
+            intent.update(
+                state="submitted", submittedAt=max(moment, mailbox.now()).isoformat(), submittedFor=messages[-1]
+            )
             intent.pop("nextAt", None)
         else:
             intent.update(state="pending", nextAt=later(moment, BACKOFF[min(attempts - 1, len(BACKOFF) - 1)]))
-        mailbox.write(path, intent)
+        save_transition()
+        observe_attempt(base, peer, result, attempts)
         return {"session": session, "outcome": "attempted", "attempts": attempts, **result}
 
 
