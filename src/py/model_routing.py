@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import difflib
+import hashlib
 import json
 import math
 import os
@@ -18,6 +19,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -1052,6 +1054,38 @@ def engine_binary(engine: str) -> str:
     return "kiro-cli" if engine == "kiro" else engine
 
 
+_CATALOG_ENV: ContextVar[tuple[str, dict[str, str]] | None] = ContextVar("catalog_env", default=None)
+
+
+@contextlib.contextmanager
+def catalog_environment(engine: str, environment: dict[str, str]) -> Iterator[None]:
+    """Keep discovery bound to the selected profile without changing the caller environment."""
+    token = _CATALOG_ENV.set((engine, environment))
+    try:
+        yield
+    finally:
+        _CATALOG_ENV.reset(token)
+
+
+def _catalog_environment(engine: str) -> dict[str, str]:
+    selected = _CATALOG_ENV.get()
+    if selected and selected[0] == engine:
+        return selected[1].copy()
+    return _attr("executor_environment")(engine)
+
+
+def profile_scope(engine: str, environment: dict[str, str]) -> str:
+    """Profile-location fingerprint, never proof of account access. Do not hash secrets."""
+    keys = {
+        "codex": ("CODEX_HOME",),
+        "claude": ("CLAUDE_CONFIG_DIR",),
+        "agy": ("GEMINI_CLI_HOME", "ANTIGRAVITY_APP_DATA_DIR"),
+        "opencode": ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG"),
+    }.get(engine, ())
+    paths = [environment.get(k, "") for k in ("HOME", *keys)]
+    return hashlib.sha256(json.dumps([engine, *paths]).encode()).hexdigest()
+
+
 def discover_live_engine_catalog(
     engine: str,
     *,
@@ -1076,7 +1110,7 @@ def discover_live_engine_catalog(
             "error": f"{executable_name} is not on PATH",
         }
 
-    environment = _attr("executor_environment")(engine)
+    environment = _catalog_environment(engine)
     runner_error_cls = _attr("RunnerError", ValueError)
     try:
         version = version or _attr("cli_version")(executable, environment)
@@ -1323,6 +1357,28 @@ def opencode_major_version(version: str | None) -> int:
     return 1
 
 
+def _complete_catalog(catalog: Any) -> bool:
+    if not isinstance(catalog, dict) or catalog.get("status") != "live":
+        return False
+    rows = catalog.get("models")
+    return (
+        isinstance(rows, list)
+        and bool(rows)
+        and not any(
+            catalog.get(key) for key in ("error", "partial", "next_page_token", "next_cursor", "nextCursor", "has_more")
+        )
+        and catalog.get("complete") is not False
+        and all(
+            isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and item["id"]
+            and not re.search(r"\s", item["id"])
+            and all(key in item for key in _REQUIRED_CAPABILITY_KEYS)
+            for item in rows
+        )
+    )
+
+
 def cached_catalog_entry(
     cache: dict[str, Any],
     engine: str,
@@ -1330,23 +1386,22 @@ def cached_catalog_entry(
     executable: str,
     version: str,
     max_age_seconds: float,
+    scope: str | None = None,
 ) -> dict[str, Any] | None:
     entry = cache.get("platforms", {}).get(engine)
     if not isinstance(entry, dict):
         return None
     catalog = entry.get("catalog")
-    cached_at_epoch = entry.get("cached_at_epoch")
-    if isinstance(catalog, dict) and any(
-        not isinstance(item, dict)
-        or not isinstance(item.get("id"), str)
-        or re.search(r"\s", item["id"])
-        or not all(key in item for key in _REQUIRED_CAPABILITY_KEYS)
-        for item in catalog.get("models", [])
+    if scope is not None and (
+        entry.get("profile_scope") != scope or not isinstance(catalog, dict) or catalog.get("profile_scope") != scope
     ):
-        return None  # Refresh legacy or pre-capability-schema catalogs.
+        return None
+    fingerprint = (entry.get("executable_path"), entry.get("executable_mtime_ns"), entry.get("executable_size"))
+    if fingerprint != _stat_executable(executable):
+        return None
+    cached_at_epoch = entry.get("cached_at_epoch")
     if (
-        not isinstance(catalog, dict)
-        or catalog.get("status") != "live"
+        not _complete_catalog(catalog)
         or catalog.get("executable") != executable
         or catalog.get("version") != version
         or not isinstance(cached_at_epoch, int | float)
@@ -1371,7 +1426,7 @@ def store_catalog_in_cache(
     *,
     cache_path: Path | None = None,
 ) -> None:
-    if catalog.get("status") != "live":
+    if not _complete_catalog(catalog):
         return
     path = cache_path or _attr("default_model_cache_path")()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1390,6 +1445,7 @@ def store_catalog_in_cache(
             )
             platforms[engine] = {
                 "cached_at_epoch": time.time(),
+                "profile_scope": catalog.get("profile_scope"),
                 "executable_path": exec_path or exec_raw,
                 "executable_mtime_ns": exec_mtime_ns,
                 "executable_size": exec_size,
@@ -1418,7 +1474,7 @@ def discover_engine_catalog(
     executable = shutil.which(engine)
     if not executable:
         return _attr("discover_live_engine_catalog")(engine, refresh=refresh)
-    environment = _attr("executor_environment")(engine)
+    environment = _catalog_environment(engine)
     runner_error_cls = _attr("RunnerError", ValueError)
     try:
         if engine == "opencode":
@@ -1429,15 +1485,21 @@ def discover_engine_catalog(
         return _attr("discover_live_engine_catalog")(engine, refresh=refresh, executable=executable)
 
     path = cache_path or _attr("default_model_cache_path")()
-    if not refresh:
+    scope = profile_scope(engine, environment)
+
+    def lookup(*, after: float | None = None) -> dict[str, Any] | None:
+        cache = _attr("read_model_cache")(path)
         cached = _attr("cached_catalog_entry")(
-            _attr("read_model_cache")(path),
+            cache,
             engine,
             executable=executable,
             version=version,
             max_age_seconds=max_age_seconds,
+            scope=scope,
         )
         if cached is not None:
+            if after is not None and cache["platforms"][engine]["cached_at_epoch"] < after:
+                return None
             cached["cache"]["path"] = str(path)
             if engine == "claude":
                 aliases = tuple(
@@ -1450,20 +1512,35 @@ def discover_engine_catalog(
                 ]
             return cached
 
-    catalog = _attr("discover_live_engine_catalog")(
-        engine,
-        refresh=refresh,
-        executable=executable,
-        version=version,
-    )
-    catalog["cache"] = {
-        "status": ("refreshed" if refresh else "miss"),
-        "path": str(path),
-        "age_seconds": 0,
-        "max_age_seconds": max_age_seconds,
-    }
-    _attr("store_catalog_in_cache")(engine, catalog, cache_path=path)
-    return catalog
+        return None
+
+    if not refresh and (hit := lookup()) is not None:
+        return hit
+    # Serialize only misses for this engine. Never hold the shared cache writer
+    # lock while running a CLI. Concurrent forced refreshes share one result.
+    started = time.time()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = path.with_name(f"{path.name}.{engine}.refresh.lock")
+    with lock.open("a+", encoding="utf-8") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if (hit := lookup(after=started if refresh else None)) is not None:
+            return hit
+        catalog = _attr("discover_live_engine_catalog")(
+            engine,
+            refresh=refresh,
+            executable=executable,
+            version=version,
+        )
+        catalog["profile_scope"] = scope
+        catalog["cache"] = {
+            "status": ("refreshed" if refresh else "miss"),
+            "path": str(path),
+            "age_seconds": 0,
+            "max_age_seconds": max_age_seconds,
+        }
+        _attr("store_catalog_in_cache")(engine, catalog, cache_path=path)
+        return catalog
 
 
 def filtered_catalog(catalog: dict[str, Any], *, include_hidden: bool) -> dict[str, Any]:
@@ -1857,7 +1934,7 @@ def select_live_model(
 
 def kiro_effort_metadata(executable: str, catalog: dict[str, Any]) -> dict[str, Any]:
     """Read per-model configuration from ACP session setup without sending a prompt."""
-    environment = _attr("executor_environment")("kiro")
+    environment = _catalog_environment("kiro")
     environment.pop("KIRO_DEFAULT_SETTINGS", None)
     with tempfile.TemporaryDirectory(prefix="orkest-kiro-catalog-") as scratch:
         directory = Path(scratch)
@@ -1911,7 +1988,7 @@ def kiro_login_preflight() -> None:
     executable = shutil.which(engine_binary("kiro"))
     if not executable:
         raise _runner_error("kiro-cli is not on PATH", 13)
-    environment = _attr("executor_environment")("kiro")
+    environment = _catalog_environment("kiro")
     if environment.get("KIRO_API_KEY"):
         return  # The live catalog request validates API-key authentication.
     try:

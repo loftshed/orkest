@@ -8,7 +8,7 @@
  * catalog/family drift, and merges `DEGRADED` silent-nerf warnings from `telemetry.py`.
  */
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs, promisify } from "node:util";
 
@@ -19,7 +19,12 @@ import {
   modelMatchesFamilySelector,
   nativeEngineForModel,
 } from "./families-schema.mjs";
-import { resolveExecutableOnPath, writePublicTariffCache } from "./model-catalog-sync.mjs";
+import {
+  catalogRefreshReason,
+  resolveExecutableOnPath,
+  writeJsonAtomic,
+  writePublicTariffCache,
+} from "./model-catalog-sync.mjs";
 import { shouldUseColor } from "./monitor/render.mjs";
 import { cacheHome } from "./runtime-paths.mjs";
 import { glyphSet, glyphTier, renderPanel, renderTable, tone, wrapText } from "./tui-box.mjs";
@@ -35,7 +40,6 @@ const TELEMETRY_SCRIPT_PATH = path.resolve(import.meta.dirname, "../../src/py/te
 
 const RUN_AGENT_SCRIPT_PATH = path.resolve(import.meta.dirname, "../../src/py/run_agent.py");
 
-const MODELS_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const SEEN_SCHEMA = "orkest.models-seen.v1";
 
 const METRIC_COLUMNS = Object.freeze([
@@ -85,19 +89,18 @@ function readJsonFileSafe(filePath) {
   }
 }
 
-function mapModelArray(items, engineOverride = null) {
+function mapModelArray(items) {
   return items
     .map((item) => {
       if (typeof item === "string") {
-        return engineOverride ? { id: item, engine: engineOverride } : { id: item };
+        return { id: item };
       }
       if (item && typeof item === "object" && typeof item.id === "string") {
-        return engineOverride && !item.engine ? { ...item, engine: engineOverride } : { ...item };
+        return { ...item };
       }
       if (item && typeof item === "object" && typeof item.model === "string") {
         return {
           ...item,
-          ...(engineOverride && !item.engine && { engine: engineOverride }),
           id: item.model,
         };
       }
@@ -106,29 +109,10 @@ function mapModelArray(items, engineOverride = null) {
     .filter(Boolean);
 }
 
-export function extractModelList(catalog) {
+function flatModels(catalog) {
   if (!catalog) return [];
   if (Array.isArray(catalog)) return mapModelArray(catalog);
   if (typeof catalog === "object") {
-    if (Array.isArray(catalog.platforms)) {
-      const merged = [];
-      for (const slot of catalog.platforms) {
-        if (!slot || slot.status !== "live" || !Array.isArray(slot.models)) continue;
-        const visible = slot.models.filter((item) => !item?.hidden);
-        merged.push(...mapModelArray(visible, slot.engine || null));
-      }
-      return merged;
-    }
-    if (catalog.platforms && typeof catalog.platforms === "object") {
-      const merged = [];
-      for (const [engine, slot] of Object.entries(catalog.platforms)) {
-        const inner = slot?.catalog && typeof slot.catalog === "object" ? slot.catalog : slot;
-        if (!inner || inner.status !== "live" || !Array.isArray(inner.models)) continue;
-        const visible = inner.models.filter((item) => !item?.hidden);
-        merged.push(...mapModelArray(visible, inner.engine || engine));
-      }
-      return merged;
-    }
     if (Array.isArray(catalog.models)) return mapModelArray(catalog.models);
     if (Array.isArray(catalog.data)) return mapModelArray(catalog.data);
     if (catalog.models && typeof catalog.models === "object") {
@@ -153,6 +137,187 @@ export function extractModelList(catalog) {
   return [];
 }
 
+// A model ID is only unique within a harness profile. Never infer a profile from
+// a model name, a prior or a legacy unscoped acknowledgement.
+function identity({ engine, profile_scope: scope, id }) {
+  return JSON.stringify([engine ?? null, scope ?? null, id]);
+}
+
+function catalogSnapshot(catalog, { source = "live", observedAt } = {}) {
+  const scopes = new Map();
+  const entries = [];
+  const slots = catalog?.platforms;
+  function add(scope, rows, info = {}) {
+    const key = identity(scope);
+    if (scopes.has(key)) {
+      scopes.get(key).status = "partial";
+      return;
+    }
+    const hidden = new Set();
+    const retired = new Map();
+    let status = source;
+    const at = info.discovered_at ?? catalog?.generated_at ?? observedAt;
+    if ((info.status && info.status !== "live") || info.error || rows.length === 0) {
+      scopes.set(key, { ...scope, at, status: "unknown", hidden, retired });
+      return;
+    }
+    if (
+      info.partial ||
+      info.complete === false ||
+      info.has_more ||
+      info.next_cursor ||
+      info.nextCursor ||
+      info.next_page_token
+    )
+      status = "partial";
+    else if (info.cache?.status === "hit" && source === "live") status = "cached";
+    for (const row of rows) {
+      if (
+        !row.id ||
+        /\s/u.test(row.id) ||
+        (row.engine && row.engine !== scope.engine) ||
+        (row.profile_scope && row.profile_scope !== scope.profile_scope)
+      ) {
+        status = "partial";
+        continue;
+      }
+      if (
+        row.status === "retired" &&
+        typeof row.retirement_source === "string" &&
+        row.retirement_source.trim()
+      )
+        retired.set(row.id, row.retirement_source);
+      else if (row.hidden || row.restricted || row.status === "retired") hidden.add(row.id);
+      else entries.push({ ...row, ...scope });
+    }
+    if (status === "live" && hidden.size === rows.length) status = "restricted";
+    scopes.set(key, { ...scope, at, status, hidden, retired });
+  }
+  if (slots) {
+    for (const [name, slot] of Object.entries(slots)) {
+      const inner = slot?.catalog ?? slot;
+      const engine = inner?.engine ?? (Array.isArray(slots) ? null : name);
+      if (!engine || !inner) continue;
+      const scope = inner.profile_scope ?? slot.profile_scope;
+      const items = Array.isArray(inner.models) ? inner.models : [];
+      const rows = mapModelArray(items);
+      add({ engine, ...(scope && { profile_scope: scope }) }, rows, {
+        ...inner,
+        discovered_at:
+          inner.discovered_at ??
+          (Number.isFinite(slot.cached_at_epoch)
+            ? new Date(slot.cached_at_epoch * 1000).toJSON()
+            : undefined),
+        partial:
+          catalog.partial ||
+          catalog.complete === false ||
+          inner.partial ||
+          rows.length !== items.length ||
+          inner.status !== "live" ||
+          (!Array.isArray(slots) && engine !== name) ||
+          (slot.profile_scope && slot.profile_scope !== scope),
+      });
+    }
+  } else {
+    const models = flatModels(catalog).map((row) => ({
+      ...(catalog.engine && { engine: catalog.engine }),
+      ...(catalog.profile_scope && { profile_scope: catalog.profile_scope }),
+      ...row,
+    }));
+    const groups = Map.groupBy(models, ({ engine, profile_scope }) =>
+      identity({ engine, profile_scope }),
+    );
+    for (const rows of groups.values()) {
+      const { engine, profile_scope } = rows[0];
+      const raw = Array.isArray(catalog) ? catalog : (catalog.models ?? catalog.data);
+      add(
+        { ...(engine && { engine }), ...(profile_scope && { profile_scope }) },
+        rows,
+        Array.isArray(raw) && raw.length !== models.length ? { partial: true } : catalog,
+      );
+    }
+  }
+  return { entries, scopes };
+}
+
+export function extractModelList(catalog) {
+  return catalogSnapshot(catalog).entries;
+}
+
+function reconcileSeen(snapshot, previous, { ack = false, now = Date.now() } = {}) {
+  const baseline = previous?.platforms ? extractModelList(previous) : flatModels(previous);
+  const seen = new Map(baseline.map((row) => [identity(row), row]));
+  const visible = new Set(snapshot.entries.map(identity));
+  const observations = [];
+  let isAcknowledged = false;
+  let isChanged = false;
+  if (ack) {
+    for (const entry of snapshot.entries) {
+      const { engine, profile_scope, id, composite, family_stem, vendor } = entry;
+      const slot = snapshot.scopes.get(identity({ engine, profile_scope }));
+      if (slot.status !== "live" || !(Date.parse(slot.at) <= now)) continue;
+      isAcknowledged = true;
+      // A positive sighting can replace the old unscoped key. Absence cannot.
+      if (engine) seen.delete(identity({ id }));
+      if (profile_scope) seen.delete(identity({ engine, id }));
+      if (!seen.has(identity(entry)))
+        seen.set(identity(entry), { engine, profile_scope, id, composite, family_stem, vendor });
+    }
+  }
+  // A sourced retirement can be the first observation in a new profile.
+  // Keep legacy identities separate. Never infer ownership from a matching name.
+  for (const slot of snapshot.scopes.values()) {
+    if (slot.status !== "live" || !(Date.parse(slot.at) <= now)) continue;
+    for (const id of slot.retired.keys()) {
+      const row = { engine: slot.engine, profile_scope: slot.profile_scope, id };
+      const key = identity(row);
+      if (visible.has(key) || slot.hidden.has(id)) continue;
+      if (!seen.has(key)) seen.set(key, row);
+      if (ack) isAcknowledged = true;
+    }
+  }
+  for (const [key, row] of seen) {
+    const { engine, profile_scope, id } = row;
+    const slot = snapshot.scopes.get(identity({ engine, profile_scope }));
+    const at = Date.parse(slot?.at);
+    const isFresh = slot?.status === "live" && Number.isFinite(at) && at <= now;
+    const isPresent = visible.has(key);
+    const restricted = slot?.hidden.has(id);
+    // Re-reading a snapshot must not turn one absence into two. A successful
+    // observation is scoped to the provider's actual discovery time.
+    if (isFresh && !restricted && (!row.checked_at || at > Date.parse(row.checked_at))) {
+      const next = { ...row, checked_at: slot.at };
+      if (isPresent) {
+        next.last_seen_at = slot.at;
+        next.misses = 0;
+        delete next.retired_at;
+        delete next.retirement_source;
+      } else if (slot.retired.has(id)) {
+        next.retired_at = slot.at;
+        next.retirement_source = slot.retired.get(id);
+      } else next.misses = Math.min(2, (row.misses || 0) + 1);
+      seen.set(key, next);
+      isChanged = true;
+    }
+    if (isPresent) continue;
+    const record = seen.get(key);
+    let status = "unknown";
+    if (record.retired_at) status = "retired";
+    else if (restricted) status = "restricted";
+    else if ((isFresh || slot?.status === "cached") && record.misses >= 2) status = "missing";
+    observations.push({
+      engine,
+      profile_scope,
+      id,
+      status,
+      last_seen_at: record.last_seen_at,
+      checked_at: record.checked_at,
+      retirement_source: record.retirement_source,
+    });
+  }
+  return { acknowledged: isAcknowledged, changed: isChanged, seen, observations };
+}
+
 export function loadBenchmarkPriors(priorsPath = DEFAULT_PRIORS_PATH) {
   const raw = readFileSync(priorsPath, "utf8");
   const parsed = JSON.parse(raw);
@@ -166,51 +331,33 @@ export function loadBenchmarkPriors(priorsPath = DEFAULT_PRIORS_PATH) {
   return parsed;
 }
 
-function isCatalogMissingOrStale(
-  cacheObj,
-  nowMs = Date.now(),
-  maxAgeMs = MODELS_CACHE_MAX_AGE_MS,
-  env = process.env,
-) {
-  if (!cacheObj || typeof cacheObj !== "object" || !cacheObj.platforms) return true;
-  const slots = Array.isArray(cacheObj.platforms)
-    ? cacheObj.platforms.map((item) => ({ catalog: item, cached_at_epoch: nowMs / 1000 }))
-    : Object.values(cacheObj.platforms);
-  const liveSlots = slots.filter((slot) => (slot?.catalog || slot)?.status === "live");
-  if (liveSlots.length === 0) return true;
-  for (const slot of slots) {
-    const inner = slot?.catalog && typeof slot.catalog === "object" ? slot.catalog : slot;
-    if (!inner || inner.status !== "live") continue;
-    const epoch = slot?.cached_at_epoch;
-    if (typeof epoch !== "number" || !Number.isFinite(epoch) || nowMs - epoch * 1000 > maxAgeMs) {
-      return true;
-    }
-    if (
-      typeof slot?.executable_mtime_ns === "number" &&
-      typeof inner.engine === "string" &&
-      inner.engine !== "kiro"
-    ) {
-      const stat = resolveExecutableOnPath(inner.engine, env);
-      if (
-        stat &&
-        (Math.abs(slot.executable_mtime_ns - stat.mtimeNs) > 1000 ||
-          (typeof slot.executable_size === "number" && slot.executable_size !== stat.size))
-      ) {
-        return true;
-      }
-    }
-    const models = Array.isArray(inner.models) ? inner.models : [];
-    if (models.some((item) => !item || !Object.hasOwn(item, "supported_efforts"))) {
-      return true;
-    }
-  }
-  return false;
+function isCatalogMissingOrStale(cache, file, env) {
+  if (!cache?.platforms) return true;
+  const slots = Array.isArray(cache.platforms)
+    ? cache.platforms.map((catalog) => ({
+        catalog,
+        cached_at_epoch:
+          (Date.parse(catalog?.discovered_at ?? cache.generated_at) || statSync(file).mtimeMs) /
+          1000,
+      }))
+    : Object.values(cache.platforms);
+  const now = Date.now();
+  const live = slots.filter((slot) => (slot?.catalog ?? slot)?.status === "live");
+  return (
+    live.length === 0 ||
+    live.some((slot) => {
+      const engine = (slot.catalog ?? slot).engine;
+      const binary = engine ? resolveExecutableOnPath(engine, env) : null;
+      return (slot.executable_path && !binary) || catalogRefreshReason(slot, binary, now);
+    })
+  );
 }
 
 async function refreshModelsCatalog({ cacheDir, env = process.env, refresh = false, execFn } = {}) {
   const args = [
     RUN_AGENT_SCRIPT_PATH,
     "models",
+    "--include-hidden",
     "--engine",
     "codex",
     "--engine",
@@ -234,7 +381,10 @@ async function refreshModelsCatalog({ cacheDir, env = process.env, refresh = fal
 }
 
 function resolvePriorMatch(entry, priorsMap, schema, resolvedSelectors = {}) {
-  if (Object.hasOwn(priorsMap, entry.id)) {
+  if (
+    Object.hasOwn(priorsMap, entry.id) &&
+    (!entry.engine || !priorsMap[entry.id]?.engine || priorsMap[entry.id].engine === entry.engine)
+  ) {
     return { matchedBy: "exact", prior: priorsMap[entry.id], priorId: entry.id };
   }
   const entryEngine =
@@ -278,12 +428,9 @@ export function diffCatalogAgainstSeen(
     priors && typeof priors.models === "object" && !Array.isArray(priors.models)
       ? priors.models
       : priors || {};
-  const liveEntries = extractModelList(liveCatalog);
-  const seenEntries = extractModelList(seenCatalog);
-  const liveIds = new Set(liveEntries.map((item) => item.id));
-  const seenIds = new Set(seenEntries.map((item) => item.id));
-  const priorIds = new Set(Object.keys(priorsMap));
-  const knownIds = seenIds.union(priorIds);
+  const snapshot = options.snapshot ?? catalogSnapshot(liveCatalog);
+  const liveEntries = snapshot.entries;
+  const { seen, observations } = options.reconciled ?? reconcileSeen(snapshot, seenCatalog);
 
   const audit = options.audit || auditCatalogDrift(liveEntries, schema);
   const resolvedSelectors = audit?.resolved_selectors || {};
@@ -302,13 +449,17 @@ export function diffCatalogAgainstSeen(
 
   for (const entry of liveEntries) {
     const { id } = entry;
-    const isNew = !knownIds.has(id);
-    if (isNew) newModels.push(id);
     const match = resolvePriorMatch(entry, priorsMap, schema, resolvedSelectors);
+    // An exact public prior supplies a score, not evidence of access on a profile.
+    const isNew =
+      !seen.has(identity(entry)) && (Boolean(entry.profile_scope) || match?.matchedBy !== "exact");
+    if (isNew) newModels.push(id);
     const prior = match?.prior || null;
     const matchingGroups = telemetryGroups.filter(
       (group) =>
         group &&
+        (!group.engine || !entry.engine || group.engine === entry.engine) &&
+        (entry.profile_scope ?? null) === (group.profile_scope ?? null) &&
         (group.model === id ||
           (Array.isArray(group.requested_models) && group.requested_models.includes(id)) ||
           (prior?.family &&
@@ -316,7 +467,10 @@ export function diffCatalogAgainstSeen(
             group.requested_models.includes(prior.family))),
     );
     const degradedGroup = matchingGroups.find((group) => group.degraded === true);
-    const health = degradedGroup ? "degraded" : "healthy";
+    let health = "unknown";
+    if (degradedGroup) health = "degraded";
+    else if (matchingGroups.some((group) => group.degraded === false && group.quality_runs > 0))
+      health = "healthy";
     const degradationDrop = degradedGroup ? degradedGroup.degradation_drop : 0;
     if (degradedGroup) {
       alertedGroups.add(degradedGroup);
@@ -324,6 +478,7 @@ export function diffCatalogAgainstSeen(
         archetype: degradedGroup.task_archetype,
         degradation_drop: degradationDrop,
         engine: degradedGroup.engine,
+        profile_scope: degradedGroup.profile_scope,
         model: id,
         rolling_14d_runs: degradedGroup.rolling_14d_runs,
         rolling_14d_success_rate: degradedGroup.rolling_14d_success_rate,
@@ -335,6 +490,7 @@ export function diffCatalogAgainstSeen(
     models.push({
       degradation_drop: degradationDrop,
       engine: entry.engine || prior?.engine || nativeEngineForModel(id, schema) || "unknown",
+      ...(entry.profile_scope && { profile_scope: entry.profile_scope }),
       family: prior?.family || null,
       health,
       id,
@@ -348,13 +504,18 @@ export function diffCatalogAgainstSeen(
   for (const group of telemetryGroups) {
     if (!group || group.degraded !== true || alertedGroups.has(group)) continue;
     const hasAlert = alerts.some(
-      (alert) => alert.model === group.model && alert.archetype === group.task_archetype,
+      (alert) =>
+        alert.model === group.model &&
+        alert.archetype === group.task_archetype &&
+        alert.engine === group.engine &&
+        alert.profile_scope === group.profile_scope,
     );
     if (!hasAlert) {
       alerts.push({
         archetype: group.task_archetype,
         degradation_drop: group.degradation_drop ?? 0,
         engine: group.engine,
+        profile_scope: group.profile_scope,
         model: group.model,
         rolling_14d_runs: group.rolling_14d_runs,
         rolling_14d_success_rate: group.rolling_14d_success_rate,
@@ -363,12 +524,25 @@ export function diffCatalogAgainstSeen(
     }
   }
 
-  const deprecatedModels = seenEntries.map((item) => item.id).filter((id) => !liveIds.has(id));
+  const idsWith = (status) =>
+    observations.filter((row) => row.status === status).map((row) => row.id);
+  const deprecatedModels = idsWith("retired");
 
   return {
     alerts,
     audit,
     deprecatedModels,
+    missingModels: idsWith("missing"),
+    observations,
+    scopes: snapshot.scopes
+      .values()
+      .map(({ engine, profile_scope, status, at }) => ({
+        engine,
+        profile_scope,
+        status,
+        at,
+      }))
+      .toArray(),
     models,
     newModels,
   };
@@ -433,8 +607,9 @@ function formatRadarLine(report) {
   const audit = report.audit || {};
   const unresolvedCount = audit.unresolved_tiers?.length || 0;
   const unmappedCount = audit.unmapped_models?.length || 0;
-  const ackTag = report.acknowledged ? " acked" : "";
-  return `radar: tracked=${report.diff.models.length} new=${report.diff.newModels.length} deprecated=${report.diff.deprecatedModels.length} alerts=${report.diff.alerts.length} unresolved=${unresolvedCount} unmapped=${unmappedCount}${ackTag}`;
+  let ackTag = "";
+  if (report.ackRequested) ackTag = report.acknowledged ? " acked" : " ack skipped";
+  return `radar: tracked=${report.diff.models.length} new=${report.diff.newModels.length} deprecated=${report.diff.deprecatedModels.length} missing=${report.diff.missingModels.length} unknown=${report.diff.observations.filter((row) => row.status === "unknown").length} alerts=${report.diff.alerts.length} unresolved=${unresolvedCount} unmapped=${unmappedCount}${ackTag}`;
 }
 
 function formatRadarText(subcommand, report, options = {}) {
@@ -487,6 +662,12 @@ function formatRadarText(subcommand, report, options = {}) {
   const body = [
     `Tracked models: ${report.diff.models.length} | New: ${report.diff.newModels.length} | Deprecated: ${report.diff.deprecatedModels.length}`,
   ];
+  for (const { engine, status, at } of report.diff.scopes) {
+    if (status === "live") continue;
+    body.push(...wrapText(`${engine || "Catalog"}: ${status}${at ? " · " + at : ""}`, bodyWidth));
+  }
+  if (report.ackRequested && !report.acknowledged)
+    body.push("No complete live catalog to acknowledge.");
   if (report.acknowledged && report.seenPath) {
     body.push(tone(`Acknowledged live catalog to ${report.seenPath}.`, "success", hasColor));
   }
@@ -505,6 +686,16 @@ function formatRadarText(subcommand, report, options = {}) {
         bodyWidth,
       ),
     );
+  }
+  for (const status of ["missing", "restricted", "unknown"]) {
+    const rows = report.diff.observations.filter((row) => row.status === status);
+    if (rows.length > 0)
+      body.push(
+        ...wrapText(
+          `${status}: ${rows.map((row) => (row.engine ? row.engine + "/" + row.id : row.id)).join(", ")}`,
+          bodyWidth,
+        ),
+      );
   }
   const audit = report.audit || { unresolved_tiers: [], unmapped_models: [] };
   if ((audit.unresolved_tiers?.length || 0) > 0 || (audit.unmapped_models?.length || 0) > 0) {
@@ -537,29 +728,17 @@ function formatRadarText(subcommand, report, options = {}) {
         ),
       );
     }
+  } else if (
+    report.diff.models.length === 0 ||
+    report.diff.models.some((m) => m.health === "unknown")
+  ) {
+    body.push("Telemetry health unknown for models without matching runs.");
   } else {
     body.push(tone("Telemetry health: all tracked buckets healthy.", "success", hasColor));
   }
   return renderPanel(title, body, width, { color: hasColor, glyphs: glyphSet(tier) })
     .map((line) => line.trimEnd())
     .join("\n");
-}
-
-function writeSeenCatalog(seenPath, liveEntries) {
-  mkdirSync(path.dirname(seenPath), { recursive: true, mode: 0o700 });
-  const payload = {
-    acknowledged_at: new Date().toISOString(),
-    models: liveEntries.map((entry) => ({
-      ...(typeof entry.composite === "boolean" && { composite: entry.composite }),
-      ...(entry.engine && { engine: entry.engine }),
-      ...(entry.family_stem && { family_stem: entry.family_stem }),
-      id: entry.id,
-      ...(entry.vendor && { vendor: entry.vendor }),
-    })),
-    schema: SEEN_SCHEMA,
-  };
-  writeFileSync(seenPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-  return payload;
 }
 
 export async function radarCli(argv = [], options = {}) {
@@ -627,19 +806,21 @@ export async function radarCli(argv = [], options = {}) {
     }
   }
 
+  const isAckRequested = subcommand === "ack" || Boolean(values.ack);
+  let source = "live";
+  let observedAt;
   let liveCatalog = options.liveCatalog;
   if (liveCatalog === undefined) {
     if (values["live-catalog"]) {
       liveCatalog = JSON.parse(readFileSync(values["live-catalog"], "utf8"));
+      observedAt = statSync(values["live-catalog"]).mtime.toISOString();
     } else if (subcommand === "priors" && !values.refresh) {
       liveCatalog = readJsonFileSafe(modelsCachePath) || [];
+      source = "cached";
     } else {
       const cached = readJsonFileSafe(modelsCachePath);
-      const shouldForceRefresh = Boolean(values.refresh) || subcommand === "sync";
-      if (
-        shouldForceRefresh ||
-        isCatalogMissingOrStale(cached, Date.now(), MODELS_CACHE_MAX_AGE_MS, env)
-      ) {
+      const shouldForceRefresh = isAckRequested || Boolean(values.refresh) || subcommand === "sync";
+      if (shouldForceRefresh || isCatalogMissingOrStale(cached, modelsCachePath, env)) {
         try {
           liveCatalog = await refreshModelsCatalog({
             cacheDir,
@@ -648,20 +829,13 @@ export async function radarCli(argv = [], options = {}) {
             refresh: shouldForceRefresh,
           });
         } catch {
+          source = "offline";
           liveCatalog = cached || [];
         }
       } else {
+        source = "cached";
         liveCatalog = cached;
       }
-    }
-  }
-
-  let seenCatalog = options.seenCatalog;
-  if (seenCatalog === undefined) {
-    if (values["seen-catalog"]) {
-      seenCatalog = JSON.parse(readFileSync(values["seen-catalog"], "utf8"));
-    } else {
-      seenCatalog = readJsonFileSafe(seenCachePath) || [];
     }
   }
 
@@ -684,16 +858,35 @@ export async function radarCli(argv = [], options = {}) {
     }
   }
 
-  const liveEntries = extractModelList(liveCatalog);
-  const audit = options.audit || auditCatalogDrift(liveEntries, familiesSchema);
-  const isAckRequested = subcommand === "ack" || Boolean(values.ack);
-  let hasAcknowledged = false;
-  if (isAckRequested) {
-    seenCatalog = writeSeenCatalog(seenCachePath, liveEntries);
-    hasAcknowledged = true;
+  const supplied =
+    options.seenCatalog ??
+    (values["seen-catalog"] ? JSON.parse(readFileSync(values["seen-catalog"], "utf8")) : undefined);
+  const seenCatalog =
+    supplied ?? (existsSync(seenCachePath) ? JSON.parse(readFileSync(seenCachePath, "utf8")) : []);
+  const now = Date.now();
+  const snapshot = catalogSnapshot(liveCatalog, {
+    source,
+    observedAt: observedAt ?? (source === "live" ? new Date(now).toISOString() : undefined),
+  });
+  const reconciled = reconcileSeen(snapshot, seenCatalog, { ack: isAckRequested, now });
+  const hasAcknowledged = reconciled.acknowledged;
+  if (
+    hasAcknowledged ||
+    (supplied === undefined &&
+      !values["live-catalog"] &&
+      seenCatalog.schema === SEEN_SCHEMA &&
+      reconciled.changed)
+  ) {
+    writeJsonAtomic(seenCachePath, {
+      schema: SEEN_SCHEMA,
+      acknowledged_at: hasAcknowledged ? new Date(now).toISOString() : seenCatalog.acknowledged_at,
+      models: reconciled.seen.values().toArray(),
+    });
   }
-
+  const audit = options.audit || auditCatalogDrift(snapshot.entries, familiesSchema);
   const diff = diffCatalogAgainstSeen(liveCatalog, seenCatalog, priors, {
+    snapshot,
+    reconciled,
     audit,
     schema: familiesSchema,
     telemetry,
@@ -701,6 +894,7 @@ export async function radarCli(argv = [], options = {}) {
   const archetypes = buildArchetypePriors(priors);
   const installedEngines = options.installedEngines || detectInstalledEngines(env);
   const report = {
+    ackRequested: isAckRequested,
     acknowledged: hasAcknowledged,
     archetypes,
     audit,

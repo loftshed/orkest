@@ -400,13 +400,38 @@ WORK_INTERACTIVE_OUTPUT = object_schema(
         "updatedAt": {"type": "string", "format": "date-time"},
         "ready": _BOOL,
         "unmetDependencies": _STR_ARRAY,
+        "leaseExpired": _BOOL,
+        "checkpointRevision": _NULLABLE_INT,
+        "leaseTtlSeconds": _NULLABLE_INT,
+        "leaseExpiresAt": _NULLABLE_STR,
+        "handoff": {
+            "anyOf": [
+                object_schema(
+                    {
+                        **dict.fromkeys(work.HANDOFF_LIST_FIELDS, _STR_ARRAY),
+                        work.HANDOFF_TEXT_FIELD: _STR,
+                    }
+                ),
+                _NULL,
+            ]
+        },
         "ownerPresent": _BOOL,
         "integratorPresent": _BOOL,
-        "recoveryNeeded": {"anyOf": [{"type": "string", "enum": ["owner_absent", "integrator_absent"]}, _NULL]},
+        "recoveryNeeded": {
+            "anyOf": [{"type": "string", "enum": ["owner_absent", "integrator_absent", "lease_expired"]}, _NULL]
+        },
         "transfer": {"anyOf": [WORK_PEER_OUTPUT, _NULL]},
         "recovery": {
             "anyOf": [
                 object_schema({"previousOwner": WORK_PEER_OUTPUT, "revision": _INT, **_str_props("note", "at")}),
+                object_schema(
+                    {
+                        "previousOwner": WORK_PEER_OUTPUT,
+                        "revision": _INT,
+                        "at": _STR,
+                        "reason": {"type": "string", "enum": ["lease_expired", "owner_absent"]},
+                    }
+                ),
                 _NULL,
             ]
         },

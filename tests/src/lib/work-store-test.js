@@ -4,6 +4,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -164,6 +165,47 @@ test("explicit quiesced migration activates one SQLite store and preserves the s
   });
 });
 
+test("updates compare the entire prior record, including unversioned lease renewals", () => {
+  const prior = item("lease", {
+    revision: 2,
+    owner: { session: "worker" },
+    state: "claimed",
+    leaseTtlSeconds: 900,
+    leaseExpiresAt: "2026-01-01T00:15:00Z",
+  });
+  const root = rootWithBoard([prior]);
+  migrateWorkStore(root, { quiesced: true });
+  const renewed = { ...prior, leaseExpiresAt: "2026-01-01T00:25:00Z" };
+  const change = {
+    op: "update",
+    action: "renew",
+    event: false,
+    expectedData: prior,
+    expectedRevision: 2,
+    item: renewed,
+  };
+  const write = (...changes) => workStoreBridge(root, "apply", { changes });
+  for (const overrides of [
+    { expectedData: undefined },
+    { expectedRevision: undefined },
+    { expectedRevision: 1 },
+    { action: "claim", event: true },
+    { item: { ...renewed, state: "accepted" } },
+    { item: { ...renewed, owner: { session: "new" } } },
+    { item: { ...renewed, leaseExpiresAt: null } },
+    { item: { ...renewed, leaseTtlSeconds: 60_000 } },
+  ])
+    expect(() => write({ ...change, ...overrides })).toThrow(/work revision|workboard renewal/);
+  expect(() => write(change, change)).toThrow(/revision conflict/);
+  expect(workStoreBridge(root, "get", { id: prior.id })).toEqual(prior);
+  expect(write(change)).toEqual({ applied: 1 });
+  expect(() =>
+    write({ ...change, action: "checkpoint", event: true, item: { ...prior, revision: 3 } }),
+  ).toThrow(/revision conflict/);
+  expect(workStoreBridge(root, "get", { id: prior.id })).toEqual(renewed);
+  expect(workStoreStatus(root).events).toBe(1);
+});
+
 test("rollback requires quiescence, exports current work, and never restores the old snapshot", async () => {
   const root = rootWithBoard([item("one")]);
   migrateWorkStore(root, { quiesced: true });
@@ -179,6 +221,7 @@ test("rollback requires quiescence, exports current work, and never restores the
           leaseExpiresAt: "2026-01-01T00:15:00Z",
         }),
         expectedRevision: 1,
+        expectedData: item("one"),
         op: "update",
       },
       {
@@ -426,4 +469,56 @@ test("retries after interruption while staging a writer fence", () => {
   mkdirSync(path.join(work, ".work-fence-interrupted"));
   expect(migrateWorkStore(root, { quiesced: true }).items).toBe(1);
   expect(readFileSync(path.join(work, "board.json", "fence"), "utf8")).toBe(WORK_STORE_FENCE_TEXT);
+});
+
+test("warns near capacity and exports verified private snapshots without overwriting", async () => {
+  const items = Array.from({ length: 922 }, (_, index) => item(String(index)));
+  const root = rootWithBoard(items);
+  expect(workStoreStatus(root)).toMatchObject({ capacityWarning: true, remainingSlots: 102 });
+  const target = path.join(temp(), "snapshot.json");
+  const args = ["export", "--base", root, "--output"];
+  await expect(command([...args, path.join(root, "invalid")])).rejects.toThrow(/outside/);
+  const { result, output } = await command([...args, target]);
+  expect(output).not.toContain("fingerprint");
+  expect(result.sha256).toMatch(/^[a-f0-9]{64}$/);
+  expect(lstatSync(target).mode & 0o077).toBe(0);
+  expect(readFileSync(target)).toEqual(board(items));
+  await expect(command([...args, target])).rejects.toThrow(/EEXIST/);
+  const small = rootWithBoard();
+  migrateWorkStore(small, { quiesced: true });
+  const copy = target + ".active";
+  await command(["export", "--base", small, "--output", copy]);
+  expect(readFileSync(copy)).toEqual(board([item("one")]));
+  expect(workStoreStatus(small)).toMatchObject({ active: true, capacityWarning: false });
+});
+
+test("a failed snapshot write leaves no published file and can retry exclusively", async () => {
+  const root = rootWithBoard();
+  const directory = temp();
+  const target = path.join(directory, "board.json");
+  const failure = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+ import fs from "node:fs";
+ import {syncBuiltinESMExports} from "node:module";
+ import {workStoreCommand} from "${new URL("../../../src/bin/work-store.mjs", import.meta.url).href}";
+ fs.writeFileSync=()=>{throw new Error("snapshot write failed")};
+ syncBuiltinESMExports();
+ await workStoreCommand(process.argv.slice(1));
+ `,
+      "export",
+      "--base",
+      root,
+      "--output",
+      target,
+    ],
+    { encoding: "utf8" },
+  );
+  expect(failure.stderr).toContain("snapshot write failed");
+  expect(readdirSync(directory)).toEqual([]);
+  await command(["export", "--base", root, "--output", target]);
+  expect(readFileSync(target)).toEqual(board([item("one")]));
 });

@@ -82,6 +82,18 @@ class RepoEnvPropagationTests(unittest.TestCase):
         self.assertEqual(repo_env.bootstrap_worktree_env(linked, overwrite=False), [])
         self.assertEqual((linked / ".env.local").read_text(encoding="utf-8"), "APP_PORT=9999\n")
 
+    def test_opencode_profile_is_independent_of_repo_defaults(self):
+        keys = ("XDG_CONFIG_HOME", "XDG_DATA_HOME")
+        (self.main_repo / ".env").write_text("".join(f"{key}=/tmp/untrusted\n" for key in keys))
+        with mock.patch.dict(os.environ):
+            for key in keys:
+                os.environ.pop(key, None)
+            for defaults in ({}, dict.fromkeys(keys, "/tmp/selected")):
+                os.environ.update(defaults)
+                actual = RUNNER.executor_environment("opencode", self.main_repo)
+                for key in keys:
+                    self.assertEqual(actual.get(key), defaults.get(key))
+
     def test_executor_environment_and_verification_apply_safe_dotenv_defaults_and_respect_isolation(self) -> None:
         # Tracked .env in a cloned repo must never auto-inject into process environments.
         tracked_repo = self.root / "tracked-repo"

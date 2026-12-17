@@ -69,7 +69,7 @@ describe("ork radar and benchmark priors", () => {
     expect(livePriorsOut.stdout).not.toMatch(/(?:^|[\s|(])0\.0%/);
   });
 
-  it("identifies new and deprecated models and merges silent-nerf telemetry health", () => {
+  it("identifies new models and treats unexplained absences as unknown and merges silent-nerf telemetry health", () => {
     const priors = loadBenchmarkPriors();
     const liveCatalog = ["claude-opus-5-5", "gpt-6-sol", "claude-opus-6-0-preview"];
     const seenCatalog = ["claude-opus-5-5", "gpt-6-sol", "gpt-5.5-legacy"];
@@ -90,7 +90,8 @@ describe("ork radar and benchmark priors", () => {
 
     const diff = diffCatalogAgainstSeen(liveCatalog, seenCatalog, priors, { telemetry });
     expect(diff.newModels).toEqual(["claude-opus-6-0-preview"]);
-    expect(diff.deprecatedModels).toEqual(["gpt-5.5-legacy"]);
+    expect(diff.deprecatedModels).toEqual([]);
+    expect(diff.observations).toMatchObject([{ id: "gpt-5.5-legacy", status: "unknown" }]);
     const sol = diff.models.find((item) => item.id === "gpt-6-sol");
     expect(sol.health).toBe("degraded");
     expect(sol.degradation_drop).toBe(0.45);
@@ -100,6 +101,170 @@ describe("ork radar and benchmark priors", () => {
       model: "gpt-6-sol",
       status: "DEGRADED",
     });
+  });
+
+  it("keeps model IDs, prior matches and telemetry scoped to their actual harness and profile", () => {
+    const old = { engine: "codex", id: "shared", profile_scope: "a" };
+    const changed = [
+      { ...old, engine: "agy" },
+      { ...old, profile_scope: "b" },
+    ];
+    const r = diffCatalogAgainstSeen(
+      changed,
+      [old],
+      { models: { shared: { engine: "claude" } } },
+      { groups: [{ ...old, model: "shared", degraded: true }] },
+    );
+    expect(r.models).toMatchObject(
+      changed.map((row) => ({ ...row, status: "new", prior: null, health: "unknown" })),
+    );
+    expect(r.deprecatedModels).toEqual([]);
+    expect(r.observations).toMatchObject([{ ...old, status: "unknown" }]);
+    expect(diffCatalogAgainstSeen([], [old]).deprecatedModels).toEqual([]);
+  });
+
+  it("keeps scoped retirements separate from pre-upgrade history and persists them on ack", async () => {
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "radar-scope-"));
+    temporary.push(cacheDir);
+    const filename = path.join(cacheDir, "models-seen.json");
+    fs.writeFileSync(filename, JSON.stringify([{ id: "legacy", engine: "codex" }]));
+    const liveCatalog = {
+      platforms: [
+        {
+          engine: "codex",
+          profile_scope: "a",
+          status: "live",
+          discovered_at: "2025-01-01T00:00:00Z",
+          models: [{ id: "legacy", status: "retired", retirement_source: "vendor" }],
+        },
+      ],
+    };
+    const { data } = await radarCli(["ack"], { cacheDir, liveCatalog, telemetry: { groups: [] } });
+    expect(data.diff.deprecatedModels).toEqual(["legacy"]);
+    expect(data.diff.observations).toMatchObject([
+      { status: "unknown" },
+      { status: "retired", profile_scope: "a" },
+    ]);
+    expect(JSON.parse(fs.readFileSync(filename, "utf8")).models[1].retirement_source).toBe(
+      "vendor",
+    );
+  });
+
+  it("does not mix profile health or legacy groups", () => {
+    const shared = { engine: "codex", id: "example" };
+    const groups = [
+      { engine: "codex", model: "example", degraded: true, profile_scope: "a" },
+      { engine: "codex", model: "example", quality_runs: 4, degraded: false, profile_scope: "b" },
+    ];
+    const diff = diffCatalogAgainstSeen(
+      ["a", "b", "c"].map((scope) => ({ ...shared, profile_scope: scope })),
+      [],
+      {},
+      { groups },
+    );
+    expect(diff.models.map((m) => m.health)).toEqual(["degraded", "healthy", "unknown"]);
+    expect(diff.alerts[0].profile_scope).toBe("a");
+  });
+
+  it("counts only distinct complete misses, retains failed scopes, and clears tombstones on reappearance", async () => {
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "radar-observe-"));
+    temporary.push(cacheDir);
+    const filename = path.join(cacheDir, "models-seen.json");
+    const baseline = () => JSON.parse(fs.readFileSync(filename, "utf8"));
+    const slot = (models, day = 1, extra = {}) => ({
+      models,
+      status: "live",
+      engine: "codex",
+      profile_scope: "a",
+      discovered_at: `2025-04-0${day}T00:00:00Z`,
+      ...extra,
+    });
+    const run = async (cmd, ...platforms) =>
+      (await radarCli([cmd], { cacheDir, liveCatalog: { platforms }, telemetry: { groups: [] } }))
+        .data;
+    const other = slot(["elsewhere"], 1, { engine: "agy", profile_scope: "b" });
+    await run("ack", slot(["first"]), other);
+    const old = baseline();
+    for (const invalid of [
+      slot([], 2),
+      slot(["truncated"], 2, { next_cursor: "next" }),
+      slot(["partial"], 2, { partial: true }),
+      slot(["hidden"], 2, { status: "failed" }),
+      slot(["revision"], 2, { cache: { status: "hit" } }),
+    ]) {
+      const failed = await run("ack", invalid);
+      expect(failed.acknowledged).toBe(false);
+      expect(baseline()).toEqual(old);
+    }
+    const hidden = await run("diff", slot([{ id: "first", hidden: true }, "other"], 2));
+    expect(hidden.diff.observations[0].status).toBe("restricted");
+    expect(baseline()).toEqual(old);
+    const changed = await run("ack", slot(["renamed"], 3), {
+      ...other,
+      status: "not_installed",
+      models: [],
+    });
+    expect(changed.acknowledged).toBe(true);
+    expect(baseline().models[1]).toEqual(old.models[1]);
+    expect((await run("diff", slot(["renamed"], 3))).diff.missingModels).toEqual([]);
+    const missing = await run("diff", slot(["renamed"], 4));
+    expect(missing.diff.missingModels).toEqual(["first"]);
+    expect(missing.diff.deprecatedModels).toEqual([]);
+    const retired = await run(
+      "diff",
+      slot(["renamed", { id: "first", status: "retired", retirement_source: "provider" }], 5),
+    );
+    expect(retired.diff.deprecatedModels).toEqual(["first"]);
+    expect(retired.diff.observations[0].retirement_source).toBe("provider");
+    const back = await run("diff", slot(["first", "renamed"], 6));
+    expect(back.diff.deprecatedModels).toEqual([]);
+    expect(back.diff.missingModels).toEqual([]);
+    expect(baseline().models[0]).toMatchObject({ id: "first", misses: 0 });
+    expect(baseline().models[0].retired_at).toBeUndefined();
+  });
+
+  it("rejects offline acknowledgement without overwriting the old unscoped baseline", async () => {
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "radar-offline-"));
+    temporary.push(cacheDir);
+    const seenFile = path.join(cacheDir, "models-seen.json");
+    const prior = JSON.stringify({ schema: "orkest.models-seen.v1", models: [{ id: "legacy" }] });
+    fs.writeFileSync(seenFile, prior);
+    fs.writeFileSync(
+      path.join(cacheDir, "models-v1.json"),
+      JSON.stringify({ platforms: { codex: { catalog: { status: "live", models: ["cached"] } } } }),
+    );
+    const res = await radarCli(["ack", "--line"], {
+      cacheDir,
+      telemetry: { groups: [] },
+      refreshCatalog: async () => {
+        throw new Error("offline");
+      },
+    });
+    expect(res.data.acknowledged).toBe(false);
+    expect(res.data.diff.scopes[0].status).toBe("offline");
+    expect(res.stdout).toContain("ack skipped");
+    expect(fs.readFileSync(seenFile, "utf8")).toBe(prior);
+    const profile = (name) => ({
+      cacheDir,
+      telemetry: { groups: [] },
+      liveCatalog: {
+        platforms: [
+          {
+            status: "live",
+            engine: "codex",
+            profile_scope: name,
+            models: ["legacy", "gpt-6-astra"],
+          },
+        ],
+      },
+    });
+    await radarCli(["ack"], profile("a"));
+    const second = await radarCli(["diff"], profile("b"));
+    expect(second.data.diff.newModels).toEqual(["legacy", "gpt-6-astra"]);
+    expect(second.data.diff.missingModels).toEqual([]);
+    await radarCli(["ack"], profile("b"));
+    const items = JSON.parse(fs.readFileSync(seenFile, "utf8")).models;
+    expect(items.map(({ profile_scope }) => profile_scope)).toEqual(["a", "a", "b", "b"]);
   });
 
   it("supports radarCli status, diff, and priors in text and JSON modes", async () => {
@@ -132,7 +297,7 @@ describe("ork radar and benchmark priors", () => {
       seenCatalog: ["claude-opus-5-5", "gpt-5.5-retired"],
       telemetry,
     });
-    expect(textRes.stdout).toContain("Deprecated models: gpt-5.5-retired");
+    expect(textRes.stdout).toContain("unknown: gpt-5.5-retired");
     expect(textRes.stdout).toContain("[DEGRADED] claude-opus-5-5 on structural-refactor");
 
     const priorsRes = await radarCli(["priors"], { telemetry: { groups: [] } });
@@ -272,6 +437,11 @@ describe("ork radar and benchmark priors", () => {
     // Explicit `ork radar ack` writes models-seen.json and clears newModels on subsequent diff.
     const ackRes = await radarCli(["ack", "--line"], {
       cacheDir,
+      refreshCatalog: async (args) => {
+        expect(args).toContain("--include-hidden");
+        expect(args).toContain("--refresh");
+        return freshCatalog;
+      },
       installedEngines: ["codex", "agy"],
       runsDir,
       telemetry: { groups: [] },
@@ -400,6 +570,12 @@ describe("ork radar and benchmark priors", () => {
       reason: "fresh",
       stale: false,
     });
+
+    for (const time of [nowMs - 1000, nowMs + 24 * 60 * 60 * 1000]) {
+      expect(
+        isModelCatalogStaleOrUpgraded({ cacheDir, engines: ["codex"], env, nowMs: time }),
+      ).toMatchObject({ reason: "expired_codex", stale: true });
+    }
 
     // Upgrading the CLI binary on disk invalidates the catalog immediately without spawning --version.
     fs.writeFileSync(codexBin, "#!/bin/sh\necho codex 0.178.0-upgraded\n", { mode: 0o755 });

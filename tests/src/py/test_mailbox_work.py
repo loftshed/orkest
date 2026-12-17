@@ -184,6 +184,9 @@ class WorkTests(unittest.TestCase):
             [absent["state"], absent["owner"]["session"], absent["recoveryNeeded"]],
             ["claimed", "worker", "owner_absent"],
         )
+        for action in ("claim", "reclaim"):
+            with self.assertRaisesRegex(mailbox.MailboxError, "already claimed"):
+                self.change(absent, self.other, action)
         with self.assertRaisesRegex(mailbox.MailboxError, "integrator"):
             self.change(absent, self.other, "recover", note="Inspected checkout")
         with self.assertRaisesRegex(mailbox.MailboxError, "note"):
@@ -495,6 +498,12 @@ class WorkTests(unittest.TestCase):
             self.assertEqual(reclaimed["recovery"]["previousOwner"]["session"], "worker")
             self.assertEqual(reclaimed["recovery"]["reason"], "lease_expired")
 
+            from mailbox_mcp import WORK_INTERACTIVE_OUTPUT
+
+            self.assertEqual(set(reclaimed), set(WORK_INTERACTIVE_OUTPUT["properties"]))
+            alternatives = WORK_INTERACTIVE_OUTPUT["properties"]["recovery"]["anyOf"]
+            self.assertIn(set(reclaimed["recovery"]), [set(schema.get("properties", {})) for schema in alternatives])
+
             # Zombie previous owner attempting late write with old revision fails CAS with revision conflict.
             with self.assertRaisesRegex(mailbox.MailboxError, "work revision conflict: current revision"):
                 self.change(renewed, self.worker, "checkpoint", next_step="Late zombie write")
@@ -536,6 +545,17 @@ class WorkTests(unittest.TestCase):
                 "blockers": [],
                 "verification_command_run": "pytest -n 2",
             },
+        )
+        from mailbox_mcp import WORK_INTERACTIVE_OUTPUT
+
+        properties = WORK_INTERACTIVE_OUTPUT["properties"]
+        self.assertEqual(set(checkpointed), set(properties))
+        self.assertEqual(checkpointed["checkpointRevision"], checkpointed["revision"])
+        self.assertTrue(
+            any(
+                "owner_absent" in v.get("properties", {}).get("reason", {}).get("enum", [])
+                for v in properties["recovery"]["anyOf"]
+            )
         )
         self.assertEqual(checkpointed["owner"]["session"], "worker-after-clear")
         self.assertEqual(

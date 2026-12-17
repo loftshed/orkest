@@ -215,6 +215,15 @@ export function checkOrcaManifest(root = REPO_ROOT) {
 
 export function validate(root = REPO_ROOT) {
   const errors = [];
+  const architecture = path.join(root, "docs", "ARCHITECTURE.md");
+  if (fs.existsSync(architecture)) {
+    const source = fs.readFileSync(architecture, "utf8");
+    for (const [, target] of source.matchAll(/\]\((\.{1,2}\/[^)#]+)(?:#[^)]*)?\)/gu)) {
+      if (!fs.existsSync(path.resolve(path.dirname(architecture), target))) {
+        errors.push(`docs/ARCHITECTURE.md: ${target} does not exist`);
+      }
+    }
+  }
   const context = { commandNames: orkestCommandNames(root), errors, root };
   // Orkest installs through install.sh; a Claude Code plugin manifest or marketplace must not return.
   const pluginsRoot = path.join(root, "plugins");

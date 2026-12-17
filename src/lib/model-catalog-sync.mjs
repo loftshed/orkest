@@ -40,7 +40,7 @@ function readJsonSafe(filePath) {
   }
 }
 
-function writeJsonAtomic(filePath, payload) {
+export function writeJsonAtomic(filePath, payload) {
   mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
@@ -71,6 +71,34 @@ export function resolveExecutableOnPath(binaryName, env = process.env) {
   return null;
 }
 
+export function catalogRefreshReason(
+  slot,
+  binary,
+  nowMs,
+  maxAgeMs = DEFAULT_MODEL_CATALOG_MAX_AGE_MS,
+) {
+  const inner = slot?.catalog ?? slot;
+  if (
+    inner?.status !== "live" ||
+    !Array.isArray(inner.models) ||
+    inner.models.length === 0 ||
+    inner.models.some((item) => !item || !Object.hasOwn(item, "supported_efforts"))
+  )
+    return "missing";
+  const epoch = slot.cached_at_epoch;
+  if (!Number.isFinite(epoch) || epoch * 1000 > nowMs || nowMs - epoch * 1000 >= maxAgeMs)
+    return "expired";
+  if (
+    binary &&
+    ((slot.executable_path && slot.executable_path !== binary.path) ||
+      (Number.isFinite(slot.executable_mtime_ns) &&
+        Math.abs(slot.executable_mtime_ns - binary.mtimeNs) > 1000) ||
+      (Number.isFinite(slot.executable_size) && slot.executable_size !== binary.size))
+  )
+    return "upgraded";
+  return null;
+}
+
 export function isModelCatalogStaleOrUpgraded({
   cacheDir,
   engines = MONITORED_ENGINES,
@@ -94,26 +122,8 @@ export function isModelCatalogStaleOrUpgraded({
     const slot = Array.isArray(platforms)
       ? platforms.find((item) => item?.engine === engine)
       : platforms[engine];
-    const inner = slot?.catalog && typeof slot.catalog === "object" ? slot.catalog : slot;
-    if (!inner || inner.status !== "live") {
-      return { engine, reason: `missing_${engine}`, stale: true };
-    }
-    const cachedEpoch = slot?.cached_at_epoch;
-    if (
-      typeof cachedEpoch !== "number" ||
-      !Number.isFinite(cachedEpoch) ||
-      nowMs - cachedEpoch * 1000 > maxAgeMs
-    ) {
-      return { engine, reason: `expired_${engine}`, stale: true };
-    }
-    const recordedMtime = slot?.executable_mtime_ns;
-    const recordedSize = slot?.executable_size;
-    if (
-      (typeof recordedMtime === "number" && Math.abs(recordedMtime - binaryStat.mtimeNs) > 1000) ||
-      (typeof recordedSize === "number" && recordedSize !== binaryStat.size)
-    ) {
-      return { engine, reason: `upgraded_${engine}`, stale: true };
-    }
+    const reason = catalogRefreshReason(slot, binaryStat, nowMs, maxAgeMs);
+    if (reason) return { engine, reason: `${reason}_${engine}`, stale: true };
   }
 
   if (!hasAnyInstalled) {

@@ -1,11 +1,16 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { readFoundryState, writeFoundryState } from "../../../src/lib/foundry.mjs";
+import {
+  foundryRunIdentity,
+  readFoundryState,
+  writeFoundryState,
+} from "../../../src/lib/foundry.mjs";
 import {
   acquireNextLock,
   buildRepairDispatchSpec,
@@ -145,13 +150,29 @@ describe("ork next lock, ledger, and repair spec builder", () => {
     expect(readNextLedger(repoRoot, { env }).worktrees["wt-101"].status).toBe("merged");
   });
 
-  it("uses warm session resume (--session --resume-result) for healthy repair states and fresh cross-vendor reset for worker_failed", () => {
+  it("uses warm session resume (--session --resume-result) for healthy repair states and fresh cross-vendor reset for worker_failed", async () => {
+    const root = await makeTempDir("ork-resume-");
+    const resultPath = path.join(root, "result.json");
+    const receipt = {
+      schema: "agent-executor.result.v2",
+      repository: "/tmp/wt-101",
+      engine: "codex",
+      model: "gpt-example",
+      requested_model: "gpt:sol",
+      session_id: "session-101",
+      profile_scope: "scope",
+      task_fingerprint: "task",
+    };
+    await writeFile(resultPath, JSON.stringify(receipt));
+    const specPath = path.join(root, "task-spec.json");
+    await writeFile(specPath, "{}");
+    const taskSpecSha256 = createHash("sha256").update("{}").digest("hex");
     const baseWorktree = {
       allowPaths: ["plugins/orchestrate/lib/next.mjs"],
       archetype: "debug-invariants",
       engine: "codex",
       slug: "wt-101",
-      taskSpecPath: "/tmp/wt-101/task-spec.json",
+      taskSpecPath: specPath,
       verifyCommand: "vitest run tests/plugins/orchestrate/next-test.js",
       worktreePath: "/tmp/wt-101",
     };
@@ -161,7 +182,7 @@ describe("ork next lock, ledger, and repair spec builder", () => {
       lastRun: {
         engine: "codex",
         model: "gpt:sol",
-        resultPath: "/tmp/runs/run-101/result.json",
+        resultPath,
         sessionId: "session-101",
         status: "completed",
       },
@@ -173,13 +194,58 @@ describe("ork next lock, ledger, and repair spec builder", () => {
     expect(warmSpec.mode).toBe("warm_resume");
     expect(warmSpec.engine).toBe("codex");
     expect(warmSpec.sessionId).toBe("session-101");
-    expect(warmSpec.resumeResultPath).toBe("/tmp/runs/run-101/result.json");
+    expect(warmSpec.resumeResultPath).toBe(resultPath);
     expect(warmSpec.args).toContain("--session");
     expect(warmSpec.args).toContain("session-101");
     expect(warmSpec.args).toContain("--resume-result");
-    expect(warmSpec.args).toContain("/tmp/runs/run-101/result.json");
+    expect(warmSpec.args).toContain(resultPath);
     expect(warmSpec.prompt).toContain("AssertionError: expected 1 to be 2");
 
+    const parsed = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        "import sys;sys.path.insert(0,'src/py');import run_agent; a=run_agent.parse_args(sys.argv[1:]);print(run_agent.repair_brief(a,'task'))",
+        ...warmSpec.args,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(parsed.status, parsed.stderr).toBe(0);
+    expect(parsed.stdout).toContain("AssertionError: expected 1 to be 2");
+    expect(warmSpec.model).toBe("gpt-example");
+    expect(warmSpec.args).toContain("--repair-context");
+    const lastRun = { engine: "codex", sessionId: "session-101", resultPath, accountId: "pinned" };
+    expect(buildRepairDispatchSpec(baseWorktree, { lastRun }).mode).toBe("blocked");
+    await writeFile(resultPath, JSON.stringify({ ...receipt, account_id: "pinned" }));
+    const bound = buildRepairDispatchSpec(baseWorktree, { lastRun });
+    expect(bound.model).toBe("gpt-example");
+    expect(bound.args).toContain("pinned");
+    for (const patch of [
+      { engine: "claude" },
+      { sessionId: "changed" },
+      { model: "wrong" },
+      { resultPath: "/missing/result.json" },
+    ]) {
+      expect(
+        buildRepairDispatchSpec(baseWorktree, { lastRun: { ...lastRun, ...patch } }),
+      ).toMatchObject({ mode: "blocked" });
+    }
+    expect(buildRepairDispatchSpec(baseWorktree, { lastRun, status: "worker_failed" }).mode).toBe(
+      "blocked",
+    );
+    const pinned = buildRepairDispatchSpec(baseWorktree, {
+      taskSpecSha256,
+      lastRun: { ...lastRun, model: receipt.model },
+      status: "worker_failed",
+    });
+    expect(pinned).toMatchObject({
+      mode: "fresh_reset",
+      accountId: "pinned",
+      engine: "codex",
+      model: receipt.model,
+    });
+    await writeFile(resultPath, JSON.stringify(receipt));
     // Review changes requested also uses warm resume when session exists:
     const reviewWarmSpec = buildRepairDispatchSpec(baseWorktree, {
       attemptCount: 1,
@@ -187,7 +253,7 @@ describe("ork next lock, ledger, and repair spec builder", () => {
       lastRun: {
         engine: "codex",
         model: "gpt:sol",
-        resultPath: "/tmp/runs/run-101/result.json",
+        resultPath,
         sessionId: "session-101",
         status: "completed",
       },
@@ -199,11 +265,12 @@ describe("ork next lock, ledger, and repair spec builder", () => {
 
     // worker_failed uses fresh_reset on an alternate cross-vendor route without --session:
     const freshSpec = buildRepairDispatchSpec(baseWorktree, {
+      taskSpecSha256,
       attemptCount: 1,
       lastRun: {
         engine: "codex",
         model: "gpt:sol",
-        resultPath: "/tmp/runs/run-101/result.json",
+        resultPath,
         sessionId: "session-101",
         status: "failed",
       },
@@ -211,6 +278,22 @@ describe("ork next lock, ledger, and repair spec builder", () => {
       status: "worker_failed",
       verification: { reason: "Builder timed out" },
     });
+    const previous = foundryRunIdentity(
+      { engine: "opencode", model: "example", account_id: "pinned", variant: "max" },
+      {},
+      "failed",
+    );
+    const failed = { lastRun: previous, status: "worker_failed" };
+    expect(buildRepairDispatchSpec(baseWorktree, failed).mode).toBe("blocked");
+    const retry = buildRepairDispatchSpec(baseWorktree, { ...failed, taskSpecSha256 });
+    expect(retry.args).toEqual(
+      expect.arrayContaining(["--variant", "max", "--expected-task-sha256", taskSpecSha256]),
+    );
+    expect(retry.args).not.toContain("--effort");
+    await writeFile(specPath, '{"allow_paths":["."]}');
+    expect(buildRepairDispatchSpec(baseWorktree, { ...failed, taskSpecSha256 }).mode).toBe(
+      "blocked",
+    );
     expect(freshSpec.mode).toBe("fresh_reset");
     expect(freshSpec.engine).not.toBe("codex");
     expect(freshSpec.args).not.toContain("--session");
@@ -436,7 +519,7 @@ describe("ork next 4-tier waterfall execution", () => {
         lastRun: {
           engine: "codex",
           model: "gpt:sol",
-          resultPath: "/tmp/res-301.json",
+          resultPath: path.join(rootDir, "result.json"),
           sessionId: "session-301",
           status: "completed",
         },
@@ -467,6 +550,36 @@ describe("ork next 4-tier waterfall execution", () => {
     const stdout = { columns: 120, isTTY: false, write: () => {} };
     const capturedAgentArgs = [];
 
+    // A mismatched receipt must not consume an attempt.
+    const receipt = {
+      schema: "agent-executor.result.v2",
+      repository: wtFailed.path,
+      engine: "codex",
+      model: "gpt-example",
+      requested_model: "gpt:sol",
+      session_id: "wrong",
+      profile_scope: "scope",
+      task_fingerprint: "task",
+    };
+    await writeFile(path.join(rootDir, "result.json"), JSON.stringify(receipt));
+    const blocked = await nextCommand(["step", "--json"], {
+      cwd: repoRoot,
+      env,
+      execAgentFn: async (args) => {
+        capturedAgentArgs.push(args);
+      },
+      execFileSyncFn: execMock,
+      notifyFn: () => {},
+      stdout,
+    });
+    expect(blocked.gate.kind).toBe("repair_blocked");
+    expect(capturedAgentArgs).toHaveLength(0);
+    expect(readFoundryState(wtFailed.path).attemptCount).toBe(1);
+    process.exitCode = 0;
+    await writeFile(
+      path.join(rootDir, "result.json"),
+      JSON.stringify({ ...receipt, session_id: "session-301" }),
+    );
     // When repair attempt #2 fails verification, it immediately transitions to needs_human (exitCode 4):
     const failedRepair = await nextCommand(["step", "--json"], {
       cwd: repoRoot,
@@ -485,6 +598,10 @@ describe("ork next 4-tier waterfall execution", () => {
     expect(capturedAgentArgs[0]).toContain("--session");
     expect(capturedAgentArgs[0]).toContain("session-301");
     expect(failedRepair.status).toBe("needs_human");
+    expect(readFoundryState(wtFailed.path).lastRun).toMatchObject({
+      sessionId: null,
+      resultPath: null,
+    });
     expect(failedRepair.exitCode).toBe(EXIT_HUMAN_APPROVAL);
     expect(readFoundryState(wtFailed.path)).toMatchObject({
       attemptCount: 2,

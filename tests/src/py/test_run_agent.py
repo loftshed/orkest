@@ -1745,6 +1745,70 @@ else:
         cache_path = cache_root / "orchestrate" / "models-v1.json"
         self.assertEqual(stat.S_IMODE(cache_path.stat().st_mode), 0o600)
 
+    def test_catalog_scopes_are_private_and_binary_changes_invalidate_same_version(self):
+        routing = RUNNER._MODEL_ROUTING_MOD
+        count = self.external_path / "catalog-count.txt"
+        env = {
+            "FAKE_CATALOG_COUNT": str(count),
+            "PATH": f"{self.external_path}{os.pathsep}{os.environ['PATH']}",
+            "XDG_CACHE_HOME": str(self.external_path / "scope-cache"),
+        }
+        with mock.patch.dict(os.environ, env):
+
+            def lookup(profile):
+                selected = RUNNER.executor_environment("agy", agy_home=self.external_path / profile)
+                with routing.catalog_environment("agy", selected):
+                    return RUNNER.discover_engine_catalog("agy")
+
+            first = lookup("first-profile")
+            self.assertEqual(lookup("first-profile")["cache"]["status"], "hit")
+            for patch in ({"partial": True}, {"models": []}, {"complete": False}, {"models": None}):
+                routing.store_catalog_in_cache("agy", {**first, **patch})
+                self.assertEqual(lookup("first-profile")["cache"]["status"], "hit")
+            other = lookup("second-profile")
+            self.assertNotEqual(first["profile_scope"], other["profile_scope"])
+            self.assertNotIn("second-profile", json.dumps(other))
+            exe = self.external_path / "agy"
+            exe.write_text(exe.read_text() + "\n# replacement of same version\n")
+            self.assertEqual(lookup("second-profile")["cache"]["status"], "miss")
+            self.assertEqual(count.read_text().splitlines(), ["agy"] * 3)
+            self.assertIsNone(routing._CATALOG_ENV.get())
+
+    def test_concurrent_catalog_misses_share_a_single_probe(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        count = self.external_path / "catalog-count.txt"
+        env = {
+            "FAKE_CATALOG_COUNT": str(count),
+            "PATH": f"{self.external_path}{os.pathsep}{os.environ['PATH']}",
+            "XDG_CACHE_HOME": str(self.external_path / "shared"),
+        }
+        barrier = threading.Barrier(2)
+
+        def discover():
+            barrier.wait(timeout=5)
+            return RUNNER.discover_engine_catalog("agy")["cache"]["status"]
+
+        with mock.patch.dict(os.environ, env), ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(discover) for _ in range(2)]
+            self.assertCountEqual([j.result(timeout=15) for j in jobs], ["miss", "hit"])
+        self.assertEqual(count.read_text().splitlines(), ["agy"])
+
+    def test_profile_change_blocks_resume_before_dispatch(self):
+        code, first, directory, *_ = self.run_main()
+        self.assertEqual(code, 0)
+        result_path = directory / "result.json"
+        previous = json.loads(result_path.read_text())
+        self.assertTrue(previous["profile_scope"])
+        previous["profile_scope"] = "other"
+        result_path.write_text(json.dumps(previous))
+        code, result, _, _, capture = self.run_main(
+            session=first["session_id"], expect_changes=False, extra_args=["--resume-result", str(result_path)]
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("selected profile", json.dumps(result))
+        self.assertEqual(capture, {})
+
     def test_advisor_reuses_daily_catalog_then_withholds_retired_model(self):
         count = self.external_path / "advice-count.txt"
         cache_root = self.external_path / "advice-cache"
@@ -2420,6 +2484,63 @@ else:
         self.assertEqual(exit_code, 22)
         self.assertEqual(result["status"], "scope_violation")
         self.assertEqual(result["scope_violations"], [".git/orchestrate-test-metadata"])
+
+    def test_automatic_repair_rejects_changed_task_before_dispatch(self):
+        task_spec = {
+            "objective": "Create the bounded fixture output.",
+            "repository_root": str(self.repository.path),
+            "current_state": "The fixture repository accepts the focused output.",
+            "pre_existing_changes": [],
+            "plan": ["Create the output in the allowed directory."],
+            "allow_paths": ["allowed/"],
+            "track_paths": [],
+            "development_checks": [],
+            "acceptance_criteria": ["The output exists under allowed/ only."],
+        }
+        code, first, directory, *_ = self.run_main(task_spec=task_spec, allow_path=None)
+        self.assertEqual(code, 0)
+        digest = hashlib.sha256(json.dumps(task_spec).encode()).hexdigest()
+        for flags in ([], ["--expected-task-sha256", digest]):
+            with self.assertRaisesRegex(RUNNER.RunnerError, "task specification"):
+                self.run_main(
+                    task_spec={**task_spec, "allow_paths": ["."]},
+                    allow_path=None,
+                    expect_changes=False,
+                    extra_args=["--repair-context", "test failure", *flags],
+                )
+            self.assertFalse((self.external_path / f"capture-{self.run_index}.json").exists())
+        code, _, _, _, capture = self.run_main(
+            task_spec=task_spec,
+            allow_path=None,
+            expect_changes=False,
+            extra_args=["--repair-context", "test failure", "--expected-task-sha256", digest],
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(capture)
+        original = task_spec["objective"]
+        task_spec["objective"] = "Unrelated replacement"
+        code, result, _, _, capture = self.run_main(
+            session=first["session_id"],
+            task_spec=task_spec,
+            allow_path=None,
+            expect_changes=False,
+            extra_args=["--resume-result", str(directory / "result.json"), "--repair-context", "test failure"],
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("does not match the task specification", json.dumps(result))
+        self.assertEqual(capture, {})
+
+        task_spec["objective"] = original
+        code, result, _, _, capture = self.run_main(
+            session=first["session_id"],
+            task_spec=task_spec,
+            allow_path=None,
+            expect_changes=False,
+            extra_args=["--resume-result", str(directory / "result.json"), "--repair-context", "test failure"],
+        )
+        self.assertEqual(code, 0, result.get("error"))
+        self.assertIn("test failure", json.dumps(capture))
+        self.assertEqual(result["task_fingerprint"], first["task_fingerprint"])
 
     def test_task_spec_is_the_authoritative_mutating_scope(self) -> None:
         task_spec = {

@@ -515,7 +515,7 @@ function normalizeRouteCandidate(entry) {
   };
 }
 
-function routeCandidatesForRole(role, routesConfig = loadDefaultRoutes()) {
+export function routeCandidatesForRole(role, routesConfig = {}) {
   const effectiveRoutes = { ...loadDefaultRoutes(), ...routesConfig };
   const route = effectiveRoutes[role];
   if (!route || typeof route !== "object") return [];
@@ -842,6 +842,19 @@ export function resolveWorktreeGitDir(worktreePath) {
   return markerPath ? path.dirname(markerPath) : path.join(path.resolve(worktreePath), ".git");
 }
 
+export function matchesTaskSpec(file, expected) {
+  if (typeof expected !== "string" || !/^[a-f0-9]{64}$/u.test(expected)) return false;
+  try {
+    return (
+      createHash("sha256")
+        .update(readRegularFileNoFollow(file, "Task specification"))
+        .digest("hex") === expected
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function resolveTaskSpecPath(worktreePath) {
   return path.join(resolveWorktreeGitDir(worktreePath), "orkest", "task-spec.json");
 }
@@ -877,13 +890,17 @@ function assertNonSymlinkDirectory(dirPath, label) {
   return realpathSync(dirPath);
 }
 
-function readRegularFileNoFollow(filePath, label) {
-  const fd = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+function readRegularFileNoFollow(filePath, label, maxBytes = Infinity) {
+  const fd = openSync(
+    filePath,
+    fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+  );
   try {
     const info = fstatSync(fd);
     if (!info.isFile()) {
       throw new Error(`${label} is not a regular file: ${filePath}`);
     }
+    if (info.size > maxBytes) throw new Error(`${label} exceeds the size limit`);
     return readFileSync(fd, "utf8");
   } finally {
     closeSync(fd);
@@ -1717,6 +1734,8 @@ export function createFoundryAttempt(
         engine: route?.engine ?? null,
         model: route?.model ?? null,
         effort: route?.effort ?? null,
+        accountId: route?.accountId ?? null,
+        variant: route?.variant ?? null,
       },
       error: null,
     },
@@ -1755,6 +1774,21 @@ export function foundryLauncherAlive(state) {
   } // Unknown liveness must never authorize recovery.
 }
 
+export function readRunnerReceipt(filePath) {
+  if (
+    typeof filePath !== "string" ||
+    !path.isAbsolute(filePath) ||
+    path.basename(filePath) !== "result.json"
+  )
+    return null;
+  try {
+    const saved = JSON.parse(readRegularFileNoFollow(filePath, "Runner receipt", 32 * 1024 * 1024));
+    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Decode the runner protocol, stopping before model-authored final report text. */
 export function parseRunnerOutput(stdout, { exitCode = 0 } = {}) {
   const raw = String(stdout ?? "");
@@ -1778,23 +1812,10 @@ export function parseRunnerOutput(stdout, { exitCode = 0 } = {}) {
     }
   }
   const resultPath = reported.resultPath ?? reported.result_path ?? null;
-  let result = reported;
-  if (
-    typeof resultPath === "string" &&
-    path.isAbsolute(resultPath) &&
-    path.basename(resultPath) === "result.json"
-  ) {
-    try {
-      const saved = JSON.parse(readFileSync(resultPath, "utf8"));
-      if (saved && typeof saved === "object" && !Array.isArray(saved)) {
-        result = { ...reported, ...saved };
-        if (typeof saved.status !== "string" || !saved.status.trim())
-          result.status = reported.status;
-      }
-    } catch {
-      // A surviving status line is sufficient; an absent status stays uncertain.
-    }
-  }
+  // A surviving status line is sufficient for settlement. Resuming still requires a receipt.
+  const saved = readRunnerReceipt(resultPath);
+  const result = { ...reported, ...saved };
+  if (typeof result.status !== "string" || !result.status.trim()) result.status = reported.status;
   return {
     ...result,
     status: result.status ?? null,
@@ -1803,6 +1824,22 @@ export function parseRunnerOutput(stdout, { exitCode = 0 } = {}) {
     resultPath,
     exitCode,
     raw,
+  };
+}
+
+// A failed or interrupted attempt must never borrow a previous session or receipt.
+export function foundryRunIdentity(result, route, status) {
+  return {
+    engine: result?.engine ?? route.engine,
+    model: result?.model ?? route.model,
+    accountId: result?.account_id ?? route.accountId ?? null,
+    variant: result?.variant ?? route.variant ?? null,
+    effort: result?.effort?.bound ?? route.effort ?? null,
+    profileScope: result?.profile_scope ?? null,
+    taskFingerprint: result?.task_fingerprint ?? null,
+    resultPath: result?.result_path ?? result?.resultPath ?? null,
+    sessionId: result?.session_id ?? result?.sessionId ?? null,
+    status,
   };
 }
 
@@ -2099,7 +2136,7 @@ export function collectActiveWorktreeAllowPaths(
   return activeAllowPaths;
 }
 
-async function defaultExecVerify(command, { cwd = process.cwd() } = {}) {
+export async function defaultExecVerify(command, { cwd = process.cwd() } = {}) {
   try {
     const { stderr = "", stdout = "" } = await execute("/bin/sh", ["-c", command], {
       cwd,
@@ -2178,7 +2215,7 @@ async function defaultExecGh(args, { cwd = process.cwd() } = {}) {
   return JSON.parse(stdout);
 }
 
-async function defaultExecAgent(
+export async function defaultExecAgent(
   args,
   {
     cwd = process.cwd(),
@@ -2639,6 +2676,7 @@ export async function foundryCommand(
     return busy;
   }
   const specFile = resolveTaskSpecPath(worktreePath);
+  const accountId = match.pool?.accountId || match.selectedRoute?.accountId || null;
   let launchingState;
   try {
     assertWorkspaceLease(initialLease);
@@ -2648,10 +2686,12 @@ export async function foundryCommand(
     await prepareWorktreeFn(cwd, worktreePath, { slug: match.worktreeSlug, env });
     await mkdir(path.dirname(specFile), { recursive: true });
     assertWorkspaceLease(initialLease);
-    await writeFile(specFile, `${JSON.stringify(match.taskSpec, null, 2)}\n`);
+    const specText = `${JSON.stringify(match.taskSpec, null, 2)}\n`;
+    await writeFile(specFile, specText);
     assertWorkspaceLease(initialLease);
     launchingState = writeFoundryState(worktreePath, {
-      ...createFoundryAttempt(null, { route: match.selectedRoute }),
+      ...createFoundryAttempt(null, { route: { ...match.selectedRoute, accountId } }),
+      taskSpecSha256: createHash("sha256").update(specText).digest("hex"),
       acceptanceCriteria,
       allowPaths: match.allowPaths,
       branch: match.branch,
@@ -2683,12 +2723,13 @@ export async function foundryCommand(
     await initialLease.release();
   }
   const routeArchetype = match.classification?.archetype || match.archetype;
-  const accountId = match.pool?.accountId || match.selectedRoute?.accountId || null;
   const agentArgs = [
     "--cwd",
     worktreePath,
     "--task-spec",
     specFile,
+    "--expected-task-sha256",
+    launchingState.taskSpecSha256,
     ...(routeArchetype ? ["--route", routeArchetype] : []),
     "--engine",
     match.selectedRoute.engine,
@@ -2792,13 +2833,11 @@ export async function foundryCommand(
       commitsAhead,
       headSha,
       issue: { number: match.issue.number, title: match.issue.title },
-      lastRun: {
-        engine: match.selectedRoute.engine,
-        model: match.selectedRoute.model,
-        resultPath: agentResult?.result_path ?? agentResult?.resultPath ?? null,
-        sessionId: agentResult?.session_id ?? agentResult?.sessionId ?? null,
-        status: rawAgentStatus,
-      },
+      lastRun: foundryRunIdentity(
+        agentResult,
+        { ...match.selectedRoute, accountId },
+        rawAgentStatus,
+      ),
       maxAttempts: 2,
       status: finalStatus,
       targetBranch,

@@ -30,6 +30,8 @@ BLOCKED_EXACT_KEYS = frozenset(
         "ENV",
         "GOFLAGS",
         "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
         "HTTPS_PROXY",
         "HTTP_PROXY",
         "IFS",

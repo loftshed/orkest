@@ -5,6 +5,7 @@
  * optional saved runner result.json files, then reports a task-specific metric
  * shortlist without live catalog lookup, prompt/account leakage, or route writes.
  */
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -219,9 +220,10 @@ function extractTaskId(result) {
   const task = isPlainObject(result.task) ? result.task : {};
   const taskSpec = isPlainObject(result.task_spec) ? result.task_spec : {};
   const metadata = isPlainObject(taskSpec.metadata) ? taskSpec.metadata : {};
-  const raw = firstPresent([result, task, taskSpec, metadata], ["task_id", "taskId", "id"]);
+  // A receipt id names an attempt. Only an explicitly named task can supply a denominator.
+  const raw = firstPresent([result, task, taskSpec, metadata], ["task_id", "taskId"]) ?? task.id;
   const safe = safeText(raw, 120);
-  if (!safe || safe.includes("/") || safe.includes("\\")) return null;
+  if (!safe || safe !== String(raw) || safe.includes("/") || safe.includes("\\")) return null;
   return safe;
 }
 
@@ -323,7 +325,8 @@ function buildObservation(result) {
   const model =
     safeText(result.resolved_model, 200) || safeText(fieldFromSources(result, "model"), 200);
   const engine = safeText(fieldFromSources(result, "engine"), 80);
-  const effort = extractEffort(result);
+  const variant = engine === "opencode" ? safeText(fieldFromSources(result, "variant"), 80) : null;
+  const effort = variant || extractEffort(result);
   const taskArchetype =
     safeText(
       fieldFromSources(result, "task_archetype") ??
@@ -361,6 +364,14 @@ function buildObservation(result) {
     task_archetype: taskArchetype,
     task_category: taskCategory,
     task_id: extractTaskId(result),
+    // Internal grouping only. Never serialize checkout paths in the report.
+    projectKey:
+      typeof result.repository === "string" && result.repository.trim()
+        ? createHash("sha256").update(result.repository).digest("hex")
+        : null,
+    task_fingerprint: /^[0-9a-f]{64}$/u.test(result.task_fingerprint)
+      ? result.task_fingerprint
+      : null,
     verification: extractVerification(result),
     versions: versionFields,
   };
@@ -542,6 +553,32 @@ function buildLocalEvidence(readResult, observations, omitted) {
         task_id: taskId,
       };
     });
+  // Equal specifications can represent separate assignments. Count overlaps for
+  // inspection, but only explicit task IDs can supply the acceptance denominator.
+  const quality = observations.filter((item) => item.quality);
+  const specs = new Map();
+  for (const item of quality) {
+    if (!item.task_fingerprint || !item.model || item.engine === "unknown") continue;
+    const routes = specs.get(item.task_fingerprint) ?? new Set();
+    routes.add(taskRouteKey(item));
+    specs.set(item.task_fingerprint, routes);
+  }
+  const acceptedTasks = new Set(
+    quality
+      .filter((item) => item.task_id && item.accepted)
+      .map((item) => JSON.stringify([item.projectKey, item.task_id])),
+  ).size;
+  const hasMixedIdentity =
+    quality.some((item) => item.projectKey) && quality.some((item) => !item.projectKey);
+  const costs = costStats(quality);
+  const complete =
+    costs.cost_known &&
+    acceptedTasks > 0 &&
+    !hasMixedIdentity &&
+    quality.every((item) => item.task_id) &&
+    !readResult.skipped &&
+    !omitted.model &&
+    !omitted.archetype;
   const taskIdsWhere = (predicate) => taskCoverage.filter(predicate).map((item) => item.task_id);
   const unknownTaskIdRuns = observations.filter((item) => !item.task_id).length;
   const unknowns = [];
@@ -555,6 +592,13 @@ function buildLocalEvidence(readResult, observations, omitted) {
     unknowns.push("cost_unknown_for_some_runs");
   return {
     ...qualityStats(observations),
+    accepted_tasks: acceptedTasks,
+    matched_specifications: specs
+      .values()
+      .filter((routes) => routes.size > 1)
+      .toArray().length,
+    cost_per_accepted_task_usd: complete ? costs.cost_usd / acceptedTasks : null,
+    task_cost_kind: costs.cost_kind,
     excluded_by_archetype: omitted.archetype,
     excluded_by_model: omitted.model,
     mixed_harness_task_ids: taskIdsWhere((item) => item.mixed_harnesses),
@@ -638,6 +682,10 @@ function formatHuman(report) {
   );
   lines.push(
     `  retried=${local.retried_runs} resumed=${local.resumed_runs} unknown_cost=${local.unknown_cost_runs}`,
+  );
+  lines.push(
+    `  accepted task IDs=${local.accepted_tasks} USD per accepted task including retries=${formatNumber(local.cost_per_accepted_task_usd)} (${local.task_cost_kind})`,
+    `  same specifications across routes=${local.matched_specifications}`,
   );
   lines.push(`  matched task IDs: ${local.matched_task_ids.join(", ") || "none"}`);
   lines.push(`  mixed harness task IDs: ${local.mixed_harness_task_ids.join(", ") || "none"}`);
