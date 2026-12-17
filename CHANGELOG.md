@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.111.0
+
+- feat: link HERDR agent navigation, pane context and inspection (#310)
+
 ## 0.110.0
 
 - feat: harden dispatch recovery, simplify telemetry and show HERDR quota countdowns (#309)
