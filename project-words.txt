@@ -105,3 +105,4 @@ wday
 mday
 gpui
 ollama
+luma

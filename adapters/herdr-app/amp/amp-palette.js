@@ -1,7 +1,18 @@
-// cspell:words luma
-// Shared theme-aware Winamp hi-fi palette derivation for Herdr Amp mods.
-// Adapts brushed metal gradients, engraved grooves, and dark recessed VFD/LCD glass
-// across dark gunmetal, warm amber VFD, and light brushed-silver receiver colorways.
+// Single source of truth for Herdr Amp theming and composable styling units (`shared("amp.theme")`).
+// `amp-side` computes and publishes palette + design tokens + font via `publishAmpTheme`;
+// `amp-orkest`, `amp-pane`, `amp-tabs`, and `toast` consume `shared("amp.theme")`
+// directly so styling stays centralized with zero file syncing.
+
+import { h_flex, v_flex } from "gpui-base";
+import { Background, div, PathBuilder, svg } from "gpui-kit";
+
+const AMP_FULL_RECT = PathBuilder.fill()
+  .move_to("0%", "0%")
+  .line_to("100%", "0%")
+  .line_to("100%", "100%")
+  .line_to("0%", "100%")
+  .close()
+  .build();
 
 export function rgbOf(hex) {
   const clean = typeof hex === "string" && /^#[0-9a-f]{6}/iu.test(hex) ? hex : "#1d222b";
@@ -41,6 +52,300 @@ export function ampMonoFont(cfg) {
   return typeof raw === "string" && raw.trim() ? raw.trim() : "JetBrains Mono";
 }
 
+export const AMP_TOKENS = {
+  radius: { sm: 1.5, md: 2 },
+  type: {
+    micro: 8.5,
+    badge: 9.5,
+    section: 10,
+    label: 10.5,
+    item: 11,
+    cardTitle: 11.5,
+    heading: 12.5,
+  },
+  header: {
+    groupHeight: 23,
+    usageBarHeight: 34,
+    usageDockHeight: 44,
+    usageDockExpandedHeight: 300,
+    panelBarHeight: 40,
+    grooveGap: 2.5,
+  },
+  control: {
+    compactHeight: 24,
+    height: 28,
+  },
+  gutter: {
+    side: 8,
+    panel: 10,
+  },
+  row: {
+    pxSide: 10,
+    pxPanel: 12,
+    railWidth: 3,
+  },
+  gap: {
+    section: 6,
+  },
+  badge: {
+    px: 4,
+  },
+  motion: {
+    fast: 140,
+    normal: 200,
+    slow: 260,
+    easing: "ease-out",
+    easingInOut: "ease-in-out",
+    dockFrames: 12,
+  },
+};
+
+export function ampChevron(id, open, color, size = 11, isReducedMotion = false) {
+  if (isReducedMotion) {
+    return svg(
+      open ? "mods/workspace-chrome/chevron-down.svg" : "mods/workspace-chrome/chevron-right.svg",
+    )
+      .size(size)
+      .flex_none()
+      .text_color(color);
+  }
+  const opts = { duration: AMP_TOKENS.motion.fast, easing: AMP_TOKENS.motion.easingInOut };
+  return div()
+    .relative()
+    .size(size)
+    .flex_none()
+    .child(
+      svg("mods/workspace-chrome/chevron-right.svg")
+        .id(`${id}-closed`)
+        .absolute()
+        .top(0)
+        .left(0)
+        .size(size)
+        .text_color(color)
+        .opacity(open ? 0 : 1)
+        .transition("opacity", opts),
+    )
+    .child(
+      svg("mods/workspace-chrome/chevron-down.svg")
+        .id(`${id}-open`)
+        .absolute()
+        .top(0)
+        .left(0)
+        .size(size)
+        .text_color(color)
+        .opacity(open ? 1 : 0)
+        .transition("opacity", opts),
+    );
+}
+
+export function ampAnimatedDrawer(
+  id,
+  height,
+  open,
+  isReducedMotion = false,
+  duration = AMP_TOKENS.motion.normal,
+) {
+  let el = v_flex()
+    .id(id)
+    .w_full()
+    .flex_none()
+    .overflow_hidden()
+    .opacity(open ? 1 : 0);
+  if (height != null) el = el.h(height);
+  if (!isReducedMotion) {
+    el = el
+      .transition("height", { duration, easing: AMP_TOKENS.motion.easingInOut })
+      .transition("opacity", { duration, easing: AMP_TOKENS.motion.easing });
+  }
+  return el;
+}
+
+// Composable styling units shared across AMP views.
+export function ampBrushedBg(top, bottom) {
+  return globalThis.window
+    .paint_path(AMP_FULL_RECT, Background.linear_gradient(180, top, bottom))
+    .absolute()
+    .top(0)
+    .left(0)
+    .size_full();
+}
+
+export function ampVfdGlassBg(p, { cell = false } = {}) {
+  return div()
+    .absolute()
+    .top(0)
+    .left(0)
+    .size_full()
+    .child(ampBrushedBg(cell ? p.vfdCellTop : p.vfdGlassTop, cell ? p.vfdCellBot : p.vfdGlassBot))
+    .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.vfdGlassSheen))
+    .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(p.vfdGlassWarmGlow));
+}
+
+export function ampGrooves(p, mx = 8, minW = 10) {
+  return v_flex()
+    .flex_1()
+    .min_w(minW)
+    .mx(mx)
+    .gap(AMP_TOKENS.header.grooveGap)
+    .justify_center()
+    .child(div().w_full().h(1).bg(p.grooveHiIdle))
+    .child(div().w_full().h(1).bg(p.grooveLoIdle));
+}
+
+export function ampCountBadge(text, color, p, mono) {
+  let el = div()
+    .flex_none()
+    .px(AMP_TOKENS.badge.px)
+    .rounded(AMP_TOKENS.radius.sm)
+    .bg(p.countBg)
+    .border_1()
+    .border_color(p.countBorder)
+    .text_size(AMP_TOKENS.type.badge)
+    .font_semibold()
+    .text_color(color)
+    .child(String(text));
+  if (mono) el = el.font_family(mono);
+  return el;
+}
+
+export function ampSegmentedSwitch(id, options, value, p, t, mono, onSelect) {
+  return h_flex()
+    .id(id)
+    .flex_none()
+    .h(20)
+    .p(1.5)
+    .gap(1)
+    .items_center()
+    .rounded(AMP_TOKENS.radius.md)
+    .bg(p.countBg)
+    .border_1()
+    .border_color(p.switchBorder)
+    .children(
+      options.map((opt) => {
+        const isActive = opt.value === value;
+        let btn = h_flex()
+          .id(`${id}-${opt.value}`)
+          .flex_none()
+          .h_full()
+          .px(5)
+          .items_center()
+          .justify_center()
+          .rounded(AMP_TOKENS.radius.sm)
+          .text_size(AMP_TOKENS.type.micro)
+          .font_semibold()
+          .cursor_pointer()
+          .tooltip(opt.tooltip || opt.label)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            if (!isActive) onSelect(opt.value, cx);
+          })
+          .child(opt.label);
+        if (mono) btn = btn.font_family(mono);
+        return isActive
+          ? btn.bg(p.switchBg).text_color(t.accent).border_1().border_color(p.rowActiveBorder)
+          : btn.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground));
+      }),
+    );
+}
+
+export function ampStatusChip(
+  p,
+  mono,
+  { label, color, bg = null, borderColor = null, indicator = null, tooltip = "" },
+) {
+  let el = h_flex()
+    .flex_none()
+    .h(17)
+    .px(bg ? 5 : 2)
+    .gap(4)
+    .items_center()
+    .rounded(AMP_TOKENS.radius.md)
+    .text_size(AMP_TOKENS.type.micro)
+    .font_semibold()
+    .text_color(color);
+  if (mono) el = el.font_family(mono);
+  if (bg) el = el.bg(bg);
+  if (borderColor) el = el.border_1().border_color(borderColor);
+  if (tooltip) el = el.tooltip(tooltip);
+  if (indicator) el = el.child(indicator);
+  if (label) el = el.child(label);
+  return el;
+}
+
+export function applySectionBand(el, p, { px = AMP_TOKENS.gutter.side, interactive = true } = {}) {
+  let styled = el
+    .w_full()
+    .flex_none()
+    .h(AMP_TOKENS.header.groupHeight)
+    .px(px)
+    .gap(AMP_TOKENS.gap.section)
+    .items_center()
+    .bg(p.groupHeaderBg)
+    .border_t_1()
+    .border_b_1()
+    .border_color(p.groupHeaderBorder);
+  if (interactive) {
+    styled = styled
+      .cursor_pointer()
+      .hover((s) => s.bg(p.groupHeaderHoverBg).border_color(p.rowHoverBorder));
+  }
+  return styled;
+}
+
+export function applyListRow(
+  el,
+  p,
+  {
+    active = false,
+    highlighted = false,
+    bg = "#00000000",
+    hoverBg = null,
+    railColor = null,
+    px = null,
+    divided = true,
+  } = {},
+) {
+  let styled = el.relative().w_full().flex_none();
+  if (px != null) styled = styled.px(px);
+  if (active || highlighted) {
+    styled = styled
+      .bg(active ? p.rowSelectedBg : p.cardActiveBg)
+      .border_t_1()
+      .border_b_1()
+      .border_color(p.rowActiveBorder);
+  } else {
+    styled = styled.bg(bg);
+    if (divided) styled = styled.border_b_1().border_color(p.rowSubtleBorder);
+    if (hoverBg) styled = styled.hover((s) => s.bg(hoverBg));
+  }
+  if (railColor) {
+    styled = styled.child(
+      div().absolute().left(0).top(0).bottom(0).w(AMP_TOKENS.row.railWidth).bg(railColor),
+    );
+  }
+  return styled;
+}
+
+export function ampThemeKey(t, cfg) {
+  return [
+    t?.chrome,
+    t?.surface,
+    t?.canvas,
+    t?.raised,
+    t?.border,
+    t?.input,
+    t?.working,
+    t?.accent,
+    t?.done,
+    t?.blocked,
+    t?.muted,
+    t?.foreground,
+    t?.selected,
+    ampMonoFont(cfg),
+  ].join("|");
+}
+
 export function ampPalette(t) {
   const chrome = t.chrome || "#1b2029";
   const surface = t.surface || "#202631";
@@ -61,14 +366,22 @@ export function ampPalette(t) {
   const lcdPeak = luma(accent) < 0.24 ? "#f0b938" : accent;
   const lcdMid = mix(lcdPhosphor, lcdPeak, 0.52);
   const lcdDone = luma(done) < 0.24 ? mix(done, "#8effa8", 0.42) : done;
+  const lcdInkFocus = mix("#eef5f2", lcdPhosphor, 0.16);
   const lcdUnitFocus = mix(lcdPhosphor, "#8ba0a8", 0.54);
+  const lcdUnitIdle = mix(lcdUnitFocus, lcdBg, 0.32);
+
+  const barTop = mix(chrome, "#ffffff", isLight ? 0.32 : 0.06);
+  const barBot = mix(chrome, "#000000", isLight ? 0.06 : 0.08);
+  const faceFocusTop = mix(raised, "#ffffff", isLight ? 0.36 : 0.04);
+  const switchBg = isLight ? mix(raised, "#ffffff", 0.25) : mix(surface, chrome, 0.32);
 
   return {
     isLight,
-    barTop: mix(chrome, "#ffffff", isLight ? 0.32 : 0.06),
-    barBot: mix(chrome, "#000000", isLight ? 0.06 : 0.08),
-    faceFocusTop: mix(raised, "#ffffff", isLight ? 0.36 : 0.04),
+    barTop,
+    barBot,
+    faceFocusTop,
     faceFocusBot: isLight ? mix(chrome, "#000000", 0.05) : mix(canvas, chrome, 0.45),
+    shadeFocusTop: mix(faceFocusTop, barTop, 0.35),
     faceIdleTop: isLight ? mix(chrome, "#ffffff", 0.14) : mix(canvas, chrome, 0.55),
     faceIdleBot: isLight ? mix(chrome, "#000000", 0.08) : mix(canvas, "#000000", 0.12),
     sheenFocus: isLight ? "#ffffff" : mix(border, "#ffffff", 0.18),
@@ -79,9 +392,18 @@ export function ampPalette(t) {
     grooveLoIdle: isLight ? mix(border, "#000000", 0.08) : mix(chrome, "#000000", 0.28),
     lcdBg,
     lcdSlotBg,
+    vfdGlassTop: mix(lcdBg, lcdPhosphor, 0.025),
+    vfdGlassBot: mix(lcdBg, "#000000", 0.22),
+    vfdGlassSheen: mix(lcdBg, "#ffffff", 0.045),
+    vfdGlassWarmGlow: mix(lcdBg, lcdPhosphor, 0.035),
+    vfdCellTop: mix(lcdBg, lcdPhosphor, 0.02),
+    vfdCellBot: mix(lcdBg, "#000000", 0.3),
+    vfdCellBorder: mix(lcdBg, lcdPhosphor, 0.14),
+    vfdCellHoverBorder: mix(lcdBg, lcdPhosphor, 0.34),
+    vfdSegmentOff: mix(lcdBg, lcdPhosphor, 0.08),
     lcdInsetDark: isLight ? mix(border, "#000000", 0.34) : "#040608",
     lcdInsetLight: isLight ? "#ffffff" : mix(border, chrome, 0.08),
-    lcdInkFocus: mix("#eef5f2", lcdPhosphor, 0.16),
+    lcdInkFocus,
     lcdInkIdle: mix("#8fa0b3", lcdPhosphor, 0.08),
     lcdPhosphor,
     lcdPhosphorDim: mix(lcdPhosphor, lcdBg, 0.42),
@@ -93,8 +415,12 @@ export function ampPalette(t) {
     lcdSlotBorder: mix(lcdPhosphor, lcdBg, 0.72),
     lcdSlotHover: mix(lcdBg, lcdPhosphor, 0.12),
     lcdUnitFocus,
-    lcdUnitIdle: mix(lcdUnitFocus, lcdBg, 0.32),
+    lcdUnitIdle,
+    lcdUnitDim: mix(lcdUnitIdle, lcdBg, 0.25),
     lcdDivider: mix(lcdPhosphor, lcdBg, 0.78),
+    lcdWarningBorder: mix(blocked, lcdBg, 0.58),
+    lcdQuotaWarnText: mix(lcdPeak, lcdUnitFocus, 0.35),
+    lcdQuotaOkText: mix(lcdInkFocus, lcdUnitFocus, 0.45),
     sectionLabel: isLight
       ? mix(t.foreground || "#171d26", t.muted || "#3c4656", 0.35)
       : mix(t.muted || "#b4c0d0", t.foreground || "#eef3f7", 0.22),
@@ -113,9 +439,30 @@ export function ampPalette(t) {
       ? mix(border, "#000000", 0.1)
       : mix(border, t.selected || "#233440", 0.25),
     rowHoverBorder: isLight ? border : mix(border, chrome, 0.15),
-    switchBg: isLight ? mix(raised, "#ffffff", 0.25) : mix(surface, chrome, 0.32),
+    switchBg,
     switchOnBg: isLight ? mix(chrome, "#000000", 0.09) : mix(canvas, "#000000", 0.22),
     switchBorder: isLight ? border : mix(border, chrome, 0.25),
+    groupHeaderBg: isLight ? mix(chrome, "#000000", 0.09) : mix(canvas, lcdBg, 0.42),
+    groupHeaderHoverBg: isLight ? mix(chrome, "#000000", 0.14) : mix(canvas, chrome, 0.45),
+    groupHeaderBorder: isLight ? mix(border, chrome, 0.2) : mix(border, canvas, 0.45),
+    filterOnBg: {
+      blocked: mix(lcdBg, blocked, 0.18),
+      working: mix(lcdBg, lcdPhosphor, 0.18),
+    },
+    filterOnHoverBg: {
+      blocked: mix(lcdBg, blocked, 0.24),
+      working: mix(lcdBg, lcdPhosphor, 0.24),
+    },
+    stateTintBg: {
+      idle: switchBg,
+      unknown: switchBg,
+      working: mix(lcdBg, working, 0.1),
+      blocked: mix(lcdBg, blocked, 0.1),
+      done: mix(lcdBg, done, 0.1),
+    },
+    effortTiers: isLight
+      ? ["#006e50", "#1a56b0", "#a65900", "#c2274c"]
+      : ["#35d96c", "#66aeff", "#ebb336", "#ff6b7a"],
     ledOff: isLight ? mix(border, "#000000", 0.18) : mix(border, chrome, 0.15),
     cardBg: isLight ? mix(raised, "#ffffff", 0.18) : surface,
     cardBorder: isLight ? border : mix(border, canvas, 0.25),
@@ -124,4 +471,17 @@ export function ampPalette(t) {
       : mix(t.selected || "#233440", canvas, 0.4),
     cardActiveBorder: isLight ? mix(border, "#000000", 0.12) : mix(border, "#ffffff", 0.08),
   };
+}
+
+export function publishAmpTheme(t, cfg, readShared, writeShared) {
+  const palette = ampPalette(t);
+  const mono = ampMonoFont(cfg);
+  const themeKey = ampThemeKey(t, cfg);
+  const tokens = AMP_TOKENS;
+  const sig = `${themeKey}::${JSON.stringify(palette)}::${JSON.stringify(tokens)}`;
+  const current = readShared("amp.theme");
+  if (current?.sig !== sig) {
+    writeShared("amp.theme", { sig, themeKey, mono, palette, tokens });
+  }
+  return { palette, mono, tokens };
 }

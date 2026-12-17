@@ -15,6 +15,8 @@ MODS = {"sheet-side": "amp-side", "orkest": "amp-orkest", "orkest-pane": "amp-pa
 def layout():
     data = json.loads((HERE.parent / "layouts/orkest.json").read_text())
     data["theme"] = {"light": "winamp-silver", "dark": "winamp-subtle"}
+    data["terminal_padding"] = [6, 4]
+    data["toast"] = "amp-toast"
 
     def visit(node):
         if isinstance(node, list):
@@ -29,6 +31,36 @@ def layout():
                 node["content"]["pane"]["header"]["height"] = 54
             if "radii" in node:
                 node["radii"] = [3] * 4
+            if node.get("id") == "sheet" and isinstance(node.get("children"), list):
+                wrapped = []
+                for child in node["children"]:
+                    if isinstance(child, dict) and child.get("id") == "main":
+                        main_node = dict(child)
+                        main_node["size"] = {"weight": 1}
+                        wrapped.append(
+                            {
+                                "id": "center",
+                                "type": "column",
+                                "children": [
+                                    main_node,
+                                    {
+                                        "id": "usage-dock",
+                                        "type": "block",
+                                        "content": {
+                                            "mod": "amp-orkest",
+                                            "props": {"bare": True, "role": "usage-dock"},
+                                        },
+                                        "size": {"px": 44},
+                                        "min": 44,
+                                        "max": 420,
+                                    },
+                                ],
+                                "resizable": False,
+                            }
+                        )
+                    else:
+                        wrapped.append(child)
+                node["children"] = wrapped
             for value in node.values():
                 visit(value)
 
@@ -50,7 +82,13 @@ def build(stage, home):
                 if file.suffix in {".js", ".svg"}:
                     shutil.copyfile(file, target / file.name)
         shutil.copyfile(HERE / f"{name}.json", target / "mod.json")
-        shutil.copyfile(HERE / "amp-palette.js", target / "amp-palette.js")
+        # Single source of truth: amp-side publishes the shared palette and tokens via shared("amp.theme").
+        if name == "amp-side":
+            shutil.copyfile(HERE / "amp-palette.js", target / "amp-palette.js")
+    toast_target = stage / "mods" / "amp-toast"
+    toast_target.mkdir(parents=True)
+    shutil.copyfile(HERE / "amp-toast.js", toast_target / "main.js")
+    shutil.copyfile(HERE / "amp-toast.json", toast_target / "mod.json")
     # Inherited repository variables (including Git hooks) must never redirect the patch.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_CEILING_DIRECTORIES"] = str(stage)
@@ -91,7 +129,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
         build(stage, home)
-        for name in MODS.values():
+        for name in [*MODS.values(), "amp-toast"]:
             subprocess.run(["herdr-app", "check", str(stage / "mods" / name)], check=True)
         install(stage, home, args.check)
     print("Validated orkest-amp" if args.check else "Installed orkest-amp. Select it in Settings → Look.")
