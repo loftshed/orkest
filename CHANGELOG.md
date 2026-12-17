@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.110.0
+
+- feat: harden dispatch recovery, simplify telemetry and show HERDR quota countdowns (#309)
+
 ## 0.109.0
 
 - feat: streamline agent coordination, routing and HERDR usage (#308)
