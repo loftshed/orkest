@@ -47,6 +47,9 @@ class WakeRecoveryTests(unittest.TestCase):
             self.base, session="target", harness="claude", cwd=str(SCRIPTS), pid=os.getpid(), state="idle"
         )
         self.start = peer_mailbox.now()
+        collector = patch.dict(os.environ, {"ORCHESTRATE_FEEDBACK_DIR": str(self.base.parent / "collector")})
+        collector.start()
+        self.addCleanup(collector.stop)
 
     def send(self, text, first=NOT_SENT):
         with patch.object(mailbox_wake, "wake", return_value=dict(first)):
@@ -70,6 +73,159 @@ class WakeRecoveryTests(unittest.TestCase):
 
         with patch.object(peer_mailbox, "write", side_effect=record):
             yield writes
+
+    def test_diagnostics_distinguish_submission_retry_and_clear_without_payloads(self):
+        collector = self.base.parent / "collector"
+        with patch.dict(os.environ, {"ORCHESTRATE_FEEDBACK_DIR": str(collector)}):
+            sent = self.send("private payload", {**UNKNOWN, "reason": "private cause"})
+            self.assertEqual(self.at(5, FakeWake()), [])
+            self.at(22, FakeWake(NOT_SENT))
+            peer_mailbox.mark_read(self.base, "target", [sent["id"]])
+            self.at(25, FakeWake())
+            self.at(26, FakeWake())
+            summary = peer_mailbox.feedback_module().summary(self.base)
+            self.assertEqual(
+                summary["wakeSignalsByHarness"],
+                {
+                    "claude": {
+                        "wake_uncertain": 1,
+                        "wake_unconfirmed": 1,
+                        "wake_retry_unavailable": 1,
+                        "wake_cleared_after_retry": 1,
+                    }
+                },
+            )
+            records = "".join(path.read_text() for path in collector.glob("*.json"))
+            for value in ("private payload", "private cause", sent["id"], str(SCRIPTS), '"target"'):
+                self.assertNotIn(value, records)
+
+    def test_deliberate_wait_is_quiet_and_recovery_limit_is_counted_once(self):
+        self.send("busy", {"status": "queued", "phase": "not-sent"})
+        self.assertEqual(peer_mailbox.feedback_module().summary(self.base)["wakeSignalsByHarness"], {})
+        self.at(2000, FakeWake())
+        self.at(2001, FakeWake())
+        self.assertEqual(peer_mailbox.feedback_module().summary(self.base)["signals"], {"wake_recovery_needed": 1})
+
+    def test_unavailable_collector_does_not_break_recovery(self):
+        with patch.dict(os.environ, {"ORCHESTRATE_FEEDBACK_DIR": "relative"}):
+            self.send("test")
+            self.assertEqual(self.at(3, FakeWake())[0]["outcome"], "attempted")
+
+    def test_missing_feedback_module_cannot_drop_a_retry(self):
+        with patch.object(peer_mailbox, "feedback_module", side_effect=OSError("offline")):
+            self.send("test")
+            self.assertEqual(self.at(3, FakeWake(NOT_SENT))[0]["outcome"], "attempted")
+            self.assertEqual(self.intent()["attempts"], 1)
+
+    def test_disabled_feedback_records_nothing(self):
+        config = self.base.parent / "settings.json"
+        config.write_text('{"mailbox_feedback":{"enabled":false}}')
+        with patch.dict(os.environ, {"ORCHESTRATE_CONFIG": str(config)}):
+            os.environ.pop("ORCHESTRATE_FEEDBACK_DIR", None)
+            os.environ.pop("AGENT_EXECUTOR_FEEDBACK_DIR", None)
+            self.send("test")
+            self.assertEqual(self.at(3, FakeWake())[0]["outcome"], "attempted")
+            self.assertFalse((self.base.parent / "mailbox-feedback-v1").exists())
+
+    def test_already_read_notice_does_not_time_out_for_new_mail(self):
+        first = self.send("first", SUBMITTED)
+        self.send("second", NOT_SENT)
+        peer_mailbox.mark_read(self.base, "target", [first["id"]])
+        self.at(22, FakeWake())
+        self.assertEqual(peer_mailbox.feedback_module().summary(self.base)["signals"], {"wake_unavailable": 1})
+
+    def test_receiver_hint_only_for_requested_wakes(self):
+        self.send("wake")
+        msg = peer_mailbox.incoming(self.base, "target")[0]
+        self.assertIn("wake-receive", peer_mailbox.render_all([msg]))
+        self.assertNotIn("wake-receive", peer_mailbox.render_all([{**msg, "wake": False}]))
+
+    def test_unrelated_mail_never_enters_recovery(self):
+        with (
+            patch.object(peer_mailbox, "unrelated_task", return_value=True),
+            patch.object(mailbox_wake, "wake") as wake,
+        ):
+            for key in (None, "quiet-1", "quiet-1"):
+                sent = peer_mailbox.send(
+                    self.base, sender=self.sender, to="target", text="quiet", wake=True, idempotency_key=key
+                )
+                self.assertEqual(sent["wake"]["status"], "queued")
+                self.assertIsNone(self.intent())
+            wake.assert_not_called()
+        self.assertEqual(len(peer_mailbox.incoming(self.base, "target")), 2)
+
+    def test_old_quiet_intent_cannot_wake_or_mask_an_eligible_message(self):
+        sent = self.send("requested")
+        quiet = peer_mailbox.send(self.base, sender=self.sender, to="target", text="quiet", wake=False)
+        path = wake_recovery.intent_path(self.base, "target")
+        intent = self.intent()
+        intent["messages"].append(quiet["id"])
+        peer_mailbox.write(path, intent)
+        wake = FakeWake()
+        self.at(4, wake)
+        self.assertEqual(wake.calls, [("target", sent["id"], True)])
+        self.assertEqual(self.intent()["messages"], [sent["id"]])
+        peer_mailbox.write(path, {**intent, "messages": [quiet["id"]]})
+        self.at(8, wake)
+        self.assertIsNone(self.intent())
+        self.assertEqual(len(wake.calls), 1)
+        self.assertEqual(len(peer_mailbox.incoming(self.base, "target")), 2)
+
+    def test_final_submission_gets_its_full_window_even_past_age_limit(self):
+        self.send("requested")
+        retry = FakeWake(SUBMITTED)
+        with (
+            patch.object(wake_recovery, "MAX_ATTEMPTS", 1),
+            patch.object(wake_recovery, "MAX_AGE", dt.timedelta(seconds=6)),
+        ):
+            self.at(4, retry)
+            self.assertEqual(self.at(23.99, retry), [])
+            self.assertEqual(self.intent()["state"], "submitted")
+            self.assertEqual(self.at(24, retry)[0]["outcome"], "recovery-needed")
+            self.assertEqual(self.at(30, retry), [])
+        self.assertEqual(len(retry.calls), 1)
+        signals = peer_mailbox.feedback_module().summary(self.base)["signals"]
+        self.assertEqual(signals["wake_unconfirmed"], 1)
+        self.assertEqual(signals["wake_recovery_needed"], 1)
+
+    def test_slow_adapter_does_not_consume_the_confirmation_window(self):
+        self.send("requested")
+        completed = self.start + dt.timedelta(seconds=15)
+        with patch.object(peer_mailbox, "now", return_value=completed), patch.object(wake_recovery, "MAX_ATTEMPTS", 1):
+            self.at(4, FakeWake())
+            self.assertEqual(self.at(34.99, FakeWake()), [])
+            self.assertEqual(self.at(35, FakeWake())[0]["outcome"], "recovery-needed")
+
+    def test_failed_transition_write_does_not_count_a_timeout_twice(self):
+        self.send("requested", SUBMITTED)
+        peer_mailbox.annotate(self.base, "target", state="busy")
+        with patch.object(peer_mailbox, "write", side_effect=OSError("write failed")):
+            self.assertEqual(self.at(24, FakeWake())[0]["outcome"], "error")
+        self.assertEqual(peer_mailbox.feedback_module().summary(self.base)["signals"], {})
+        self.assertEqual(self.at(28, FakeWake())[0]["outcome"], "waiting")
+        self.assertEqual(peer_mailbox.feedback_module().summary(self.base)["signals"], {"wake_unconfirmed": 1})
+
+    def test_read_during_final_unknown_window_needs_no_recovery(self):
+        sent = self.send("requested")
+        with patch.object(wake_recovery, "MAX_ATTEMPTS", 1):
+            self.at(4, FakeWake(UNKNOWN))
+            self.assertEqual(self.at(7, FakeWake()), [])
+            peer_mailbox.mark_read(self.base, "target", [sent["id"]])
+            self.assertEqual(self.at(10, FakeWake())[0]["outcome"], "delivered")
+        self.assertNotIn("wake_recovery_needed", peer_mailbox.feedback_module().summary(self.base)["signals"])
+
+    def test_repeated_probe_errors_count_one_timeout_per_submission(self):
+        self.send("requested", SUBMITTED)
+        wake = FakeWake()
+        with patch.object(wake_recovery, "eligible", side_effect=OSError("probe failed")):
+            for seconds in (24, 28, 32):
+                self.assertEqual(self.at(seconds, wake)[0]["outcome"], "error")
+        self.assertEqual(wake.calls, [])
+        self.assertEqual(self.intent()["attempts"], 0)
+        self.assertEqual(peer_mailbox.feedback_module().summary(self.base)["signals"], {"wake_unconfirmed": 1})
+        self.at(36, wake)
+        self.at(57, wake)
+        self.assertEqual(peer_mailbox.feedback_module().summary(self.base)["signals"], {"wake_unconfirmed": 2})
 
     def test_quiet_mail_never_creates_an_intent(self):
         peer_mailbox.send(self.base, sender=self.sender, to="target", text="fyi", wake=False)

@@ -119,6 +119,26 @@ test("explicit cutover keeps original inodes, fences an old writer, and atomical
   expect(() => auditMailbox(root)).toThrow();
 });
 
+test("preserves unfinished atomic writes in the audited backup without importing them", () => {
+  const root = temp();
+  mkdirSync(path.join(root, "peers"));
+  const files = [".mail-abc_1234", ".mail-12345-0.tmp"];
+  for (const file of files) writeFileSync(path.join(root, "peers", file), "unfinished");
+  const { backup } = ensureMailbox(root, { quiesced: true });
+  for (const file of files)
+    expect(readFileSync(path.join(backup, "peers", file), "utf8")).toBe("unfinished");
+  expect(auditMailbox(root).active).toBe(true);
+  writeFileSync(path.join(backup, "peers", files[0]), "changed");
+  expect(() => auditMailbox(root)).toThrow(/legacy_backup_changed/u);
+});
+
+test("rejects unknown temporary file formats during mailbox migration", () => {
+  const root = temp();
+  mkdirSync(path.join(root, "peers"));
+  writeFileSync(path.join(root, "peers", ".mail-not-an-atomic-write.tmp"), "unknown");
+  expect(() => ensureMailbox(root, { quiesced: true })).toThrow(/unrecognized_legacy_file/u);
+});
+
 test("interrupted migration resumes from retained directories; a recreated legacy path blocks it", () => {
   const root = temp(),
     { peer, key } = fixtures(root),

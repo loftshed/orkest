@@ -56,6 +56,16 @@ class MailboxFeedbackTests(unittest.TestCase):
         }
         return FEEDBACK.submit(self.base, self.peer, **(arguments | changes))
 
+    def test_wake_reports_are_directional_and_deduplicated(self):
+        for operation in ("wake-send", "wake-receive"):
+            for _ in range(2):
+                self.submit(category="delivery", operation=operation)
+        summary = FEEDBACK.summary(self.base, peer=self.peer)
+        self.assertEqual(
+            summary["wakeSignalsByHarness"], {"codex": {"wake_sender_report": 1, "wake_receiver_report": 1}}
+        )
+        self.assertEqual(MAILBOX.messages(self.base, self.peer["session"]), [])
+
     def test_agent_reports_capture_needs_once_without_messaging_or_changing_presence(self):
         before = MAILBOX.load(MAILBOX.peer_path(self.base, self.peer["session"]))
         first = self.submit()

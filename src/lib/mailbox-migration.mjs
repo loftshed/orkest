@@ -149,7 +149,10 @@ function scan(directory, visitRecord) {
       if (!entry.isFile()) throw new Error(`unexpected_legacy_entry: ${file}`);
       const bytes = regular(file);
       hash.update(JSON.stringify([keys, createHash("sha256").update(bytes).digest("hex")]));
-      if (name.endsWith(".lock")) continue;
+      // Interrupted Python and Rust atomic writes remain in the hashed backup.
+      // Only the final renamed JSON file is authoritative.
+      if (name.endsWith(".lock") || /^\.mail-(?:[a-z0-9_]{8}|[0-9]+-[0-9]+\.tmp)$/u.test(name))
+        continue;
       if (!name.endsWith(".json")) throw new Error(`unrecognized_legacy_file: ${file}`);
       const body = JSON.parse(bytes);
       const stem = name.slice(0, -5);

@@ -95,6 +95,8 @@ Use `--task-archetype debug-invariants` on a runner task to categorize evidence 
 
 ### Workboard cutover
 
+Follow the [per-machine migration guide](storage-migration.md) to rehearse both stores and verify the cutover.
+
 Keep JSON by default. To rehearse migration use a disposable copy of the mailbox root. Run `ork work-store status --base ROOT`. Stop all readers and writers under the operator's control and keep a verified backup. Only then use `ork work-store migrate --base ROOT --quiesced`. Check item counts, owners, dependencies, lease deadlines and receipts before resuming. Use `ork work-store rollback --base ROOT --quiesced` under the same conditions to export current data. Do not restore the pre-migration JSON over newer data. If interrupted, inspect status and finish the indicated pending operation. Never remove the writer fence by hand. Independent mailbox and room stores are outside the cutover.
 
 ### Local decision record

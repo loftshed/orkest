@@ -1281,6 +1281,12 @@ pub fn render_all(
     );
     if found
         .iter()
+        .any(|m| m.get("wake") == Some(&Value::Bool(true)))
+    {
+        hint.push_str(" If a requested wake failed or arrived late, report it once via feedback (delivery, wake-receive). Omit task contents.");
+    }
+    if found
+        .iter()
         .any(|m| m.get("channel").is_some_and(paths::is_truthy_json))
     {
         hint.push_str(

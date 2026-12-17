@@ -1288,7 +1288,6 @@ def send(
         if wake:
             if quiet_unrelated:
                 result["wake"] = unrelated_wake_result()
-                remember_wake(base, target, message["id"], result["wake"])
             else:
                 result["wake"] = delivery_wake(base, target, message["id"], scope)
         return result
@@ -1350,7 +1349,6 @@ def send(
         if wake:
             if message.get("unrelatedTask"):
                 result["wake"] = unrelated_wake_result()
-                remember_wake(base, target, message["id"], result["wake"])
             elif entry.get("wakeAttempted"):
                 result["wake"] = {
                     "status": "uncertain",
@@ -2305,6 +2303,8 @@ def render_all(found: list[dict[str, Any]], recipient: str | None = None, roles:
         "A completion that unblocks work may need a wake. Use your native way of messaging within your harness "
         "and account."
     )
+    if any(message.get("wake") is True for message in found):
+        hint += " If a requested wake failed or arrived late, report it once via feedback (delivery, wake-receive). Omit task contents."
     if any(message.get("channel") for message in found):
         hint += (
             " A message with a channel went to that channel's members: answer the group with "
