@@ -4486,10 +4486,10 @@ index 782baa7..5aa9ef0 100644
    }
  }
 diff --git a/amp-pane/main.js b/amp-pane/main.js
-index ef935c8..06bf018 100644
+index ef935c8..6ce9d56 100644
 --- a/amp-pane/main.js
 +++ b/amp-pane/main.js
-@@ -1,12 +1,598 @@
+@@ -1,12 +1,600 @@
 -// Low-key graphical GPUI Agent Bar (`orkest-pane`) for Herdr Desktop (`layouts/orkest.json`).
 -// Two rows keep the current task visible as pane width changes.
 +// Winamp-inspired GPUI Agent Bar (`amp-pane`) for Herdr Desktop (`layouts/orkest-amp.json`).
@@ -4575,7 +4575,7 @@ index ef935c8..06bf018 100644
 +      width: live?.vis?.width ?? 34,
 +      height: live?.vis?.height ?? 14,
 +      bands: live?.vis?.bands ?? 7,
-+      modes: live?.vis?.modes ?? ["spectrum", "wave", "vu", "spark", "off"],
++      modes: live?.vis?.modes ?? ["spectrum", "wave", "face", "vu", "spark", "off"],
 +    },
 +  };
 +}
@@ -4601,10 +4601,11 @@ index ef935c8..06bf018 100644
 +const EXPANDED_VU_SEGMENTS = 14;
 +const SPARK_COLS = 16;
 +const COMPACT_SPARK_COLS = 10;
-+const VIS_MODES = ["spectrum", "wave", "vu", "spark", "off"];
++const VIS_MODES = ["spectrum", "wave", "face", "vu", "spark", "off"];
 +const VIS_LABELS = {
 +  spectrum: "SPEC",
 +  wave: "WAVE",
++  face: "FACE",
 +  vu: "VU",
 +  spark: "TAPE",
 +  off: "OFF",
@@ -4612,6 +4613,7 @@ index ef935c8..06bf018 100644
 +const VIS_TITLES = {
 +  spectrum: "Spectrum Analyzer",
 +  wave: "Oscilloscope",
++  face: "XY Scope Face",
 +  vu: "Stereo VU Meter",
 +  spark: "Activity Tape",
 +  off: "Off",
@@ -5093,7 +5095,7 @@ index ef935c8..06bf018 100644
  export function taskLinks(task, goal) {
    const links = [];
    for (const match of [task, goal]
-@@ -23,17 +609,15 @@ export function taskLinks(task, goal) {
+@@ -23,17 +611,15 @@ export function taskLinks(task, goal) {
    return links;
  }
  
@@ -5113,7 +5115,7 @@ index ef935c8..06bf018 100644
  export function terminalUsage(
    telemetry,
    address,
-@@ -87,8 +671,6 @@ export function terminalUsage(
+@@ -87,8 +673,6 @@ export function terminalUsage(
    return paneUsage(telemetry.fuelStrip, harness, model, now);
  }
  
@@ -5122,7 +5124,7 @@ index ef935c8..06bf018 100644
  export function paneUsage(rows, harness, model, now = Date.now()) {
    if (!Array.isArray(rows)) return null;
    const key = harness.toLowerCase();
-@@ -138,6 +720,29 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
+@@ -138,6 +722,29 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
    };
  }
  
@@ -5152,7 +5154,7 @@ index ef935c8..06bf018 100644
  const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
  
  const EFFORT_LEVELS = Object.freeze({
-@@ -293,7 +898,7 @@ function channels(background) {
+@@ -293,7 +900,7 @@ function channels(background) {
  function programInk(baseTheme, background) {
    const rgb = channels(background);
    const ink = contrastInk(rgb);
@@ -5161,7 +5163,7 @@ index ef935c8..06bf018 100644
      "#" +
      rgb
        .map((channel) =>
-@@ -302,13 +907,13 @@ function programInk(baseTheme, background) {
+@@ -302,13 +909,13 @@ function programInk(baseTheme, background) {
            .padStart(2, "0"),
        )
        .join("");
@@ -5178,7 +5180,7 @@ index ef935c8..06bf018 100644
      accent: foreground,
      working: foreground,
      blocked: foreground,
-@@ -316,24 +921,879 @@ function programInk(baseTheme, background) {
+@@ -316,24 +923,1145 @@ function programInk(baseTheme, background) {
    };
  }
  
@@ -5302,7 +5304,244 @@ index ef935c8..06bf018 100644
 +    );
 +}
 +
-+function renderWaveVis(paneId, status, focused, levels, tick, p, t, expanded = false) {
++function faceSeed(name) {
++  let h = 17;
++  const s = String(name || "agent");
++  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 997;
++  return h;
++}
++
++// Funky XY-oscilloscope CRT vector face (hidden-spectrogram synth vibe).
++// Renders full-strength in FACE mode and as a brief periodic ghost apparition inside WAVE mode.
++function renderFaceVis(
++  paneId,
++  status,
++  focused,
++  levels,
++  tick,
++  p,
++  t,
++  expanded = false,
++  agentSeed = 0,
++  { ghost = false, ghostOpacity = 0.65 } = {},
++) {
++  const visW = expanded ? EXPANDED_VIS_W : VIS_W;
++  const maxH = expanded ? EXPANDED_VIS_H : EQ_MAX_H;
++  const maxLvl = Math.max(...levels, 0);
++  const energy = status === "blocked" ? 0.9 : maxLvl;
++  const isWorking = status === "working" || status === "blocked" || energy > 0.08;
++
++  const px = (x) => `${Math.max(2, Math.min(98, x)).toFixed(1)}%`;
++  const py = (y) => `${Math.max(2, Math.min(98, y)).toFixed(1)}%`;
++
++  // Subtle CRT analog beam tremor driven by live energy
++  const jx = (Math.sin(tick * 2.3 + agentSeed) * 0.9 + Math.cos(tick * 4.1) * 0.4) * (0.2 + energy * 1.1);
++  const jy = Math.cos(tick * 1.7 + agentSeed) * 0.8 * (0.18 + energy * 0.85);
++  const scanX = isWorking ? Math.sin(tick * 0.42 + agentSeed) * (expanded ? 2.4 : 3.2) : 0;
++  const isBlink = !ghost && status !== "blocked" && tick % 27 === 0;
++
++  let beamColor = focused ? p.lcdPhosphor : p.lcdPhosphorDim;
++  if (status === "blocked") beamColor = t.blocked;
++  else if (status === "done") beamColor = focused ? p.lcdDone : p.lcdPhosphorDim;
++  else if (!isWorking && !ghost) beamColor = p.lcdPhosphorDim;
++
++  const mouthColor =
++    status === "blocked"
++      ? t.blocked
++      : energy >= 0.68 || ghost
++        ? p.lcdPeak
++        : beamColor;
++
++  const headStroke = PathBuilder.stroke(expanded ? 1.25 : 1.05);
++  const glowStroke = expanded ? PathBuilder.stroke(3.0) : null;
++  const mouthStroke = PathBuilder.stroke(expanded ? 1.4 : 1.15);
++
++  const addSeg = (builder, pts, close = false) => {
++    pts.forEach(([x, y], i) => {
++      if (i === 0) builder.move_to(px(x + jx), py(y + jy));
++      else builder.line_to(px(x + jx), py(y + jy));
++    });
++    if (close) builder.close();
++  };
++
++  if (expanded) {
++    // Full 92x38 XY-oscilloscope portrait: chamfered CRT head + seeded agent antenna + expressive eyes + synth grin
++    const headPoly = [
++      [35, 22],
++      [65, 22],
++      [73, 35],
++      [73, 73],
++      [64, 90],
++      [36, 90],
++      [27, 73],
++      [27, 35],
++    ];
++    addSeg(headStroke, headPoly, true);
++    if (glowStroke) addSeg(glowStroke, headPoly, true);
++
++    // Deterministic per-agent antenna / ears silhouette
++    const style = agentSeed % 4;
++    if (style === 0) {
++      // Triple crown prongs + side ear nubs
++      addSeg(headStroke, [[42, 22], [41, 9]]);
++      addSeg(headStroke, [[50, 22], [50, 4]]);
++      addSeg(headStroke, [[58, 22], [59, 9]]);
++      addSeg(headStroke, [[22, 48], [27, 48]]);
++      addSeg(headStroke, [[73, 48], [78, 48]]);
++    } else if (style === 1) {
++      // Twin angled V-antennae + cheek fins
++      addSeg(headStroke, [[41, 22], [34, 6]]);
++      addSeg(headStroke, [[59, 22], [66, 6]]);
++      addSeg(headStroke, [[23, 52], [27, 45]]);
++      addSeg(headStroke, [[77, 52], [73, 45]]);
++    } else if (style === 2) {
++      // Central mast + diamond Lissajous beacon
++      addSeg(headStroke, [[50, 22], [50, 12]]);
++      addSeg(headStroke, [[50, 4], [54, 9], [50, 14], [46, 9]], true);
++    } else {
++      // Cat/synth angular ear fins
++      addSeg(headStroke, [[28, 33], [22, 11], [37, 22]]);
++      addSeg(headStroke, [[72, 33], [78, 11], [63, 22]]);
++    }
++
++    // Expressive XY-oscilloscope eyes
++    const leftEyeX = 41 + scanX;
++    const rightEyeX = 59 + scanX;
++    const eyeStyle = agentSeed % 3;
++    const drawEye = (cx, isRight) => {
++      if (isBlink) {
++        addSeg(headStroke, [[cx - 4.5, 47], [cx + 4.5, 47]]);
++      } else if (status === "blocked") {
++        addSeg(headStroke, [[cx - 4, 41], [cx + 4, 52]]);
++        addSeg(headStroke, [[cx + 4, 41], [cx - 4, 52]]);
++      } else if (status === "done") {
++        addSeg(headStroke, [[cx - 4.5, 49], [cx, 41], [cx + 4.5, 49]]);
++      } else if (!isWorking && !ghost) {
++        // Sleepy half-lidded idle eyes
++        addSeg(headStroke, [[cx - 4.5, 45], [cx + 4.5, 45]]);
++        addSeg(headStroke, [[cx - 1.5, 49], [cx + 1.5, 49]]);
++      } else if (eyeStyle === 1) {
++        // Glowing Lissajous diamond eyes
++        const h = 6 + energy * 2.5;
++        addSeg(headStroke, [[cx, 46 - h], [cx + 4.5, 46], [cx, 46 + h], [cx - 4.5, 46]], true);
++      } else if (eyeStyle === 2) {
++        // Cheeky slanted synth eyes
++        const tilt = isRight ? -1 : 1;
++        addSeg(headStroke, [
++          [cx - 4.8, 45 - tilt * 2.5],
++          [cx + 4.8, 45 + tilt * 2.5],
++          [cx, 51],
++        ], true);
++      } else {
++        // Mischievous wide arched eyes + scanning pupil
++        addSeg(headStroke, [[cx - 5, 49], [cx, 39], [cx + 5, 49]]);
++        addSeg(headStroke, [[cx - 1.2, 47], [cx + 1.2, 47]]);
++      }
++    };
++    drawEye(leftEyeX, false);
++    drawEye(rightEyeX, true);
++
++    // Iconic audio-reactive oscilloscope grin
++    const grinPts = 11;
++    const mouthLine = [];
++    for (let i = 0; i < grinPts; i++) {
++      const u = i / (grinPts - 1);
++      const x = 34 + u * 32;
++      const smileCurve = 63 + Math.sin(u * Math.PI) * 14;
++      const bandVal = sampleBand(levels, i, grinPts);
++      const teethAmp = (0.15 + bandVal * 0.85 + (ghost ? 0.35 : 0)) * (i > 0 && i < grinPts - 1 ? 6.5 : 0);
++      const wave = Math.sin(tick * 1.85 + i * 2.15 + agentSeed) * teethAmp;
++      mouthLine.push([x, smileCurve + wave]);
++    }
++    addSeg(mouthStroke, mouthLine);
++    // Secondary cheeky upper-lip grin contour when grinning wide / streaming / ghost
++    if (energy > 0.25 || ghost) {
++      addSeg(mouthStroke, [[35, 63], [50, 68 - energy * 3], [65, 63]]);
++    }
++  } else {
++    // Compact 34x14 miniature CRT face silhouette: crisp brow arc + eyes + live grin wave
++    addSeg(headStroke, [[18, 36], [30, 12], [70, 12], [82, 36]]);
++    const leftX = 36 + scanX;
++    const rightX = 64 + scanX;
++    if (isBlink) {
++      addSeg(headStroke, [[leftX - 5, 44], [leftX + 5, 44]]);
++      addSeg(headStroke, [[rightX - 5, 44], [rightX + 5, 44]]);
++    } else if (status === "blocked") {
++      addSeg(headStroke, [[leftX - 4, 34], [leftX + 4, 54]]);
++      addSeg(headStroke, [[leftX + 4, 34], [leftX - 4, 54]]);
++      addSeg(headStroke, [[rightX - 4, 34], [rightX + 4, 54]]);
++      addSeg(headStroke, [[rightX + 4, 34], [rightX - 4, 54]]);
++    } else {
++      addSeg(headStroke, [[leftX - 4, 48], [leftX, 34], [leftX + 4, 48]]);
++      addSeg(headStroke, [[rightX - 4, 48], [rightX, 34], [rightX + 4, 48]]);
++    }
++    const grinPts = 7;
++    const mouthLine = [];
++    for (let i = 0; i < grinPts; i++) {
++      const u = i / (grinPts - 1);
++      const x = 22 + u * 56;
++      const smileCurve = 66 + Math.sin(u * Math.PI) * 20;
++      const bandVal = sampleBand(levels, i, grinPts);
++      const wave =
++        i > 0 && i < grinPts - 1
++          ? Math.sin(tick * 1.9 + i * 2.2) * (1.8 + bandVal * 9 + (ghost ? 4 : 0))
++          : 0;
++      mouthLine.push([x, smileCurve + wave]);
++    }
++    addSeg(mouthStroke, mouthLine);
++  }
++
++  const baseOpacity = ghost ? ghostOpacity : focused ? 0.96 : 0.72;
++  let faceLayer = div()
++    .relative()
++    .w(visW)
++    .h(maxH)
++    .overflow_hidden()
++    // Subtle Tektronix XY-oscilloscope graticule (only in full FACE mode, not double-drawn in ghost)
++    .when(!ghost, (el) =>
++      el
++        .child(div().absolute().left(0).right(0).top(Math.floor(maxH / 2)).h(1).bg(p.lcdOff).opacity(0.22))
++        .child(div().absolute().top(0).bottom(0).left(Math.floor(visW / 2)).w(1).bg(p.lcdOff).opacity(0.22)),
++    )
++    .when(Boolean(glowStroke), (el) =>
++      el.child(
++        globalThis.window
++          .paint_path(glowStroke.build(), Background.solid(p.lcdPhosphorDim))
++          .absolute()
++          .top(0)
++          .left(0)
++          .size_full()
++          .opacity(baseOpacity * 0.3),
++      ),
++    )
++    .child(
++      globalThis.window
++        .paint_path(headStroke.build(), Background.solid(beamColor))
++        .absolute()
++        .top(0)
++        .left(0)
++        .size_full()
++        .opacity(baseOpacity),
++    )
++    .child(
++      globalThis.window
++        .paint_path(mouthStroke.build(), Background.solid(mouthColor))
++        .absolute()
++        .top(0)
++        .left(0)
++        .size_full()
++        .opacity(baseOpacity),
++    );
++
++  if (status === "blocked" && !ghost) {
++    faceLayer = faceLayer
++      .id(`amp-pane-face-blk-${paneId}`)
++      .loop("opacity", { from: 0.35, to: 1, period: 850, easing: "ease-in-out" });
++  }
++  return faceLayer;
++}
++
++function renderWaveVis(paneId, status, focused, levels, tick, p, t, expanded = false, agentSeed = 0) {
 +  const visW = expanded ? EXPANDED_VIS_W : VIS_W;
 +  const maxH = expanded ? EXPANDED_VIS_H : EQ_MAX_H;
 +  const pts = expanded ? 21 : 13;
@@ -5310,6 +5549,14 @@ index ef935c8..06bf018 100644
 +  const hasSignal = maxLvl > 0.04 || status === "blocked";
 +  const phase = tick * 0.82;
 +  const builder = PathBuilder.stroke(expanded ? 1.6 : 1.35);
++
++  // Hidden-spectrogram easter egg: while working, the agent's grinning oscilloscope face
++  // briefly haunts the waveform for 5 ticks out of every 24 (~0.8s every ~3.8s).
++  const ghostSlot = tick % 24;
++  const ghostEnvelope =
++    status === "working" && hasSignal && ghostSlot >= 18 && ghostSlot <= 22
++      ? [0.32, 0.62, 0.82, 0.62, 0.32][ghostSlot - 18]
++      : 0;
 +
 +  for (let i = 0; i < pts; i++) {
 +    const frac = i / (pts - 1);
@@ -5345,7 +5592,7 @@ index ef935c8..06bf018 100644
 +    .top(0)
 +    .left(0)
 +    .size_full()
-+    .opacity(focused ? 0.96 : 0.7);
++    .opacity((focused ? 0.96 : 0.7) * (ghostEnvelope > 0 ? 1 - ghostEnvelope * 0.55 : 1));
 +
 +  if (status === "blocked") {
 +    trace = trace
@@ -5373,6 +5620,21 @@ index ef935c8..06bf018 100644
 +        .h(1)
 +        .bg(p.lcdOff)
 +        .opacity(0.45),
++    )
++    .when(ghostEnvelope > 0, (el) =>
++      el.child(
++        div()
++          .absolute()
++          .top(0)
++          .left(0)
++          .size_full()
++          .child(
++            renderFaceVis(paneId, status, focused, levels, tick, p, t, expanded, agentSeed, {
++              ghost: true,
++              ghostOpacity: ghostEnvelope * (focused ? 0.95 : 0.65),
++            }),
++          ),
++      ),
 +    )
 +    .child(trace);
 +}
@@ -5581,13 +5843,15 @@ index ef935c8..06bf018 100644
 +  morphFrame = 0,
 +  morphSeed = 0,
 +  expanded = false,
++  agentSeed = 0,
 +) {
 +  const visW = expanded ? EXPANDED_VIS_W : VIS_W;
 +  const maxH = expanded ? EXPANDED_VIS_H : EQ_MAX_H;
 +  const nextMode = VIS_MODES[(VIS_MODES.indexOf(mode) + 1) % VIS_MODES.length];
 +  const tip = `Visualizer: ${VIS_TITLES[mode] ?? mode} · click for ${VIS_TITLES[nextMode]}`;
 +  let inner;
-+  if (mode === "wave") inner = renderWaveVis(paneId, status, focused, levels, tick, p, t, expanded);
++  if (mode === "wave") inner = renderWaveVis(paneId, status, focused, levels, tick, p, t, expanded, agentSeed);
++  else if (mode === "face") inner = renderFaceVis(paneId, status, focused, levels, tick, p, t, expanded, agentSeed);
 +  else if (mode === "vu") inner = renderVuVis(paneId, status, focused, levels, peaks, p, t, expanded);
 +  else if (mode === "spark") inner = renderSparkVis(paneId, status, focused, history, p, t, expanded);
 +  else if (mode === "off") inner = renderOffVis(status, focused, p, t, expanded);
@@ -6000,7 +6264,11 @@ index ef935c8..06bf018 100644
 +      this.tickerPhase = 0;
 +    }
 +
-+    const waveTickKey = visMode === "wave" && maxEnergy > 0.04 ? `|w${this.tick}` : "";
++    const waveTickKey =
++      (visMode === "wave" && maxEnergy > 0.04) ||
++      (visMode === "face" && (maxEnergy > 0.04 || paneInfo.status === "working" || this.tick % 4 === 0))
++        ? `|w${this.tick}`
++        : "";
 +    const historyKey = visMode === "spark" ? `|h${this.history.map((v) => Math.round(v * 10)).join(",")}` : "";
 +    const meterKey =
 +      visMode +
@@ -6061,7 +6329,7 @@ index ef935c8..06bf018 100644
        .text_color(t.dim)
        .tooltip(label)
        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-@@ -342,103 +1802,211 @@ export default class OrkestPane extends View {
+@@ -342,103 +2070,211 @@ export default class OrkestPane extends View {
          cx.stop_propagation();
          run(command, args);
        })
@@ -6328,7 +6596,7 @@ index ef935c8..06bf018 100644
      );
    }
  
-@@ -447,7 +2015,7 @@ export default class OrkestPane extends View {
+@@ -447,7 +2283,7 @@ export default class OrkestPane extends View {
        h_flex()
          .flex_none()
          .items_center()
@@ -6337,7 +6605,7 @@ index ef935c8..06bf018 100644
          .child(
            this.renderActionButton(t, `ph-r-${paneId}`, "split-right", "Split right", "pane.split", {
              direction: "right",
-@@ -478,7 +2046,7 @@ export default class OrkestPane extends View {
+@@ -478,7 +2314,7 @@ export default class OrkestPane extends View {
      );
    }
  
@@ -6346,7 +6614,7 @@ index ef935c8..06bf018 100644
      const fallbackTitle =
        paneInfo.title && paneInfo.title !== paneInfo.terminal && !/^t\d+$/u.test(paneInfo.title)
          ? paneInfo.title
-@@ -494,14 +2062,35 @@ export default class OrkestPane extends View {
+@@ -494,14 +2330,35 @@ export default class OrkestPane extends View {
        ? `${formatFolder(paneInfo.cwd)} · ${paneInfo.branch}`
        : formatFolder(paneInfo.cwd);
  
@@ -6385,7 +6653,7 @@ index ef935c8..06bf018 100644
        .on_hover((isHovered, cx) => {
          this.isHovered = isHovered;
          cx.notify();
-@@ -529,7 +2118,10 @@ export default class OrkestPane extends View {
+@@ -529,7 +2386,10 @@ export default class OrkestPane extends View {
        .when(this.isHovered, (el) => this.appendHoverControls(el, paneId, paneInfo, t));
    }
  
@@ -6397,7 +6665,7 @@ index ef935c8..06bf018 100644
      const paneId = props()?.pane;
      const allPanes = panes();
      const source = allPanes.find((item) => item.pane === paneId);
-@@ -541,6 +2133,7 @@ export default class OrkestPane extends View {
+@@ -541,6 +2401,7 @@ export default class OrkestPane extends View {
      const base = theme();
      const background = paneInfo.program_background;
      const t = base;
@@ -6405,7 +6673,7 @@ index ef935c8..06bf018 100644
  
      const labels = liveTerm?.labels && typeof liveTerm.labels === "object" ? liveTerm.labels : {};
  
-@@ -556,6 +2149,7 @@ export default class OrkestPane extends View {
+@@ -556,6 +2417,7 @@ export default class OrkestPane extends View {
          paneInfo,
          allPanes,
          background ? programInk(base, background) : base,
@@ -6413,7 +6681,7 @@ index ef935c8..06bf018 100644
          background,
        );
      }
-@@ -611,14 +2205,13 @@ export default class OrkestPane extends View {
+@@ -611,14 +2473,13 @@ export default class OrkestPane extends View {
      const task = rawTask || cleanPaneTitle || goal || repo;
      const width = this.barWidth / (Number(settings().zoom) || 1);
      const available =
@@ -6431,7 +6699,7 @@ index ef935c8..06bf018 100644
      const details = [
        fullAgentName,
        state,
-@@ -631,6 +2224,7 @@ export default class OrkestPane extends View {
+@@ -631,6 +2492,7 @@ export default class OrkestPane extends View {
      ]
        .filter(Boolean)
        .join("\n");
@@ -6439,7 +6707,7 @@ index ef935c8..06bf018 100644
      const harness = field("harness") || paneInfo.program?.key || sharedAgent?.harness || "";
      const reading = terminalUsage(
        telemetry,
-@@ -640,142 +2234,420 @@ export default class OrkestPane extends View {
+@@ -640,142 +2502,423 @@ export default class OrkestPane extends View {
        model,
        planner && executor,
      );
@@ -6480,6 +6748,7 @@ index ef935c8..06bf018 100644
 +        : this.fallbackSince;
 +    const clockDisplay = formatClock(Math.max(0, Date.now() - since));
 +    const visMode = getVisMode(paneId);
++    const agentFaceSeed = faceSeed(fullAgentName || displayName);
 +    const showClock = width >= 250;
 +    const shaded = isShadedLayout() || this.barHeight <= SHADE_HEIGHT + 8;
 +    const expanded = !shaded && (isExpandedLayout() || this.barHeight >= FULL_HEIGHT + 16);
@@ -6587,6 +6856,8 @@ index ef935c8..06bf018 100644
 +                    (c) => this.cycleVisualizer(c, paneId),
 +                    this.visMorphFrame,
 +                    this.visMorphSeed,
++                    false,
++                    agentFaceSeed,
 +                  ),
 +                )
 +                .child(lcdTransport(paneId, st, paneInfo.focused, p, t))
@@ -6969,7 +7240,7 @@ index ef935c8..06bf018 100644
                  ),
              ),
            )
-@@ -786,98 +2658,301 @@ export default class OrkestPane extends View {
+@@ -786,98 +2929,303 @@ export default class OrkestPane extends View {
              el.child(
                h_flex()
                  .flex_none()
@@ -7093,6 +7364,7 @@ index ef935c8..06bf018 100644
 +                              this.visMorphFrame,
 +                              this.visMorphSeed,
 +                              true,
++                              agentFaceSeed,
 +                            ),
 +                          ),
 +                      )
@@ -7121,6 +7393,7 @@ index ef935c8..06bf018 100644
 +                              this.visMorphFrame,
 +                              this.visMorphSeed,
 +                              false,
++                              agentFaceSeed,
 +                            ),
 +                          )
 +                          .child(lcdTransport(paneId, st, paneInfo.focused, p, t))

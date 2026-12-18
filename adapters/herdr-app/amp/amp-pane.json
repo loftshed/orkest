@@ -8,9 +8,14 @@
       "words": "winamp shade compact collapse agent bar"
     },
     {
+      "title": "Amp: Toggle Expanded Deck",
+      "command": "amp-pane.expand",
+      "words": "winamp expand status deck visualizer big"
+    },
+    {
       "title": "Amp: Cycle Visualizer Mode",
       "command": "amp-pane.vis",
-      "words": "winamp visualizer spectrum waveform oscilloscope vu meter tape"
+      "words": "winamp visualizer spectrum waveform oscilloscope face synth vu meter tape"
     },
     {
       "title": "Amp: Cycle Phosphor Color",

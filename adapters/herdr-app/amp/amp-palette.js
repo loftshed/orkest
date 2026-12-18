@@ -103,7 +103,7 @@ export const AMP_TOKENS = {
     width: 34,
     height: 14,
     bands: 7,
-    modes: ["spectrum", "wave", "vu", "spark", "off"],
+    modes: ["spectrum", "wave", "face", "vu", "spark", "off"],
   },
   phosphor: {
     presets: ["default", "amber", "cyan", "ice"],
