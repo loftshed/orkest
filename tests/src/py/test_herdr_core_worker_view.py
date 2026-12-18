@@ -41,6 +41,62 @@ class TestHerdrCoreWorkerViewUnit(unittest.TestCase):
         self.assertEqual(herdr_core_worker_view.app_name_for_engine("agy"), "antigravity")
         self.assertEqual(herdr_core_worker_view.app_name_for_engine("claude"), "claude")
 
+    def test_format_stream_line_extracts_opencode_events(self) -> None:
+        def event(kind: str, part: dict[str, object]) -> str:
+            return json.dumps({"type": kind, "timestamp": 1, "sessionID": "ses_1", "part": part})
+
+        def tool(name: str, tool_input: dict[str, object], status: str = "completed") -> str:
+            state = {"status": status, "input": tool_input, "output": "x" * 50, "title": name}
+            return event("tool_use", {"type": "tool", "tool": name, "state": state})
+
+        fmt = herdr_core_worker_view.format_stream_line
+        self.assertEqual(
+            fmt(event("text", {"type": "text", "text": "Tests pass,\nreporting back"})), "Tests pass, reporting back"
+        )
+        self.assertEqual(fmt(tool("shell", {"command": "pytest  tests/auth", "timeout": 60})), "$ pytest tests/auth")
+        self.assertEqual(
+            fmt(tool("edit", {"path": "src/auth.py", "oldString": "a", "newString": "b"})), "→ tool: edit src/auth.py"
+        )
+        self.assertEqual(fmt(tool("grep", {"pattern": "retry", "path": "src"})), "→ tool: grep src")
+        self.assertEqual(fmt(tool("read", {"path": "missing.py"}, status="error")), "→ tool: read missing.py (failed)")
+        self.assertEqual(fmt(tool("todo", {})), "→ tool: todo")
+        self.assertIsNone(fmt(event("step_start", {"type": "step-start", "snapshot": "abc"})))
+        self.assertIsNone(fmt(event("step_finish", {"type": "step-finish", "reason": "tool-calls", "cost": 0.1})))
+        self.assertEqual(
+            fmt(json.dumps({"type": "error", "error": {"name": "APIError", "data": {"message": "rate limited"}}})),
+            "error: rate limited",
+        )
+
+    def test_tail_follows_a_line_longer_than_one_read(self) -> None:
+        tail = herdr_core_worker_view._tail_new_lines
+        read_bytes = herdr_core_worker_view.READ_BYTES
+        with tempfile.TemporaryDirectory() as tmp:
+            stream = Path(tmp) / "stdout.txt"
+            long_line = json.dumps({"type": "text", "part": {"type": "text", "text": "y" * (read_bytes * 2 + 17)}})
+            stream.write_text(f"first\n{long_line}\nafter\npartial", encoding="utf-8")
+
+            offset, lines = tail(stream, 0)
+            self.assertEqual(lines, ["first"])
+            offset, lines = tail(stream, offset)
+            self.assertEqual(lines[0], long_line)
+            # The reads that finished the long line also brought the lines behind it.
+            self.assertEqual(lines[1:], ["after"])
+            self.assertEqual(tail(stream, offset), (offset, []))
+
+            with stream.open("a", encoding="utf-8") as handle:
+                handle.write(" line\n")
+            self.assertEqual(tail(stream, offset)[1], ["partial line"])
+
+    def test_tail_skips_a_line_too_long_to_show(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(herdr_core_worker_view, "MAX_LINE_BYTES", 100_000):
+            stream = Path(tmp) / "stdout.txt"
+            stream.write_text("z" * 250_000 + "\nnext\n", encoding="utf-8")
+
+            offset, lines = herdr_core_worker_view._tail_new_lines(stream, 0)
+
+            self.assertEqual(lines, ["next"])
+            self.assertEqual(offset, stream.stat().st_size)
+
     def test_start_worker_mirror_skips_when_disabled_or_no_socket(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"

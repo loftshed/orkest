@@ -23,6 +23,9 @@ from typing import Any
 import herdr_core_context
 
 STOP_MARKER = ".hc-mirror-stop"
+READ_BYTES = 65_536
+# One event carries a tool's whole output, so a line can be far longer than a read.
+MAX_LINE_BYTES = 4 * 1024 * 1024
 
 ENGINE_APP_NAMES: dict[str, str] = {
     "agy": "antigravity",
@@ -57,6 +60,32 @@ def _short_worker_label(mailbox_info: Mapping[str, Any] | None, engine: str, mod
     return full, " · ".join(parts)
 
 
+def _first_text(source: Mapping[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = source.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return ""
+
+
+def _format_opencode_part(part: Mapping[str, Any]) -> str | None:
+    """OpenCode nests what an event says under `part`; step markers say nothing worth a line."""
+    part_type = part.get("type")
+    if part_type == "text":
+        return _first_text(part, ("text",))[:220] or None
+    if part_type != "tool" or not isinstance(part.get("tool"), str):
+        return None
+    state = part.get("state") if isinstance(part.get("state"), Mapping) else {}
+    tool_input = state.get("input") if isinstance(state.get("input"), Mapping) else {}
+    command = _first_text(tool_input, ("command",))
+    if command:
+        line = f"$ {command[:200]}"
+    else:
+        detail = _first_text(tool_input, ("path", "filePath", "pattern", "url", "description"))
+        line = f"→ tool: {part['tool']}" + (f" {detail[:180]}" if detail else "")
+    return f"{line} (failed)" if state.get("status") == "error" else line
+
+
 def format_stream_line(raw_line: str) -> str | None:
     """Turn one NDJSON or plain log line into a concise human-readable line for Herdr Peek."""
     stripped = raw_line.strip()
@@ -88,6 +117,9 @@ def format_stream_line(raw_line: str) -> str | None:
             if block.get("type") == "tool_use" and isinstance(block.get("name"), str):
                 return f"→ tool: {block['name']}"
 
+    if isinstance(payload.get("part"), dict):
+        return _format_opencode_part(payload["part"])
+
     item = payload.get("item")
     if isinstance(item, dict):
         item_type = str(item.get("type") or "")
@@ -105,6 +137,12 @@ def format_stream_line(raw_line: str) -> str | None:
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             return " ".join(val.split())[:220]
+    error = payload.get("error")
+    if isinstance(error, dict):
+        data = error.get("data") if isinstance(error.get("data"), dict) else {}
+        detail = _first_text(data, ("message",)) or _first_text(error, ("message", "name"))
+        if detail:
+            return f"error: {detail[:210]}"
     return None
 
 
@@ -248,25 +286,39 @@ def stop_worker_mirror(handle: Mapping[str, Any] | None) -> None:
 
 
 def _tail_new_lines(path: Path, offset: int) -> tuple[int, list[str]]:
+    """The complete lines after `offset`, and where the next read starts.
+
+    A line is followed to its newline however many reads that takes: stopping at the first read
+    without one would leave the view stuck on that line for the rest of the run. A line longer
+    than MAX_LINE_BYTES is skipped, not shown.
+    """
+    kept = bytearray()
+    consumed = 0
+    is_oversized = False
     try:
         if not path.is_file():
             return offset, []
         with path.open("rb") as handle:
             handle.seek(offset)
-            chunk = handle.read(65_536)
-            new_offset = handle.tell()
+            while True:
+                chunk = handle.read(READ_BYTES)
+                if not chunk:
+                    # Nothing new, or a partial line that waits for its remainder.
+                    return offset, []
+                last_nl = chunk.rfind(b"\n")
+                if last_nl != -1:
+                    break
+                consumed += len(chunk)
+                if len(kept) + len(chunk) > MAX_LINE_BYTES:
+                    is_oversized = True
+                    kept.clear()
+                elif not is_oversized:
+                    kept += chunk
     except OSError:
         return offset, []
-    if not chunk:
-        return new_offset, []
-    # Only consume up to the last newline so partial lines wait for their remainder.
-    last_nl = chunk.rfind(b"\n")
-    if last_nl == -1:
-        return offset, []
     complete = chunk[: last_nl + 1]
-    adjusted_offset = offset + len(complete)
-    text = complete.decode("utf-8", errors="replace")
-    return adjusted_offset, text.splitlines()
+    complete = complete[complete.find(b"\n") + 1 :] if is_oversized else bytes(kept) + complete
+    return offset + consumed + last_nl + 1, complete.decode("utf-8", errors="replace").splitlines()
 
 
 def run_viewer(argv: list[str] | None = None) -> int:
