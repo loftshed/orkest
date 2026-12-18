@@ -1932,7 +1932,9 @@ pub fn read_terminal_pane(server: &str, pane: &str, harness: &str) -> Option<(St
         return None;
     }
     let mut cmd = Command::new("tmux");
+    // -u: without a UTF-8 locale tmux prints the newline separator as "_".
     cmd.args([
+        "-u",
         "-L",
         server,
         "display-message",
@@ -2049,6 +2051,7 @@ pub fn codex_pane_session(base: &Path, pane: &str, server: &str, account: &str) 
     }
     let mut cmd = Command::new("tmux");
     cmd.args([
+        "-u",
         "-L",
         server,
         "display-message",

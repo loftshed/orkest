@@ -860,7 +860,18 @@ def read(server: str, pane: str, harness: str) -> dict[str, Any] | None:
         return None
     try:
         output = subprocess.run(
-            ["tmux", "-L", server, "display-message", "-p", "-t", pane, "#{@orkest_session}\n#{@orkest_identity}"],
+            # -u: without a UTF-8 locale tmux prints the newline separator as "_".
+            [
+                "tmux",
+                "-u",
+                "-L",
+                server,
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{@orkest_session}\n#{@orkest_identity}",
+            ],
             capture_output=True,
             text=True,
             timeout=2,
