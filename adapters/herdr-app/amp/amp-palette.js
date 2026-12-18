@@ -103,7 +103,7 @@ export const AMP_TOKENS = {
     width: 34,
     height: 14,
     bands: 7,
-    modes: ["spectrum", "wave", "face", "vu", "spark", "off"],
+    modes: ["spectrum", "wave", "vu", "spark", "off"],
   },
   phosphor: {
     presets: ["default", "amber", "cyan", "ice"],
@@ -570,20 +570,30 @@ export function ampPalette(t, phosphorPreset = "default") {
   };
 }
 
+const themeCache = new Map();
+const AMP_TOKENS_SIG = JSON.stringify(AMP_TOKENS);
+
 export function publishAmpTheme(t, cfg, readShared, writeShared) {
   const phosphor =
     typeof readShared("amp.phosphor") === "string" &&
     Object.hasOwn(AMP_PHOSPHOR_PRESETS, readShared("amp.phosphor"))
       ? readShared("amp.phosphor")
       : "default";
+  const themeKey = ampThemeKey(t, cfg, phosphor);
+  const current = readShared("amp.theme");
+  const cached = themeCache.get(themeKey);
+  if (cached && current?.sig === cached.sig) {
+    return cached.result;
+  }
   const palette = ampPalette(t, phosphor);
   const mono = ampMonoFont(cfg);
-  const themeKey = ampThemeKey(t, cfg, phosphor);
   const tokens = AMP_TOKENS;
-  const sig = `${themeKey}::${JSON.stringify(palette)}::${JSON.stringify(tokens)}`;
-  const current = readShared("amp.theme");
+  const sig = `${themeKey}::${AMP_TOKENS_SIG}`;
   if (current?.sig !== sig) {
     writeShared("amp.theme", { sig, themeKey, mono, phosphor, palette, tokens });
   }
-  return { palette, mono, phosphor, tokens };
+  const result = { palette, mono, phosphor, tokens };
+  themeCache.clear();
+  themeCache.set(themeKey, { sig, result });
+  return result;
 }

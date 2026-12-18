@@ -1,5 +1,5 @@
 diff --git a/amp-orkest/main.js b/amp-orkest/main.js
-index 782baa7..5aa9ef0 100644
+index 782baa7..afb9d8f 100644
 --- a/amp-orkest/main.js
 +++ b/amp-orkest/main.js
 @@ -3,7 +3,7 @@
@@ -381,13 +381,13 @@ index 782baa7..5aa9ef0 100644
          this.navigate(command);
          this.focusHandle?.focus?.();
          asyncCx.notify();
-@@ -425,17 +711,107 @@ export default class OrkestMod extends View {
+@@ -425,17 +711,105 @@ export default class OrkestMod extends View {
      }
    }
  
 +  toggleUsageDock(open, cx) {
 +    const tk = ampTokens();
-+    const motion = tk.motion || { normal: 200, dockFrames: 12 };
++    const motion = tk.motion || { fast: 140, normal: 200 };
 +    const next = Boolean(open);
 +    const dockH = tk.header.usageDockHeight;
 +    const expandedH = tk.header.usageDockExpandedHeight;
@@ -403,43 +403,41 @@ index 782baa7..5aa9ef0 100644
 +    if (this.reduceMotion || !cx?.timer) {
 +      this.dockAnimPx = targetPx;
 +      this.dockAnimating = false;
++      this.dockPanelOpen = next;
 +      run("layout.resize", { id: "usage-dock", px: targetPx });
 +      cx?.notify?.();
 +      return;
 +    }
 +
-+    const startPx =
-+      typeof this.dockAnimPx === "number"
-+        ? this.dockAnimPx
-+        : this.deckHeight >= dockH
-+          ? this.deckHeight
-+          : next
-+            ? dockH
-+            : expandedH;
-+    const frames = Math.max(6, motion.dockFrames || 12);
-+    const stepMs = Math.max(12, Math.round((motion.normal || 200) / frames));
-+    let step = 0;
-+    this.dockAnimating = true;
-+    cx?.notify?.();
-+
-+    const advance = (timerCx) => {
-+      if (this.isDisposed) return;
-+      step += 1;
-+      const progress = Math.min(1, step / frames);
-+      // Cubic ease-out for responsive, cushioned deceleration.
-+      const eased = 1 - (1 - progress) ** 3;
-+      const currentPx = Math.round(startPx + (targetPx - startPx) * eased);
-+      this.dockAnimPx = currentPx;
-+      run("layout.resize", { id: "usage-dock", px: currentPx });
-+      if (progress < 1) {
-+        this.dockAnimTimer = timerCx.timer.after(stepMs, advance);
-+      } else {
++    // Single host `layout.resize` (eliminating 12x terminal PTY resize storms) paired with
++    // native GPU-composited `.transition("height")` + `.transition("opacity")` inside the mod.
++    if (next) {
++      this.dockAnimating = true;
++      this.dockPanelOpen = false;
++      this.dockAnimPx = expandedH;
++      run("layout.resize", { id: "usage-dock", px: expandedH });
++      cx?.notify?.();
++      this.dockAnimTimer = cx.timer.after(16, (timerCx) => {
++        if (this.isDisposed) return;
++        this.dockPanelOpen = true;
++        this.dockAnimating = false;
++        this.dockAnimTimer = null;
++        timerCx.notify();
++      });
++    } else {
++      this.dockAnimating = true;
++      this.dockPanelOpen = false;
++      cx?.notify?.();
++      const closeMs = (motion.fast || 140) + 15;
++      this.dockAnimTimer = cx.timer.after(closeMs, (timerCx) => {
++        if (this.isDisposed) return;
 +        this.dockAnimTimer = null;
 +        this.dockAnimating = false;
++        this.dockAnimPx = dockH;
++        run("layout.resize", { id: "usage-dock", px: dockH });
 +        timerCx.notify();
-+      }
-+    };
-+    this.dockAnimTimer = cx.timer.after(1, advance);
++      });
++    }
 +  }
 +
    publishTelemetry() {
@@ -496,7 +494,7 @@ index 782baa7..5aa9ef0 100644
    }
  
    usageStamp(ms) {
-@@ -755,42 +1131,51 @@ export default class OrkestMod extends View {
+@@ -755,42 +1129,51 @@ export default class OrkestMod extends View {
      }
      cx.notify();
      try {
@@ -571,7 +569,7 @@ index 782baa7..5aa9ef0 100644
        }
  
        if (!checking()) {
-@@ -813,6 +1198,11 @@ export default class OrkestMod extends View {
+@@ -813,6 +1196,11 @@ export default class OrkestMod extends View {
          }
        }
  
@@ -583,7 +581,7 @@ index 782baa7..5aa9ef0 100644
        const { rows } = this.directory(true);
        const activityKey = JSON.stringify(
          rows.map((row) => [
-@@ -982,9 +1372,9 @@ export default class OrkestMod extends View {
+@@ -982,9 +1370,9 @@ export default class OrkestMod extends View {
  
    openFloatingDesk() {
      openOverlay({
@@ -595,7 +593,7 @@ index 782baa7..5aa9ef0 100644
        keep: true,
        width: 480,
        height: 640,
-@@ -1154,15 +1544,19 @@ export default class OrkestMod extends View {
+@@ -1154,15 +1542,19 @@ export default class OrkestMod extends View {
      });
    }
  
@@ -618,7 +616,7 @@ index 782baa7..5aa9ef0 100644
        );
    }
  
-@@ -1369,8 +1763,163 @@ export default class OrkestMod extends View {
+@@ -1369,8 +1761,163 @@ export default class OrkestMod extends View {
    }
  
    monoFontFamily() {
@@ -784,7 +782,7 @@ index 782baa7..5aa9ef0 100644
    }
  
    control(id, t) {
-@@ -1383,10 +1932,13 @@ export default class OrkestMod extends View {
+@@ -1383,10 +1930,13 @@ export default class OrkestMod extends View {
    }
  
    renderQuietButton(id, childContent, t, onClick, { primary = false, disabled = false } = {}) {
@@ -798,7 +796,7 @@ index 782baa7..5aa9ef0 100644
        .flex()
        .items_center()
        .justify_center()
-@@ -1394,20 +1946,22 @@ export default class OrkestMod extends View {
+@@ -1394,20 +1944,22 @@ export default class OrkestMod extends View {
        .px(7)
        .h(CONTROL_HEIGHT)
        .flex_none()
@@ -828,7 +826,7 @@ index 782baa7..5aa9ef0 100644
        .child(childContent);
    }
  
-@@ -1418,51 +1972,64 @@ export default class OrkestMod extends View {
+@@ -1418,51 +1970,64 @@ export default class OrkestMod extends View {
        .flex()
        .items_center()
        .justify_center()
@@ -913,7 +911,7 @@ index 782baa7..5aa9ef0 100644
        .child(
          this.iconButton(
            "ork-refresh",
-@@ -1484,67 +2051,327 @@ export default class OrkestMod extends View {
+@@ -1484,67 +2049,327 @@ export default class OrkestMod extends View {
        );
    }
  
@@ -1291,7 +1289,7 @@ index 782baa7..5aa9ef0 100644
    }
  
    inbox() {
-@@ -1567,31 +2394,86 @@ export default class OrkestMod extends View {
+@@ -1567,31 +2392,86 @@ export default class OrkestMod extends View {
        item.key = item.id;
      }
      const rooms = query || this.statusFilter ? [] : directory.rooms;
@@ -1400,7 +1398,7 @@ index 782baa7..5aa9ef0 100644
    }
  
    followFocus(inbox) {
-@@ -1618,6 +2500,19 @@ export default class OrkestMod extends View {
+@@ -1618,6 +2498,19 @@ export default class OrkestMod extends View {
    }
  
    toggleGroup(section, cx) {
@@ -1420,7 +1418,7 @@ index 782baa7..5aa9ef0 100644
      this.openGroups[section.id] = !section.open;
      if (section.open && section.items.some((item) => item.key === this.inboxKey))
        this.selectAgent(null);
-@@ -1625,43 +2520,44 @@ export default class OrkestMod extends View {
+@@ -1625,42 +2518,43 @@ export default class OrkestMod extends View {
      cx.notify();
    }
  
@@ -1476,9 +1474,6 @@ index 782baa7..5aa9ef0 100644
 -      )
 -      .when(!open && items.some((item) => item.current), (el) =>
 -        el.child(this.agentLabel("Current", t.accent)),
--      )
--      .child(div().text_size(TYPE.meta).text_color(t.muted).child(String(items.length)));
--  }
 +        this.etched(
 +          div()
 +            .flex_none()
@@ -1487,16 +1482,16 @@ index 782baa7..5aa9ef0 100644
 +            .text_color(id === "waiting" ? t.blocked : p.sectionLabel)
 +            .child(isSpaceGroup ? title : title.toUpperCase()),
 +        ),
-+      )
+       )
+-      .child(div().text_size(TYPE.meta).text_color(t.muted).child(String(items.length)));
 +      .child(ampGrooves(p, 4))
 +      .when(!open && items.some(item => item.current), el =>
 +        el.child(this.etched(div().text_size(ampTokens().type.section).text_color(t.accent).child("CURRENT"))))
 +      .child(ampCountBadge(items.length, id === "waiting" ? t.blocked : p.lcdUnitFocus, p, this.monoFontFamily()));
-+  }
+   }
  
    chooseScope(id, cx) {
-     this.scopeId = id === "all" ? "" : id;
-@@ -1695,135 +2591,321 @@ export default class OrkestMod extends View {
+@@ -1695,135 +2589,321 @@ export default class OrkestMod extends View {
        );
    }
  
@@ -1910,7 +1905,7 @@ index 782baa7..5aa9ef0 100644
          ),
        );
    }
-@@ -1981,6 +3063,7 @@ export default class OrkestMod extends View {
+@@ -1981,6 +3061,7 @@ export default class OrkestMod extends View {
  
    renderInbox(t, inbox) {
      const selected = this.inboxSelection(inbox);
@@ -1918,7 +1913,7 @@ index 782baa7..5aa9ef0 100644
      return v_flex()
        .flex_1()
        .min_h(0)
-@@ -1991,71 +3074,112 @@ export default class OrkestMod extends View {
+@@ -1991,71 +3072,112 @@ export default class OrkestMod extends View {
            .min_h(0)
            .overflow_y_scrollbar()
            .track_scroll(this.agentScroll)
@@ -2081,7 +2076,7 @@ index 782baa7..5aa9ef0 100644
    }
  
    renderMetadata(t, location, model, context, tight) {
-@@ -2064,27 +3188,27 @@ export default class OrkestMod extends View {
+@@ -2064,27 +3186,27 @@ export default class OrkestMod extends View {
        .min_w(0)
        .gap(2)
        .tooltip(context)
@@ -2129,7 +2124,7 @@ index 782baa7..5aa9ef0 100644
        );
    }
  
-@@ -2102,7 +3226,9 @@ export default class OrkestMod extends View {
+@@ -2102,7 +3224,9 @@ export default class OrkestMod extends View {
          .filter(Boolean)
          .join(" · ");
      }
@@ -2140,7 +2135,7 @@ index 782baa7..5aa9ef0 100644
      const model = item.modelShort || item.model || item.harness;
      const details = isSelected ? agentDetails(item, this.chiefFailed) : [];
      const branch = isSelected && item.branch;
-@@ -2119,24 +3245,30 @@ export default class OrkestMod extends View {
+@@ -2119,24 +3243,30 @@ export default class OrkestMod extends View {
      const isCompact = item.status === "idle" && !isSelected && !item.current;
      const isShowFooter = Boolean(context || (!isCompact && (age || isEvent)));
      const surface = isEvent ? t.surface : t.canvas;
@@ -2187,7 +2182,7 @@ index 782baa7..5aa9ef0 100644
        .id(`inbox-${item.id}`)
        .when(!isSnoozed, (card) =>
          card
-@@ -2150,25 +3282,31 @@ export default class OrkestMod extends View {
+@@ -2150,25 +3280,31 @@ export default class OrkestMod extends View {
        )
        .child(
          h_flex()
@@ -2229,7 +2224,7 @@ index 782baa7..5aa9ef0 100644
                .on_click((_ev, cx) => {
                  cx.stop_propagation();
                  if (item.terminal) this.focusSession(item.terminal);
-@@ -2178,56 +3316,53 @@ export default class OrkestMod extends View {
+@@ -2178,56 +3314,53 @@ export default class OrkestMod extends View {
                  }
                })
                .child(
@@ -2309,7 +2304,7 @@ index 782baa7..5aa9ef0 100644
                  .hover((style) => style.bg(t.selected))
                  .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                  .on_click((_ev, cx) => {
-@@ -2236,96 +3371,138 @@ export default class OrkestMod extends View {
+@@ -2236,96 +3369,138 @@ export default class OrkestMod extends View {
                    cx.notify();
                  })
                  .child(
@@ -2511,7 +2506,7 @@ index 782baa7..5aa9ef0 100644
          isSelected,
          (el) =>
            el.child(
-@@ -2343,6 +3520,8 @@ export default class OrkestMod extends View {
+@@ -2343,6 +3518,8 @@ export default class OrkestMod extends View {
            ),
        ),
      );
@@ -2520,7 +2515,7 @@ index 782baa7..5aa9ef0 100644
    }
  
    snoozeButton(item, restore, t) {
-@@ -2393,6 +3572,7 @@ export default class OrkestMod extends View {
+@@ -2393,6 +3570,7 @@ export default class OrkestMod extends View {
    }
  
    renderAgentInspector(t, row) {
@@ -2528,7 +2523,7 @@ index 782baa7..5aa9ef0 100644
      const isPending = this.peekTerminal === row.terminal && Boolean(row.terminal);
      const mailbox = this.mailOnly || !row.terminal;
      const sendLabel = mailbox ? "Mail" : "Send";
-@@ -2401,38 +3581,47 @@ export default class OrkestMod extends View {
+@@ -2401,38 +3579,47 @@ export default class OrkestMod extends View {
        : "Only sends when the terminal is idle.";
      return v_flex()
        .w_full()
@@ -2568,16 +2563,17 @@ index 782baa7..5aa9ef0 100644
                el.child(
 -                this.choice(t, "act-peek", isPending ? "Opening…" : "Preview", (cx) =>
 -                  this.openPeek(row, cx),
+-                )
+-                  .flex_1()
+-                  .min_w(0)
+-                  .disabled(Boolean(this.peekTerminal))
 +                this.renderQuietButton(
 +                  "act-peek",
 +                  isPending ? "OPENING…" : "PREVIEW",
 +                  t,
 +                  (_ev, cx) => this.openPeek(row, cx),
 +                  { disabled: Boolean(this.peekTerminal) },
-                 )
--                  .flex_1()
--                  .min_w(0)
--                  .disabled(Boolean(this.peekTerminal))
++                )
 +                  .h(22)
 +                  .px(8)
 +                  .text_size(9.5)
@@ -2588,7 +2584,7 @@ index 782baa7..5aa9ef0 100644
              .child(
                this.iconButton(
                  "more-actions",
-@@ -2443,18 +3632,20 @@ export default class OrkestMod extends View {
+@@ -2443,18 +3630,20 @@ export default class OrkestMod extends View {
                    this.moreActions = !this.moreActions;
                    cx.notify();
                  },
@@ -2612,7 +2608,7 @@ index 782baa7..5aa9ef0 100644
          ),
        )
        .when(this.moreActions && Boolean(row.terminal), (el) =>
-@@ -2607,18 +3798,20 @@ export default class OrkestMod extends View {
+@@ -2607,18 +3796,20 @@ export default class OrkestMod extends View {
    }
  
    renderInput(input, t) {
@@ -2638,7 +2634,7 @@ index 782baa7..5aa9ef0 100644
    }
  
    renderMission(t) {
-@@ -2718,136 +3911,488 @@ export default class OrkestMod extends View {
+@@ -2718,136 +3909,488 @@ export default class OrkestMod extends View {
    }
  
    renderQuotaCell(label, percent, reset, resetAt, acc, t) {
@@ -3211,7 +3207,7 @@ index 782baa7..5aa9ef0 100644
          ),
        );
    }
-@@ -2905,19 +4450,20 @@ export default class OrkestMod extends View {
+@@ -2905,19 +4448,20 @@ export default class OrkestMod extends View {
    }
  
    renderApiWallet(wallet, t) {
@@ -3236,7 +3232,7 @@ index 782baa7..5aa9ef0 100644
        .child(
          h_flex()
            .w_full()
-@@ -2928,52 +4474,73 @@ export default class OrkestMod extends View {
+@@ -2928,52 +4472,73 @@ export default class OrkestMod extends View {
              this.control(`billing-${wallet.id}`, t)
                .flex()
                .items_center()
@@ -3331,7 +3327,7 @@ index 782baa7..5aa9ef0 100644
          ),
        )
        .when(isEditing, (row) =>
-@@ -2994,35 +4561,42 @@ export default class OrkestMod extends View {
+@@ -2994,35 +4559,42 @@ export default class OrkestMod extends View {
                      cx.notify();
                    },
                    { primary: this.balanceCurrency === currency },
@@ -3384,7 +3380,7 @@ index 782baa7..5aa9ef0 100644
      const mono = this.monoFontFamily();
      const balances = this.quotaAccounts.filter((acc) => acc.isCredits);
      const credits = balances.filter((acc) => !acc.isApiWallet);
-@@ -3031,46 +4605,72 @@ export default class OrkestMod extends View {
+@@ -3031,46 +4603,72 @@ export default class OrkestMod extends View {
        this.renderAmount(
          acc,
          acc.creditsText,
@@ -3480,7 +3476,7 @@ index 782baa7..5aa9ef0 100644
              .text_color(t.blocked)
              .child(
                this.spendingUpdatedAt || (this.apiSpending || []).length > 0
-@@ -3080,11 +4680,15 @@ export default class OrkestMod extends View {
+@@ -3080,11 +4678,15 @@ export default class OrkestMod extends View {
          ),
        )
        .when(usage.length === 0, (el) =>
@@ -3498,7 +3494,7 @@ index 782baa7..5aa9ef0 100644
              [
                acc.source,
                formatRelativeAge(acc.fetchedAt),
-@@ -3096,124 +4700,764 @@ export default class OrkestMod extends View {
+@@ -3096,124 +4698,785 @@ export default class OrkestMod extends View {
            ]),
          ),
        );
@@ -3799,7 +3795,10 @@ index 782baa7..5aa9ef0 100644
 +            .justify_between()
 +            .gap(1)
 +            // Top micro-row: provider icon + pool name + 7D % + reset countdown
-+            .child(
+             .child(
+-              this.quotaUpdatedAt || this.showingCache
+-                ? "Quota refresh failed · showing stale data"
+-                : "Quota refresh failed · try again",
 +              h_flex()
 +                .w_full()
 +                .h(13)
@@ -3850,10 +3849,7 @@ index 782baa7..5aa9ef0 100644
 +                ),
 +            )
 +            // Bottom micro-row: 12-segment Hi-Fi VFD level bar w/ white pace tick + inline 5H burst pips or credits
-             .child(
--              this.quotaUpdatedAt || this.showingCache
--                ? "Quota refresh failed · showing stale data"
--                : "Quota refresh failed · try again",
++            .child(
 +              h_flex()
 +                .w_full()
 +                .h(10)
@@ -4180,24 +4176,36 @@ index 782baa7..5aa9ef0 100644
 +      .child(deckToggleKey);
 +
 +    const targetOpen = Boolean(shared("amp.usageDockOpen"));
++    const panelOpen =
++      typeof this.dockPanelOpen === "boolean" ? this.dockPanelOpen : targetOpen;
 +    const showDrawer = targetOpen || this.dockAnimating || this.deckHeight > dockH + 8;
-+    const motion = tk.motion || { normal: 200, easing: "ease-out" };
++    const drawerBodyH = Math.max(
++      120,
++      (this.deckHeight > dockH + 20 ? this.deckHeight : tk.header.usageDockExpandedHeight) - dockH,
++    );
++    const motion = tk.motion || { fast: 140, normal: 200, easing: "ease-out" };
++    const drawerDuration = panelOpen ? (motion.normal || 200) : (motion.fast || 140);
 +
 +    return v_flex()
 +      .id("usage-dock")
 +      .size_full()
 +      .min_h(0)
++      .justify_end()
 +      .overflow_hidden()
-+      .bg(t.surface)
++      .bg(t.background)
 +      .font_family(this.monoFontFamily())
 +      .text_color(t.foreground)
 +      .text_size(TYPE.body)
 +      .on_size_change(({ height, width: nextW }, sizeCx) => {
 +        const zoom = Number(settings().zoom) || 1;
-+        this.deckHeight = Math.floor(height / zoom);
-+        this.deckWidth = Math.floor(nextW / zoom);
-+        if (!this.dockAnimating) this.dockAnimPx = this.deckHeight;
-+        sizeCx.notify();
++        const nextH = Math.floor(height / zoom);
++        const nextWidth = Math.floor(nextW / zoom);
++        if (nextH === this.deckHeight && nextWidth === this.deckWidth) return;
++        const widthChanged = nextWidth !== this.deckWidth;
++        this.deckHeight = nextH;
++        this.deckWidth = nextWidth;
++        if (!this.dockAnimating) this.dockAnimPx = nextH;
++        if (!this.dockAnimating || widthChanged) sizeCx.notify();
 +      })
 +      .when(showDrawer, (el) =>
          el.child(
@@ -4208,18 +4216,27 @@ index 782baa7..5aa9ef0 100644
 -            .child(this.isFetchingQuota ? "Loading quotas…" : "No quota readings"),
 +          v_flex()
 +            .id("usage-dock-panel")
-+            .flex_1()
-+            .min_h(0)
 +            .w_full()
++            .flex_none()
++            .h(panelOpen ? drawerBodyH : 0)
 +            .overflow_hidden()
++            .bg(t.surface)
 +            .border_t_1()
 +            .border_color(p.rowBevelDark)
-+            .opacity(targetOpen ? 1 : 0)
++            .opacity(panelOpen ? 1 : 0)
 +            .when(!this.reduceMotion, (panel) =>
-+              panel.transition("opacity", { duration: motion.normal, easing: motion.easing }),
++              panel
++                .transition("height", { duration: drawerDuration, easing: motion.easing })
++                .transition("opacity", { duration: drawerDuration, easing: motion.easing }),
 +            )
-+            .child(div().w_full().h(1).flex_none().bg(p.sheenIdle))
-+            .child(this.renderQuota(t)),
++            .child(
++              v_flex()
++                .w_full()
++                .flex_none()
++                .h(drawerBodyH)
++                .child(div().w_full().h(1).flex_none().bg(p.sheenIdle))
++                .child(this.renderQuota(t)),
++            ),
          ),
        )
 -      .children(windows.map((acc) => this.renderQuotaPool(acc, t)))
@@ -4326,7 +4343,7 @@ index 782baa7..5aa9ef0 100644
            .justify_between()
            .gap(8)
            .child(
-@@ -3221,42 +5465,70 @@ export default class OrkestMod extends View {
+@@ -3221,42 +5484,70 @@ export default class OrkestMod extends View {
                .flex_1()
                .min_w(0)
                .items_center()
@@ -4421,7 +4438,7 @@ index 782baa7..5aa9ef0 100644
          ),
        );
    }
-@@ -3273,6 +5545,13 @@ export default class OrkestMod extends View {
+@@ -3273,6 +5564,13 @@ export default class OrkestMod extends View {
        this.peekTerminal = "";
      }
      const t = theme();
@@ -4435,7 +4452,7 @@ index 782baa7..5aa9ef0 100644
      const inbox = this.inbox();
      this.followFocus(inbox);
      const counts = summarizeCounts(inbox.rows);
-@@ -3285,6 +5564,7 @@ export default class OrkestMod extends View {
+@@ -3285,6 +5583,7 @@ export default class OrkestMod extends View {
          .min_h(0)
          .overflow_hidden()
          .bg(this.isBare ? t.chrome : t.surface)
@@ -4443,7 +4460,17 @@ index 782baa7..5aa9ef0 100644
          .text_color(t.foreground)
          .text_size(TYPE.body)
          .track_focus(this.focusHandle)
-@@ -3358,24 +5638,27 @@ export default class OrkestMod extends View {
+@@ -3353,29 +5652,35 @@ export default class OrkestMod extends View {
+             .overflow_hidden()
+             .on_size_change(({ height, width }, sizeCx) => {
+               const zoom = Number(settings().zoom) || 1;
+-              this.deckHeight = Math.floor(height / zoom);
+-              this.deckWidth = Math.floor(width / zoom);
++              const nextH = Math.floor(height / zoom);
++              const nextW = Math.floor(width / zoom);
++              if (nextH === this.deckHeight && nextW === this.deckWidth) return;
++              this.deckHeight = nextH;
++              this.deckWidth = nextW;
                sizeCx.notify();
              })
              .child(v_flex().flex_1().min_h(0).overflow_hidden().child(this.renderInbox(t, inbox)))
@@ -4486,10 +4513,10 @@ index 782baa7..5aa9ef0 100644
    }
  }
 diff --git a/amp-pane/main.js b/amp-pane/main.js
-index ef935c8..6ce9d56 100644
+index ef935c8..bd4398a 100644
 --- a/amp-pane/main.js
 +++ b/amp-pane/main.js
-@@ -1,12 +1,600 @@
+@@ -1,12 +1,584 @@
 -// Low-key graphical GPUI Agent Bar (`orkest-pane`) for Herdr Desktop (`layouts/orkest.json`).
 -// Two rows keep the current task visible as pane width changes.
 +// Winamp-inspired GPUI Agent Bar (`amp-pane`) for Herdr Desktop (`layouts/orkest-amp.json`).
@@ -4575,7 +4602,7 @@ index ef935c8..6ce9d56 100644
 +      width: live?.vis?.width ?? 34,
 +      height: live?.vis?.height ?? 14,
 +      bands: live?.vis?.bands ?? 7,
-+      modes: live?.vis?.modes ?? ["spectrum", "wave", "face", "vu", "spark", "off"],
++      modes: live?.vis?.modes ?? ["spectrum", "wave", "vu", "spark", "off"],
 +    },
 +  };
 +}
@@ -4601,11 +4628,10 @@ index ef935c8..6ce9d56 100644
 +const EXPANDED_VU_SEGMENTS = 14;
 +const SPARK_COLS = 16;
 +const COMPACT_SPARK_COLS = 10;
-+const VIS_MODES = ["spectrum", "wave", "face", "vu", "spark", "off"];
++const VIS_MODES = ["spectrum", "wave", "vu", "spark", "off"];
 +const VIS_LABELS = {
 +  spectrum: "SPEC",
 +  wave: "WAVE",
-+  face: "FACE",
 +  vu: "VU",
 +  spark: "TAPE",
 +  off: "OFF",
@@ -4613,7 +4639,6 @@ index ef935c8..6ce9d56 100644
 +const VIS_TITLES = {
 +  spectrum: "Spectrum Analyzer",
 +  wave: "Oscilloscope",
-+  face: "XY Scope Face",
 +  vu: "Stereo VU Meter",
 +  spark: "Activity Tape",
 +  off: "Off",
@@ -4797,6 +4822,7 @@ index ef935c8..6ce9d56 100644
 +  const map = shared("amp.visModes");
 +  const mode =
 +    paneId && map && typeof map === "object" && Object.hasOwn(map, paneId) ? map[paneId] : null;
++  if (mode === "face") return "wave";
 +  if (typeof mode === "string" && VIS_MODES.includes(mode)) return mode;
 +  return "spectrum";
 +}
@@ -5045,26 +5071,11 @@ index ef935c8..6ce9d56 100644
 +  return getLayoutPaneHeight() >= FULL_HEIGHT + 16;
 +}
 +
-+function animateLayoutPaneHeight(from, target, cx = null) {
-+  if (!cx?.timer?.after || settings().reduce_motion === true || from === target) {
-+    setLayoutPaneHeight(target);
-+    return;
-+  }
-+  const { fast, shadeFrames } = ampTokens().motion;
-+  const steps = Math.max(4, shadeFrames);
-+  const stepMs = Math.max(12, Math.round(fast / steps));
-+  let frame = 0;
-+  const step = (timerCx) => {
-+    frame += 1;
-+    const u = Math.min(1, frame / steps);
-+    const eased = 1 - (1 - u) ** 3;
-+    const h = Math.round(from + (target - from) * eased);
-+    setLayoutPaneHeight(h);
-+    if (frame < steps) {
-+      timerCx.timer.after(stepMs, step);
-+    }
-+  };
-+  cx.timer.after(stepMs, step);
++function animateLayoutPaneHeight(from, target) {
++  // Commit layout height in a single host `layout.set` instead of stepping via JS timers:
++  // multi-step `layout.set` rebuilds the host layout tree and resizes every terminal PTY per step.
++  if (from === target) return;
++  setLayoutPaneHeight(target);
 +}
 +
 +function toggleWindowShade(cx = null, dedupe = false) {
@@ -5095,7 +5106,7 @@ index ef935c8..6ce9d56 100644
  export function taskLinks(task, goal) {
    const links = [];
    for (const match of [task, goal]
-@@ -23,17 +611,15 @@ export function taskLinks(task, goal) {
+@@ -23,17 +595,15 @@ export function taskLinks(task, goal) {
    return links;
  }
  
@@ -5115,7 +5126,7 @@ index ef935c8..6ce9d56 100644
  export function terminalUsage(
    telemetry,
    address,
-@@ -87,8 +673,6 @@ export function terminalUsage(
+@@ -87,8 +657,6 @@ export function terminalUsage(
    return paneUsage(telemetry.fuelStrip, harness, model, now);
  }
  
@@ -5124,7 +5135,7 @@ index ef935c8..6ce9d56 100644
  export function paneUsage(rows, harness, model, now = Date.now()) {
    if (!Array.isArray(rows)) return null;
    const key = harness.toLowerCase();
-@@ -138,6 +722,29 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
+@@ -138,6 +706,29 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
    };
  }
  
@@ -5154,7 +5165,7 @@ index ef935c8..6ce9d56 100644
  const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
  
  const EFFORT_LEVELS = Object.freeze({
-@@ -293,7 +900,7 @@ function channels(background) {
+@@ -293,7 +884,7 @@ function channels(background) {
  function programInk(baseTheme, background) {
    const rgb = channels(background);
    const ink = contrastInk(rgb);
@@ -5163,7 +5174,7 @@ index ef935c8..6ce9d56 100644
      "#" +
      rgb
        .map((channel) =>
-@@ -302,13 +909,13 @@ function programInk(baseTheme, background) {
+@@ -302,13 +893,13 @@ function programInk(baseTheme, background) {
            .padStart(2, "0"),
        )
        .join("");
@@ -5180,7 +5191,7 @@ index ef935c8..6ce9d56 100644
      accent: foreground,
      working: foreground,
      blocked: foreground,
-@@ -316,24 +923,1145 @@ function programInk(baseTheme, background) {
+@@ -316,24 +907,1161 @@ function programInk(baseTheme, background) {
    };
  }
  
@@ -5551,11 +5562,11 @@ index ef935c8..6ce9d56 100644
 +  const builder = PathBuilder.stroke(expanded ? 1.6 : 1.35);
 +
 +  // Hidden-spectrogram easter egg: while working, the agent's grinning oscilloscope face
-+  // briefly haunts the waveform for 5 ticks out of every 24 (~0.8s every ~3.8s).
-+  const ghostSlot = tick % 24;
++  // occasionally haunts the waveform (~0.8s every ~7.5s) while keeping WAVE ~90% pure oscilloscope.
++  const ghostSlot = tick % 48;
 +  const ghostEnvelope =
-+    status === "working" && hasSignal && ghostSlot >= 18 && ghostSlot <= 22
-+      ? [0.32, 0.62, 0.82, 0.62, 0.32][ghostSlot - 18]
++    status === "working" && hasSignal && ghostSlot >= 42 && ghostSlot <= 46
++      ? [0.26, 0.56, 0.78, 0.56, 0.26][ghostSlot - 42]
 +      : 0;
 +
 +  for (let i = 0; i < pts; i++) {
@@ -5851,7 +5862,6 @@ index ef935c8..6ce9d56 100644
 +  const tip = `Visualizer: ${VIS_TITLES[mode] ?? mode} · click for ${VIS_TITLES[nextMode]}`;
 +  let inner;
 +  if (mode === "wave") inner = renderWaveVis(paneId, status, focused, levels, tick, p, t, expanded, agentSeed);
-+  else if (mode === "face") inner = renderFaceVis(paneId, status, focused, levels, tick, p, t, expanded, agentSeed);
 +  else if (mode === "vu") inner = renderVuVis(paneId, status, focused, levels, peaks, p, t, expanded);
 +  else if (mode === "spark") inner = renderSparkVis(paneId, status, focused, history, p, t, expanded);
 +  else if (mode === "off") inner = renderOffVis(status, focused, p, t, expanded);
@@ -5904,6 +5914,7 @@ index ef935c8..6ce9d56 100644
 +    this.tickerPhase = 0;
 +    this.isDisposed = false;
 +    this.sampler = null;
++    this.idleSkip = 0;
 +    this.lastTerm = null;
 +    this.prevTotal = null;
 +    this.prevLines = null;
@@ -6112,10 +6123,29 @@ index ef935c8..6ce9d56 100644
 +    const paneId = props()?.pane;
 +    const source = panes().find((item) => item.pane === paneId);
 +    const focus = focused();
++    // Skip sampling panes belonging to inactive background tabs.
++    if (focus?.tab && source?.tab && focus.tab !== source.tab) return;
 +    const paneInfo = focus?.shown && focus.pane === paneId
 +      ? paneContext(source, focus, terminals()).paneInfo : source;
 +    const termId = paneInfo?.terminal;
 +    if (!termId) return;
++
++    const now = Date.now();
++    const visMode = getVisMode(paneId);
++    const isWorking = paneInfo.status === "working" || paneInfo.status === "blocked";
++    const isResting =
++      !isWorking &&
++      now >= this.soloUntil &&
++      !this.isTickerHovered &&
++      this.levels.every((v) => v === 0) &&
++      this.peaks.every((v) => v === 0);
++    // Throttle resting idle/done panes from 160ms (~6Hz) down to ~960ms (~1Hz).
++    if (isResting) {
++      this.idleSkip = (this.idleSkip + 1) % 6;
++      if (this.idleSkip !== 0) return;
++    } else {
++      this.idleSkip = 0;
++    }
 +
 +    if (termId !== this.lastTerm) {
 +      this.lastTerm = termId;
@@ -6128,53 +6158,55 @@ index ef935c8..6ce9d56 100644
 +      this.prevLines = null;
 +    }
 +
-+    const head = terminalRows(termId, 0, 0);
-+    const total = head?.total ?? 0;
-+    const start = Math.max(0, total - SAMPLE_ROWS);
-+    const snap = total > 0 ? terminalRows(termId, start, Math.min(SAMPLE_ROWS, total)) : null;
-+    const lines = snap?.rows ? snap.rows.map(rowText) : [];
-+
 +    const targets = Array.from({ length: EQ_BANDS }, () => 0);
 +    let hasChurn = false;
-+    const now = Date.now();
 +
-+    if (this.prevLines !== null && this.prevTotal !== null) {
-+      const scrollDelta = Math.max(0, total - this.prevTotal);
-+      const count = lines.length;
-+      const bandChurn = [0, 0, 0, 0, 0];
-+      let peakRow = 0;
-+      let totalDiff = 0;
++    // Skip terminal row reads & diffing when visualizer is off and the pane isn't working.
++    if (visMode !== "off" || isWorking) {
++      const head = terminalRows(termId, 0, 0);
++      const total = head?.total ?? 0;
++      const start = Math.max(0, total - SAMPLE_ROWS);
++      const snap = total > 0 ? terminalRows(termId, start, Math.min(SAMPLE_ROWS, total)) : null;
++      const lines = snap?.rows ? snap.rows.map(rowText) : [];
 +
-+      for (let i = 0; i < count; i++) {
-+        const prevIdx = i + scrollDelta;
-+        const prev = prevIdx < this.prevLines.length ? this.prevLines[prevIdx] : "";
-+        const diff = rowDiffScore(prev, lines[i]);
-+        if (diff > 0) {
-+          totalDiff += diff;
-+          if (diff > peakRow) peakRow = diff;
-+          const bucket = Math.min(4, Math.floor((i * 5) / Math.max(1, count)));
-+          bandChurn[bucket] += diff;
++      if (this.prevLines !== null && this.prevTotal !== null) {
++        const scrollDelta = Math.max(0, total - this.prevTotal);
++        const count = lines.length;
++        const bandChurn = [0, 0, 0, 0, 0];
++        let peakRow = 0;
++        let totalDiff = 0;
++
++        for (let i = 0; i < count; i++) {
++          const prevIdx = i + scrollDelta;
++          const prev = prevIdx < this.prevLines.length ? this.prevLines[prevIdx] : "";
++          const diff = rowDiffScore(prev, lines[i]);
++          if (diff > 0) {
++            totalDiff += diff;
++            if (diff > peakRow) peakRow = diff;
++            const bucket = Math.min(4, Math.floor((i * 5) / Math.max(1, count)));
++            bandChurn[bucket] += diff;
++          }
++        }
++
++        if (scrollDelta > 0 || totalDiff > 0) {
++          hasChurn = true;
++          if (scrollDelta > 0 || totalDiff >= 6) {
++            this.lastChurnAt = now;
++          }
++          const norm = (val, scale) => (val <= 0 ? 0 : Math.min(1, Math.log1p(val) / Math.log1p(scale)));
++          targets[0] = norm(scrollDelta * 18 + totalDiff * 0.55, 135);
++          targets[1] = norm(bandChurn[0] + bandChurn[1] * 0.45 + scrollDelta * 10, 90);
++          targets[2] = norm(bandChurn[1] + bandChurn[2] * 0.6 + scrollDelta * 11, 100);
++          targets[3] = norm(bandChurn[2] + bandChurn[3] * 0.55 + scrollDelta * 9, 100);
++          targets[4] = norm(bandChurn[3] + bandChurn[4] * 0.5 + scrollDelta * 6, 90);
++          targets[5] = norm(bandChurn[3] * 0.5 + bandChurn[4] * 1.2, 80);
++          targets[6] = norm(peakRow * 1.45 + bandChurn[4] * 0.45, 62);
 +        }
 +      }
 +
-+      if (scrollDelta > 0 || totalDiff > 0) {
-+        hasChurn = true;
-+        if (scrollDelta > 0 || totalDiff >= 6) {
-+          this.lastChurnAt = now;
-+        }
-+        const norm = (val, scale) => (val <= 0 ? 0 : Math.min(1, Math.log1p(val) / Math.log1p(scale)));
-+        targets[0] = norm(scrollDelta * 18 + totalDiff * 0.55, 135);
-+        targets[1] = norm(bandChurn[0] + bandChurn[1] * 0.45 + scrollDelta * 10, 90);
-+        targets[2] = norm(bandChurn[1] + bandChurn[2] * 0.6 + scrollDelta * 11, 100);
-+        targets[3] = norm(bandChurn[2] + bandChurn[3] * 0.55 + scrollDelta * 9, 100);
-+        targets[4] = norm(bandChurn[3] + bandChurn[4] * 0.5 + scrollDelta * 6, 90);
-+        targets[5] = norm(bandChurn[3] * 0.5 + bandChurn[4] * 1.2, 80);
-+        targets[6] = norm(peakRow * 1.45 + bandChurn[4] * 0.45, 62);
-+      }
++      this.prevTotal = total;
++      this.prevLines = lines;
 +    }
-+
-+    this.prevTotal = total;
-+    this.prevLines = lines;
 +
 +    // Publish debounced streaming state only when transitioning between active output and quiet.
 +    const shouldStream = paneInfo.status === "working" && now - this.lastChurnAt < STREAM_HOLD_MS;
@@ -6248,7 +6280,6 @@ index ef935c8..6ce9d56 100644
 +    const quantMs = isActiveClock ? elapsedMs : Math.floor(elapsedMs / 60_000) * 60_000;
 +    this.clockText = formatClock(quantMs);
 +
-+    const visMode = getVisMode(paneId);
 +    // Hover-only Winamp songticker on overflowing status (calm & static at rest, respects reduce_motion)
 +    const shouldTick =
 +      Boolean(this.isTickerHovered) &&
@@ -6264,11 +6295,7 @@ index ef935c8..6ce9d56 100644
 +      this.tickerPhase = 0;
 +    }
 +
-+    const waveTickKey =
-+      (visMode === "wave" && maxEnergy > 0.04) ||
-+      (visMode === "face" && (maxEnergy > 0.04 || paneInfo.status === "working" || this.tick % 4 === 0))
-+        ? `|w${this.tick}`
-+        : "";
++    const waveTickKey = visMode === "wave" && maxEnergy > 0.04 ? `|w${this.tick}` : "";
 +    const historyKey = visMode === "spark" ? `|h${this.history.map((v) => Math.round(v * 10)).join(",")}` : "";
 +    const meterKey =
 +      visMode +
