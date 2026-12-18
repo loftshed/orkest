@@ -1,5 +1,5 @@
 diff --git a/amp-orkest/main.js b/amp-orkest/main.js
-index 782baa7..bf0db98 100644
+index 782baa7..a7b4be6 100644
 --- a/amp-orkest/main.js
 +++ b/amp-orkest/main.js
 @@ -3,7 +3,7 @@
@@ -3909,7 +3909,7 @@ index 782baa7..bf0db98 100644
              [
                acc.source,
                formatRelativeAge(acc.fetchedAt),
-@@ -3096,124 +4740,774 @@ export default class OrkestMod extends View {
+@@ -3096,124 +4740,779 @@ export default class OrkestMod extends View {
            ]),
          ),
        );
@@ -4201,16 +4201,16 @@ index 782baa7..bf0db98 100644
 +            .accessibility_label(tooltipLines.join(" · "))
 +            .on_click((_ev, clickCx) => this.toggleUsageDock(!isExpanded, clickCx))
 +            .child(ampVfdGlassBg(p))
-+            .child(
+             .child(
+-              this.quotaUpdatedAt || this.showingCache
+-                ? "Quota refresh failed · showing stale data"
+-                : "Quota refresh failed · try again",
 +              v_flex()
 +                .size_full()
 +                .justify_between()
 +                .gap(1)
 +            // Top micro-row: provider icon + pool name + 7D % + reset countdown
-             .child(
--              this.quotaUpdatedAt || this.showingCache
--                ? "Quota refresh failed · showing stale data"
--                : "Quota refresh failed · try again",
++            .child(
 +              h_flex()
 +                .w_full()
 +                .h(13)
@@ -4353,9 +4353,8 @@ index 782baa7..bf0db98 100644
 +                    ),
 +                  ),
 +                ),
-             ),
--        ),
 +            ),
+             ),
 +        );
 +    };
 +
@@ -4430,9 +4429,7 @@ index 782baa7..bf0db98 100644
 +      .border_1()
 +      .border_color(
 +        isToggleFocused ? t.accent : isExpanded ? p.lcdPeak : p.switchBorder,
-       )
--      .child(heading("Quota remaining"))
--      .when(windows.length === 0, (el) =>
++      )
 +      .hover((s) => s.border_color(isExpanded ? p.lcdPeak : p.sheenFocus))
 +      .on_change((next, toggleCx) => this.toggleUsageDock(next, toggleCx))
 +      .child(ampBrushedBg(isExpanded ? p.barBot : p.switchBg, p.barBot))
@@ -4562,7 +4559,7 @@ index 782baa7..bf0db98 100644
 +              : []),
 +          ];
 +
-+    // px(10) matches amp-pane's outer 1px pane border + 9px inner padding so Bay 1 / WORK and Bay 3 / eject align to the pixel.
++    // Match amp-pane's stacked hi-fi faceplate gradient and px(10) inset so pane deck + usage deck read as stacked components.
 +    const bottomRack = h_flex()
 +      .relative()
 +      .flex_none()
@@ -4573,8 +4570,15 @@ index 782baa7..bf0db98 100644
 +      .items_center()
 +      .border_t_1()
 +      .border_color(t.border)
-+      .child(ampBrushedBg(p.barTop, p.barBot))
-+      .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.sheenIdle))
++      .child(
++        ampBrushedBg(
++          isExpanded ? p.faceFocusTop : p.faceIdleTop,
++          isExpanded ? p.faceFocusBot : p.faceIdleBot,
+         ),
+       )
+-      .child(heading("Quota remaining"))
+-      .when(windows.length === 0, (el) =>
++      .child(div().absolute().top(0).left(0).right(0).h(1).bg(isExpanded ? p.sheenFocus : p.sheenIdle))
 +      // Individual recessed VFD meter cutouts alongside the physical chassis eject key
 +      .children(vfdBays)
 +      .child(deckToggleKey);
@@ -4747,7 +4751,7 @@ index 782baa7..bf0db98 100644
            .justify_between()
            .gap(8)
            .child(
-@@ -3221,42 +5515,70 @@ export default class OrkestMod extends View {
+@@ -3221,42 +5520,70 @@ export default class OrkestMod extends View {
                .flex_1()
                .min_w(0)
                .items_center()
@@ -4842,7 +4846,7 @@ index 782baa7..bf0db98 100644
          ),
        );
    }
-@@ -3273,6 +5595,13 @@ export default class OrkestMod extends View {
+@@ -3273,6 +5600,13 @@ export default class OrkestMod extends View {
        this.peekTerminal = "";
      }
      const t = theme();
@@ -4856,7 +4860,7 @@ index 782baa7..bf0db98 100644
      const inbox = this.inbox();
      this.followFocus(inbox);
      const counts = summarizeCounts(inbox.rows);
-@@ -3285,6 +5614,7 @@ export default class OrkestMod extends View {
+@@ -3285,6 +5619,7 @@ export default class OrkestMod extends View {
          .min_h(0)
          .overflow_hidden()
          .bg(this.isBare ? t.chrome : t.surface)
@@ -4864,7 +4868,7 @@ index 782baa7..bf0db98 100644
          .text_color(t.foreground)
          .text_size(TYPE.body)
          .track_focus(this.focusHandle)
-@@ -3353,29 +5683,35 @@ export default class OrkestMod extends View {
+@@ -3353,29 +5688,35 @@ export default class OrkestMod extends View {
              .overflow_hidden()
              .on_size_change(({ height, width }, sizeCx) => {
                const zoom = Number(settings().zoom) || 1;
@@ -8630,7 +8634,7 @@ index 7e98902..c2e9285 100644
    }
  }
 diff --git a/amp-side/main.js b/amp-side/main.js
-index bdc76ee..43bfa7e 100644
+index bdc76ee..462c498 100644
 --- a/amp-side/main.js
 +++ b/amp-side/main.js
 @@ -1,12 +1,16 @@
@@ -8652,7 +8656,7 @@ index bdc76ee..43bfa7e 100644
    init(_props, cx) {
      const options = props();
      if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
-@@ -20,73 +24,215 @@ export default class SheetSide extends View {
+@@ -20,73 +24,213 @@ export default class SheetSide extends View {
      }
    }
  
@@ -8872,10 +8876,9 @@ index bdc76ee..43bfa7e 100644
 +        .items_center()
 +        .justify_center()
 +        .gap(2)
++        .bg(t.chrome)
 +        .border_t_1()
 +        .border_color(t.border)
-+        .child(brushedBg(p.barTop, p.barBot))
-+        .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.sheenIdle))
 +        .child(this.button(t, p, "sheet-machines", machine ? "server" : "monitor", label, openMachines).w(22))
 +        .child(settingsBtn.w(22));
 +    }
@@ -8887,10 +8890,9 @@ index bdc76ee..43bfa7e 100644
 +      .px(6)
 +      .items_center()
 +      .justify_between()
++      .bg(t.chrome)
 +      .border_t_1()
 +      .border_color(t.border)
-+      .child(brushedBg(p.barTop, p.barBot))
-+      .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.sheenIdle))
 +      .child(
 +        h_flex()
 +          .id("sheet-machines")
@@ -8917,7 +8919,7 @@ index bdc76ee..43bfa7e 100644
    }
  
    revealSpace() {
-@@ -99,66 +245,144 @@ export default class SheetSide extends View {
+@@ -99,66 +243,144 @@ export default class SheetSide extends View {
      cx.notify();
    }
  
