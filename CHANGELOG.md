@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.114.0
+
+- feat(herdr-amp,worker-view): nest sub-agents in right panel and stream worker thinking (#322)
+- feat(mailbox): record which check refused a mailbox call
+- fix(runner): resolve the engine's default limit where run options are validated
+- fix(runner): give Codex runs thirty minutes by default
+- fix(rooms): skip the save when a room has not changed
+- fix(mailbox): keep the feedback lock out of the working directory
+- fix(mailbox): record the Antigravity wake route when the agent reports progress
+- fix(mailbox): find tmux panes when the daemon has no UTF-8 locale
+- fix(cleanup): list detached sessions when the scan runs without a UTF-8 locale
+- fix(herdr): show Codex edits and Antigravity work in the worker view
+- fix(herdr): show OpenCode workers in the live worker view
+- feat(chief): list native subagents under the session that runs them (#315)
+- feat(herdr-amp,monitor): Winamp VFD cohesion, expanded visualizers, sidebar/dock alignment, and Monitor auto-hide (#314)
+
 ## 0.113.1
 
 - fix: stabilize mailbox startup, reduce idle work and correct wake and verification reporting (#313)
