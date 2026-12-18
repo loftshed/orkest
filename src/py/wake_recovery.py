@@ -3,7 +3,7 @@
 A send that asked to wake its recipient records one pending intent per recipient. The mailbox daemon
 reconciles the intents every few seconds: it forgets mail the recipient has read, retries a wake only
 while the recipient is strictly idle, backs off between attempts, and past its limits marks the intent
-recovery-needed until `mailbox wake-retry`. Quiet mail never creates an intent. A retry never
+recovery-needed until `mailbox wake-retry`. A check that finds the recipient busy spends no attempt. Quiet mail never creates an intent. A retry never
 interrupts a turn, submits through an approval wait, or sets going a conversation whose last turn
 ended in a stop that forbids continuing (a user cancel, a run budget, an unclassified error); neither
 does `wake-retry`.
@@ -26,6 +26,8 @@ import peer_mailbox as mailbox
 # Seconds to wait after each attempt that sent nothing; the last value repeats.
 BACKOFF = (2, 5, 15, 60, 300)
 MAX_ATTEMPTS = 6
+# Seconds between checks while the recipient's own harness or terminal reports it busy; the last repeats.
+DEFER_BACKOFF = (2, 5, 15, 60)
 MAX_AGE = dt.timedelta(minutes=30)
 # A notice whose mail is still unread after this has unconfirmed delivery, so it may be submitted again.
 ACCEPT_WINDOW = dt.timedelta(seconds=20)
@@ -39,6 +41,14 @@ PARKED = frozenset(mailbox.ANTIGRAVITY_NO_CONTINUE)
 MARKERS = ("claude-wake.json", "kiro-wake.json")
 # Phases after which a notice may already be on its way: wait out the accept window before sending again.
 MAYBE_SENT = {"submitted", "unknown"}
+
+
+def deferred(result: dict[str, Any]) -> bool:
+    """Nothing went out because the recipient is busy or protected, and no route failed. The mailbox can
+    still call such a recipient idle: its turn ended while a command it started keeps its terminal working."""
+    if result.get("phase") in MAYBE_SENT:
+        return False
+    return result.get("status") == "queued" or result.get("phase") == "pre_submit"
 
 
 def intent_path(base: Path, session: str) -> Path:
@@ -219,6 +229,20 @@ def reconcile_one(
         intent.pop("waiting", None)
         lift_unconfirmed_markers(base, session, messages, moment)
         result = wake(peer, messages[-1], base=base, retry=True)
+        if deferred(result):
+            # Like the wait above, not an attempt: six of these used to exhaust the budget within minutes
+            # of a long turn starting. The count only spaces out the checks; the age limit still applies.
+            deferrals = intent.get("deferrals", 0) + 1
+            intent.update(
+                state="pending",
+                deferrals=deferrals,
+                lastStatus=result.get("status"),
+                lastReason=result.get("reason"),
+                nextAt=later(moment, DEFER_BACKOFF[min(deferrals - 1, len(DEFER_BACKOFF) - 1)]),
+            )
+            save_transition()
+            return {"session": session, "outcome": "deferred", "attempts": previous_attempts, **result}
+        intent.pop("deferrals", None)
         attempts = previous_attempts + 1
         intent.update(attempts=attempts, lastStatus=result.get("status"), lastReason=result.get("reason"))
         if result.get("phase") in MAYBE_SENT:
@@ -272,6 +296,7 @@ def reopen(base: Path, sessions: list[str] | None = None) -> list[str]:
                 continue
             intent.update(state="pending", attempts=0, createdAt=mailbox.stamp(moment), nextAt=mailbox.stamp(moment))
             intent.pop("waiting", None)
+            intent.pop("deferrals", None)
             intent.pop("recoveryNeededAt", None)
             mailbox.write(path, intent)
             reopened.append(intent["session"])

@@ -411,6 +411,35 @@ class WakeRecoveryTests(unittest.TestCase):
         self.assertEqual(self.intent()["state"], "submitted")
         self.assertEqual(self.at(30, wake), [])
 
+    def test_a_recipient_its_harness_calls_busy_spends_no_attempt_however_often_it_is_checked(self):
+        self.send("hello")
+        refusals = (
+            {"status": "queued", "reason": "busy; mailbox delivery at the next turn boundary", "phase": "not-sent"},
+            {"status": "unavailable", "reason": "herdr-core terminal is working", "phase": "pre_submit"},
+        )
+        seconds = 3
+        for round_number in range(wake_recovery.MAX_ATTEMPTS + 2):
+            outcome = self.at(seconds, FakeWake(refusals[round_number % 2]))[0]
+            self.assertEqual((outcome["outcome"], self.intent()["attempts"]), ("deferred", 0))
+            seconds += max(wake_recovery.DEFER_BACKOFF) + 1
+        self.assertEqual(self.intent()["state"], "pending")
+
+        self.assertEqual(self.at(seconds, FakeWake())[0]["outcome"], "attempted")
+        self.assertEqual((self.intent()["attempts"], self.intent().get("deferrals")), (1, None))
+
+    def test_checks_on_a_busy_recipient_space_out_and_still_end_at_the_age_limit(self):
+        self.send("hello")
+        busy = FakeWake({"status": "queued", "reason": "busy", "phase": "not-sent"})
+        seconds = 3
+        for wait in wake_recovery.DEFER_BACKOFF:
+            self.assertEqual(self.at(seconds, busy)[0]["outcome"], "deferred")
+            self.assertEqual(self.at(seconds + wait - 1, busy), [])  # not due yet
+            seconds += wait
+        self.assertEqual(len(busy.calls), len(wake_recovery.DEFER_BACKOFF))
+
+        late = wake_recovery.MAX_AGE.total_seconds() + 60
+        self.assertEqual(self.at(late, busy)[0]["outcome"], "recovery-needed")
+
     def test_limits_mark_recovery_needed_until_wake_retry_reopens(self):
         self.send("hello")
         wake = FakeWake(NOT_SENT)
