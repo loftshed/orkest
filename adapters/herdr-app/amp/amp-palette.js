@@ -101,7 +101,7 @@ export const AMP_TOKENS = {
   },
   vis: {
     width: 34,
-    height: 16,
+    height: 14,
     bands: 7,
     modes: ["spectrum", "wave", "vu", "spark", "off"],
   },

@@ -4434,7 +4434,7 @@ index 782baa7..20e473c 100644
    }
  }
 diff --git a/amp-pane/main.js b/amp-pane/main.js
-index ef935c8..9dc7054 100644
+index ef935c8..1608143 100644
 --- a/amp-pane/main.js
 +++ b/amp-pane/main.js
 @@ -1,12 +1,540 @@
@@ -4521,7 +4521,7 @@ index ef935c8..9dc7054 100644
 +    },
 +    vis: {
 +      width: live?.vis?.width ?? 34,
-+      height: live?.vis?.height ?? 16,
++      height: live?.vis?.height ?? 14,
 +      bands: live?.vis?.bands ?? 7,
 +      modes: live?.vis?.modes ?? ["spectrum", "wave", "vu", "spark", "off"],
 +    },
@@ -4540,7 +4540,7 @@ index ef935c8..9dc7054 100644
 +const PHOSPHOR_LABELS = { default: "GRN", amber: "GOLD", cyan: "CYAN", ice: "ICE" };
 +
 +const EQ_BANDS = 7;
-+const EQ_MAX_H = 16;
++const EQ_MAX_H = 14;
 +const VIS_W = 34;
 +const VU_SEGMENTS = 10;
 +const SPARK_COLS = 10;
@@ -4682,7 +4682,7 @@ index ef935c8..9dc7054 100644
 +  litOpacity,
 +  charIdx = 0,
 +  morph = null,
-+  { dotSize = 1.4, rowGap = 0.9, colGap = 0.45, ghostOpacity = 0.16 } = {},
++  { dotSize = 1.4, rowGap = 0.55, colGap = 0.55, ghostOpacity = 0.16 } = {},
 +) {
 +  const rows = DOT_FONT[ch] ?? DOT_FONT["-"];
 +  return v_flex()
@@ -4739,12 +4739,12 @@ index ef935c8..9dc7054 100644
 +  setShared("amp.visModes", next);
 +}
 +
-+// Dot-matrix VFD transport indicator matching the 15.2px height of the radio clock.
++// Dot-matrix VFD transport indicator matching the 13.1px square-pitch height of the radio clock.
 +// Working = phosphor play, Idle/Paused = warm amber/orange pause, Done = done square, Blocked = pulsing alert.
 +function lcdTransport(paneId, status, focused, p, t) {
 +  if (status === "working") {
 +    return h_flex()
-+      .w(7)
++      .w(7.5)
 +      .h(EQ_MAX_H)
 +      .flex_none()
 +      .items_center()
@@ -4755,7 +4755,7 @@ index ef935c8..9dc7054 100644
 +  if (status === "blocked") {
 +    return h_flex()
 +      .id(`amp-tr-blk-${paneId}`)
-+      .w(7)
++      .w(7.5)
 +      .h(EQ_MAX_H)
 +      .flex_none()
 +      .items_center()
@@ -4766,7 +4766,7 @@ index ef935c8..9dc7054 100644
 +  }
 +  if (status === "done") {
 +    return h_flex()
-+      .w(7)
++      .w(7.5)
 +      .h(EQ_MAX_H)
 +      .flex_none()
 +      .items_center()
@@ -4776,7 +4776,7 @@ index ef935c8..9dc7054 100644
 +  }
 +  // Idle / Paused: classic warm orange/amber dot-matrix pause glyph
 +  return h_flex()
-+    .w(7)
++    .w(7.5)
 +    .h(EQ_MAX_H)
 +    .flex_none()
 +    .items_center()
@@ -4848,11 +4848,11 @@ index ef935c8..9dc7054 100644
 +
 +  return h_flex()
 +    .flex_none()
-+    .w(39)
++    .w(40)
 +    .h(EQ_MAX_H)
 +    .items_center()
 +    .justify_center()
-+    .gap(isDense ? 1 : 1.8)
++    .gap(isDense ? 0.9 : 1.75)
 +    .tooltip(`Elapsed: ${text}`)
 +    .children(chars.map((ch, idx) => dotGlyph(ch, litColor, p.lcdOff, litOpacity, idx, morph)));
 +}
@@ -6742,7 +6742,7 @@ index ef935c8..9dc7054 100644
                  ),
              ),
            )
-@@ -786,98 +2483,293 @@ export default class OrkestPane extends View {
+@@ -786,98 +2483,294 @@ export default class OrkestPane extends View {
              el.child(
                h_flex()
                  .flex_none()
@@ -6819,7 +6819,8 @@ index ef935c8..9dc7054 100644
 +              p,
 +              (bay) =>
 +                bay
-+                  .px(6)
++                  .pl(6.5)
++                  .pr(5.5)
 +                  .items_center()
 +                  .justify_center()
 +                  .child(
@@ -6830,7 +6831,7 @@ index ef935c8..9dc7054 100644
 +                      .child(
 +                        h_flex()
 +                          .items_center()
-+                          .gap(6.5)
++                          .gap(6)
 +                          .child(
 +                            lcdVisualizer(
 +                              paneId,
