@@ -53,7 +53,7 @@ import {
 } from "./outbox.mjs";
 import { installNotificationHistory, installProjectionHistory } from "./projection-history.mjs";
 import { completeRoomCommand, createRoomCommands, previousRoomCommand } from "./room-commands.mjs";
-import { roomProject } from "./room-project.mjs";
+import { isRoomProjectCurrent, roomProject } from "./room-project.mjs";
 import { cacheHome, runtimeReference } from "./runtime-paths.mjs";
 
 export const ROOM_SCHEMA = "agent-executor.room.v1";
@@ -1238,6 +1238,23 @@ export async function withRoomLock(file, update) {
   }
 }
 
+/**
+ * True when saving `room` would store what is already there: the same data apart from the
+ * timestamp, recorded under the same project binding. The room then keeps the stored timestamp.
+ * Every commit appends a full snapshot to the outbox and to the recovery history, and neither
+ * is pruned, so a caller that saves on every hook or tick must not reach the store.
+ */
+function isAlreadySaved(root, room, storedUpdatedAt, data) {
+  const attempted = room.updatedAt;
+  room.updatedAt = storedUpdatedAt;
+  if (JSON.stringify(room) === data) {
+    using db = openRoomsForRead(root);
+    if (isRoomProjectCurrent(db, room, { closing: isClosedRoom(room) })) return true;
+  }
+  room.updatedAt = attempted;
+  return false;
+}
+
 /** Callbacks can await work; conflicting revisions retry with a fresh room outside the transaction. */
 async function updateStoredRoom(
   id,
@@ -1267,9 +1284,19 @@ async function updateStoredRoom(
     }
     if (create && row) throw new Error(`Room already exists: ${id}`);
     if (!create && !row) throw missingRoom(id);
-    const previous = row ? validate(JSON.parse(row.data), id) : undefined;
+    const stored = row ? JSON.parse(row.data) : undefined;
+    const storedUpdatedAt = stored?.updatedAt;
+    const previous = stored ? validate(stored, id) : undefined;
     const room = validate(validateRawRoom(await update(previous), id), id);
     if (room.id !== id) throw new Error("Cannot change room identity");
+    // An operation still has to record its result, and onCommit its own rows.
+    if (row && !operation && !onCommit && isAlreadySaved(root, room, storedUpdatedAt, row.data)) {
+      if (!existsSync(roomsIndexPath(root))) {
+        using db = openRooms(root);
+        refreshRoomsIndex(db, root);
+      }
+      return room;
+    }
     room.updatedAt = Date.now();
     using db = openRooms(root);
     const committed = withImmediateTransaction(db, () => {
