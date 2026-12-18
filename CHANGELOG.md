@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.114.1
+
+- fix(mailbox): stop a busy recipient from using up the wake retry budget
+
 ## 0.114.0
 
 - feat(herdr-amp,worker-view): nest sub-agents in right panel and stream worker thinking (#322)
