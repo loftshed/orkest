@@ -146,7 +146,7 @@ describe("ork cleanup sessions collection", () => {
     const runSync = (command, args, options) => {
       calls.push({ command, args, env: options.env });
       if (command === "tmux") {
-        const name = args[2];
+        const name = args[3];
         const line = paneLine(
           name === "orkest-label-aaaaaaaaaaaa"
             ? { sessionId: "$1", paneId: "%1", panePid: "100" }
@@ -182,6 +182,7 @@ describe("ork cleanup sessions collection", () => {
     });
     expect(calls.map((call) => call.command)).toEqual(["tmux", "tmux", "ps"]);
     expect(calls[0].args).toEqual([
+      "-u",
       "-N",
       "-L",
       "orkest-label-aaaaaaaaaaaa",
@@ -191,6 +192,7 @@ describe("ork cleanup sessions collection", () => {
       TMUX_PANE_FORMAT,
     ]);
     expect(calls[1].args).toEqual([
+      "-u",
       "-N",
       "-L",
       "orkest-label-bbbbbbbbbbbb",
@@ -239,6 +241,52 @@ describe("ork cleanup sessions collection", () => {
     expect(calls.filter((call) => call[0] === "ps")).toHaveLength(0);
     expect(inventory.issues).toEqual([{ kind: "tmux_unavailable", socket: name }]);
     expect(inventory.sockets).toEqual([]);
+  });
+
+  it("sets aside sockets left by exited servers and flags output it cannot read", () => {
+    const names = [
+      "orkest-label-aaaaaaaaaaaa",
+      "orkest-label-bbbbbbbbbbbb",
+      "orkest-label-cccccccccccc",
+    ];
+    const inventory = collectSessionInventory({
+      uid: 4242,
+      socketDirectory: "/fixture/tmux-4242",
+      fsImpl: {
+        readdirSync: () => names,
+        lstatSync: () => ({ uid: 4242, isSocket: () => true, isSymbolicLink: () => false }),
+      },
+      runSync: (command, args) => {
+        if (command !== "tmux")
+          return { status: 0, stdout: "  100     1  100 /bin/zsh\n", stderr: "" };
+        if (args[3] === names[0]) {
+          return {
+            status: 1,
+            stdout: "",
+            stderr: `no server running on /fixture/tmux-4242/${names[0]}\n`,
+          };
+        }
+        // What tmux prints without a UTF-8 locale: every tab separator replaced.
+        if (args[3] === names[1]) {
+          return { status: 0, stdout: `${paneLine({}).replaceAll("\t", "_")}\n`, stderr: "" };
+        }
+        return {
+          status: 0,
+          stdout: `${paneLine({ sessionId: "$3", paneId: "%3", panePid: "100" })}\n`,
+          stderr: "",
+        };
+      },
+      nowMs: NOW,
+    });
+
+    expect(inventory.staleSockets).toEqual([names[0]]);
+    expect(inventory.issues).toEqual([{ kind: "tmux_unavailable", socket: names[1] }]);
+    expect(inventory.sockets.map((socket) => socket.name)).toEqual([names[2]]);
+
+    const report = planSessionReview(inventory, { nowMs: NOW });
+    expect(report.staleSocketCount).toBe(1);
+    expect(report.socketCount).toBe(1);
+    expect(formatSessionAuditReport(report)).toContain("Socket files left by exited servers: 1");
   });
 
   it("parses ps and tmux records while ignoring malformed rows", () => {
