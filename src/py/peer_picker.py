@@ -41,6 +41,7 @@ def read_target(tmux: str | None, pane: str, *, hc_terminal: str | None = None) 
             subprocess.check_output(
                 [
                     "tmux",
+                    "-u",
                     "-L",
                     tmux,
                     "display-message",

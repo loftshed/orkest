@@ -822,6 +822,17 @@ class TerminalTests(unittest.TestCase):
             "TMUX_PANE": "%0",
         }
 
+    def test_read_returns_the_pane_identity_without_a_utf8_locale(self):
+        session = "locale-free-session"
+        identity = {"session": session, "harness": "codex", "payload": {"model": "fixture-model"}}
+        for option, value in (("@orkest_session", session), ("@orkest_identity", json.dumps(identity))):
+            subprocess.run([*self.tmux, "set-option", "-p", "-t", "%0", option, value], check=True)
+        bare = {key: value for key, value in os.environ.items() if key not in ("LANG", "LC_ALL", "LC_CTYPE")}
+
+        # A login daemon and a desktop app start without one, and tmux then rewrites separators.
+        with mock.patch.dict(os.environ, bare, clear=True):
+            self.assertEqual(agent_terminal.read(self.server, "%0", "codex"), identity)
+
     def peer(self, session, harness):
         mailbox.register(self.base, session=session, harness=harness, cwd=str(self.home), pid=os.getpid())
         mailbox.annotate(self.base, session, name="snorfle-test-high-footer-aa")

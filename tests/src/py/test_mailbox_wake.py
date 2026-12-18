@@ -1050,7 +1050,7 @@ class MailboxWakeTests(unittest.TestCase):
             def fake_tmux(command, **kwargs):
                 if command[0] != "tmux":
                     return run(command, **kwargs)
-                match command[3]:
+                match command[command.index("-L") + 2]:
                     case "list-panes":
                         output = f"%7\t{bound_session}\t0\n"
                     case "display-message":

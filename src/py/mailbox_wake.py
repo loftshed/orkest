@@ -691,6 +691,8 @@ def wake_terminal_pane(base: Path, target: dict[str, Any], message: dict[str, An
             listed = subprocess.run(
                 [
                     "tmux",
+                    # Without a UTF-8 locale tmux prints the tab separators as "_".
+                    "-u",
                     "-L",
                     server,
                     "list-panes",
