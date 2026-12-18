@@ -84,6 +84,18 @@ export const AMP_TOKENS = {
     pxPanel: 12,
     railWidth: 3,
   },
+  agentRow: {
+    iconSlot: 16,
+    iconSize: 14,
+    iconGap: 7,
+    contentInset: 23,
+    nameSize: 11,
+    taskSize: 10.5,
+    taskLineHeight: "15px",
+    metaSize: 10,
+    badgeSize: 9.5,
+    actionHeight: 22,
+  },
   gap: {
     section: 6,
   },
