@@ -51,6 +51,10 @@ class TestHerdrCoreWorkerViewUnit(unittest.TestCase):
 
         fmt = herdr_core_worker_view.format_stream_line
         self.assertEqual(
+            fmt(event("reasoning", {"type": "reasoning", "text": "Checking retry\nedge cases"})),
+            "thinking: Checking retry edge cases",
+        )
+        self.assertEqual(
             fmt(event("text", {"type": "text", "text": "Tests pass,\nreporting back"})), "Tests pass, reporting back"
         )
         self.assertEqual(fmt(tool("shell", {"command": "pytest  tests/auth", "timeout": 60})), "$ pytest tests/auth")
@@ -77,7 +81,145 @@ class TestHerdrCoreWorkerViewUnit(unittest.TestCase):
         self.assertEqual(fmt(item(type="web_search", query="tmux utf8 flag")), "→ tool: web_search tmux utf8 flag")
         self.assertIsNone(fmt(item(type="web_search", query="")))
         self.assertEqual(fmt(item(type="error", message="hooks config unreadable")), "error: hooks config unreadable")
+        self.assertEqual(
+            fmt(item(type="reasoning", text="Inspecting auth middleware first")),
+            "thinking: Inspecting auth middleware first",
+        )
+        self.assertEqual(
+            fmt(item(type="reasoning", summary=[{"text": "Compare retry paths"}, "Verify tests"])),
+            "thinking: Compare retry paths Verify tests",
+        )
         self.assertIsNone(fmt(json.dumps({"type": "turn.started"})))
+
+    def test_stream_lines_streams_thinking_across_engines(self) -> None:
+        stream = herdr_core_worker_view.StreamLines()
+        # OpenCode incremental reasoning deltas flush live on newline and before tool_use.
+        self.assertEqual(
+            stream.feed(json.dumps({"type": "reasoning", "part": {"type": "reasoning", "text": "Inspecting "}})),
+            [],
+        )
+        self.assertEqual(
+            stream.feed(
+                json.dumps(
+                    {
+                        "type": "reasoning",
+                        "part": {"type": "reasoning", "text": "auth flow\nNext check tests"},
+                    }
+                )
+            ),
+            ["thinking: Inspecting auth flow"],
+        )
+        self.assertEqual(
+            stream.feed(
+                json.dumps(
+                    {
+                        "type": "tool_use",
+                        "part": {
+                            "type": "tool",
+                            "tool": "read",
+                            "state": {"status": "completed", "input": {"path": "src/auth.py"}},
+                        },
+                    }
+                )
+            ),
+            ["thinking: Next check tests", "→ tool: read src/auth.py"],
+        )
+
+        # Claude multi-block assistant turn preserves both thinking and tool_use.
+        claude_turn = json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "thinking", "thinking": "Check the failing migration"},
+                        {"type": "tool_use", "name": "Read", "input": {"file_path": "db/001.sql"}},
+                    ]
+                },
+            }
+        )
+        self.assertEqual(
+            stream.feed(claude_turn),
+            ["thinking: Check the failing migration", "→ tool: Read db/001.sql"],
+        )
+
+        # Antigravity thinking_delta joins and flushes before reply text.
+        self.assertEqual(
+            stream.feed(json.dumps({"event": "step_update", "step_update": {"thinking_delta": "Weighing "}})),
+            [],
+        )
+        self.assertEqual(
+            stream.feed(json.dumps({"event": "step_update", "step_update": {"thinking_delta": "two fixes"}})),
+            [],
+        )
+        self.assertEqual(
+            stream.feed(json.dumps({"event": "step_update", "step_update": {"text_delta": "Fixed."}})),
+            ["thinking: Weighing two fixes"],
+        )
+        self.assertEqual(stream.flush(), ["Fixed."])
+
+        # Kiro agent_thought_chunk joins as thinking.
+        self.assertEqual(
+            stream.feed(
+                json.dumps(
+                    {
+                        "type": "sessionUpdate",
+                        "data": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "Scanning "}}},
+                    }
+                )
+            ),
+            [],
+        )
+        self.assertEqual(
+            stream.feed(
+                json.dumps(
+                    {
+                        "type": "sessionUpdate",
+                        "data": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "repo\n"}}},
+                    }
+                )
+            ),
+            ["thinking: Scanning repo"],
+        )
+
+    def test_opencode_v2_command_enables_thinking_flag(self) -> None:
+        import run_agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brief = root / "brief.txt"
+            brief.write_text("check\n", encoding="utf-8")
+            cmd_v2 = run_agent.build_executor_command(
+                executable="opencode",
+                engine="opencode",
+                model="openrouter/deepseek/deepseek-v4.1-flash-1214",
+                variant="high",
+                repo=root,
+                add_dirs=[],
+                session_id=None,
+                continue_last=False,
+                timeout="5m",
+                submitted_brief_path=brief,
+                final_output_path=root / "final.txt",
+                log_path=root / "executor.log",
+                executor_version="opencode 2.5.1",
+            )
+            self.assertIn("--thinking", cmd_v2)
+            cmd_v1 = run_agent.build_executor_command(
+                executable="opencode",
+                engine="opencode",
+                model="openrouter/deepseek/deepseek-v4.1-flash-1214",
+                variant="high",
+                repo=root,
+                add_dirs=[],
+                session_id=None,
+                continue_last=False,
+                timeout="5m",
+                submitted_brief_path=brief,
+                final_output_path=root / "final.txt",
+                log_path=root / "executor.log",
+                executor_version="opencode 1.4.0",
+            )
+            self.assertNotIn("--thinking", cmd_v1)
 
     def test_antigravity_tools_show_once_and_reply_fragments_join(self) -> None:
         def step(**fields: object) -> str:

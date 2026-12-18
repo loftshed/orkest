@@ -24,6 +24,7 @@ from typing import Any
 import herdr_core_context
 
 STOP_MARKER = ".hc-mirror-stop"
+THINKING_PREFIX = "thinking: "
 READ_BYTES = 65_536
 # One event carries a tool's whole output, so a line can be far longer than a read.
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -71,9 +72,16 @@ def _first_text(source: Mapping[str, Any], keys: tuple[str, ...]) -> str:
     return ""
 
 
+def _format_thinking(text: str) -> str | None:
+    clean = " ".join(text.split())
+    return f"{THINKING_PREFIX}{clean[:220]}" if clean else None
+
+
 def _format_opencode_part(part: Mapping[str, Any]) -> str | None:
     """OpenCode nests what an event says under `part`; step markers say nothing worth a line."""
     part_type = part.get("type")
+    if part_type == "reasoning":
+        return _format_thinking(part.get("text") if isinstance(part.get("text"), str) else "")
     if part_type == "text":
         return _first_text(part, ("text",))[:220] or None
     if part_type != "tool" or not isinstance(part.get("tool"), str):
@@ -90,7 +98,10 @@ def _format_opencode_part(part: Mapping[str, Any]) -> str | None:
 
 
 def _format_agy_step(step: Mapping[str, Any]) -> str | None:
-    """Antigravity reports a tool twice, starting and done; reply text arrives as fragments (StreamLines)."""
+    """Antigravity reports a tool twice, starting and done; reply/thinking text arrives as fragments (StreamLines)."""
+    thought = _first_text(step, ("thought", "thinking"))
+    if thought:
+        return _format_thinking(thought)
     if step.get("step_type") != "tool" or step.get("state") != "ACTIVE" or not isinstance(step.get("tool_name"), str):
         return None
     info = step.get("tool_info") if isinstance(step.get("tool_info"), Mapping) else {}
@@ -104,6 +115,16 @@ def _format_agy_step(step: Mapping[str, Any]) -> str | None:
 
 def _format_codex_item(item: Mapping[str, Any]) -> str | None:
     item_type = str(item.get("type") or "")
+    if item_type == "reasoning":
+        text = _first_text(item, ("text",))
+        if not text and isinstance(item.get("summary"), list):
+            parts = [
+                entry["text"] if isinstance(entry, Mapping) and isinstance(entry.get("text"), str) else entry
+                for entry in item["summary"]
+                if isinstance(entry, str) or (isinstance(entry, Mapping) and isinstance(entry.get("text"), str))
+            ]
+            text = " ".join(" ".join(p.split()) for p in parts if p.strip())
+        return _format_thinking(text)
     if item_type in {"agent_message", "message"}:
         return _first_text(item, ("text",))[:220] or None
     if item_type == "command_execution":
@@ -126,6 +147,55 @@ def _format_codex_item(item: Mapping[str, Any]) -> str | None:
     if item_type == "error":
         message = _first_text(item, ("message",))
         return f"error: {message[:210]}" if message else None
+    return None
+
+
+def _format_claude_blocks(payload: Mapping[str, Any]) -> list[str]:
+    message = payload.get("message")
+    if not isinstance(message, Mapping):
+        return []
+    lines: list[str] = []
+    for block in message.get("content") or []:
+        if not isinstance(block, Mapping):
+            continue
+        block_type = block.get("type")
+        if block_type == "thinking" and isinstance(block.get("thinking"), str):
+            formatted = _format_thinking(block["thinking"])
+            if formatted:
+                lines.append(formatted)
+        elif block_type == "text" and isinstance(block.get("text"), str):
+            first = " ".join(block["text"].split())
+            if first:
+                lines.append(first[:220])
+        elif block_type == "tool_use" and isinstance(block.get("name"), str):
+            tool_input = block.get("input") if isinstance(block.get("input"), Mapping) else {}
+            command = _first_text(tool_input, ("command",))
+            if command:
+                lines.append(f"$ {command[:200]}")
+            else:
+                detail = _first_text(tool_input, ("file_path", "path", "pattern", "query", "url"))
+                lines.append(f"→ tool: {block['name']}" + (f" {detail[-180:]}" if detail else ""))
+    return lines
+
+
+def _format_kiro_update(payload: Mapping[str, Any]) -> str | None:
+    data = payload.get("data")
+    update = data.get("update") if isinstance(data, Mapping) else None
+    if not isinstance(update, Mapping):
+        return None
+    kind = update.get("sessionUpdate")
+    if kind == "agent_thought_chunk":
+        content = update.get("content")
+        if isinstance(content, Mapping) and isinstance(content.get("text"), str):
+            return _format_thinking(content["text"])
+    if kind == "agent_message_chunk":
+        content = update.get("content")
+        if isinstance(content, Mapping) and isinstance(content.get("text"), str):
+            return _first_text(content, ("text",))[:220] or None
+    if kind == "tool_call":
+        title = _first_text(update, ("title", "name", "toolName"))
+        if title:
+            return f"→ tool: {title[:180]}"
     return None
 
 
@@ -156,16 +226,12 @@ def format_stream_line(raw_line: str) -> str | None:
 
     # Claude / Codex / Agy message or tool events
     if event_type == "assistant" and isinstance(payload.get("message"), dict):
-        for block in payload["message"].get("content") or []:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "text" and isinstance(block.get("text"), str):
-                first = " ".join(block["text"].split())
-                if first:
-                    return first[:220]
-            if block.get("type") == "tool_use" and isinstance(block.get("name"), str):
-                return f"→ tool: {block['name']}"
+        blocks = _format_claude_blocks(payload)
+        if blocks:
+            return blocks[0]
 
+    if event_type == "sessionUpdate":
+        return _format_kiro_update(payload)
     if isinstance(payload.get("part"), dict):
         return _format_opencode_part(payload["part"])
     if isinstance(payload.get("step_update"), dict):
@@ -187,38 +253,127 @@ def format_stream_line(raw_line: str) -> str | None:
 
 
 class StreamLines:
-    """The lines to show for one stream, with reply fragments joined into whole lines."""
+    """The lines to show for one stream, joining streamed thinking and reply fragments cleanly."""
 
     def __init__(self) -> None:
         self._reply = ""
+        self._thinking = ""
 
     def feed(self, raw_line: str) -> list[str]:
-        fragment = self._reply_fragment(raw_line)
+        fragment = self._stream_fragment(raw_line)
         if fragment is not None:
-            self._reply += fragment
-            return []
+            channel, chunk = fragment
+            if channel == "thinking":
+                lines = self._flush_reply()
+                self._thinking += chunk
+                lines.extend(self._drain_thinking_paragraphs())
+                return lines
+            lines = self._flush_thinking()
+            self._reply += chunk
+            return lines
         lines = self.flush()
+        # Preserve every block on multi-block Claude assistant turns (e.g. thinking + tool_use).
+        stripped = raw_line.strip()
+        if stripped.startswith("{") and '"assistant"' in stripped:
+            with contextlib.suppress(ValueError):
+                payload = json.loads(stripped)
+                if isinstance(payload, dict) and payload.get("type") == "assistant":
+                    blocks = _format_claude_blocks(payload)
+                    if blocks:
+                        lines.extend(blocks)
+                        return lines
         formatted = format_stream_line(raw_line)
         if formatted:
             lines.append(formatted)
         return lines
 
-    def flush(self) -> list[str]:
+    def _drain_thinking_paragraphs(self) -> list[str]:
+        """Emit completed thinking lines on newline boundaries so long reasoning streams live."""
+        if "\n" not in self._thinking:
+            return []
+        parts = self._thinking.split("\n")
+        self._thinking = parts[-1]
+        lines: list[str] = []
+        for part in parts[:-1]:
+            formatted = _format_thinking(part)
+            if formatted:
+                lines.append(formatted)
+        return lines
+
+    def _flush_thinking(self) -> list[str]:
+        if not self._thinking:
+            return []
+        raw = self._thinking
+        self._thinking = ""
+        lines: list[str] = []
+        for part in raw.split("\n"):
+            formatted = _format_thinking(part)
+            if formatted:
+                lines.append(formatted)
+        return lines
+
+    def _flush_reply(self) -> list[str]:
         reply = " ".join(self._reply.split())
         self._reply = ""
         return [reply[:220]] if reply else []
 
+    def flush(self) -> list[str]:
+        return [*self._flush_thinking(), *self._flush_reply()]
+
     @staticmethod
-    def _reply_fragment(raw_line: str) -> str | None:
-        if '"text_delta"' not in raw_line:
+    def _stream_fragment(raw_line: str) -> tuple[str, str] | None:
+        stripped = raw_line.strip()
+        if not stripped.startswith("{"):
+            return None
+        if not any(
+            marker in stripped
+            for marker in (
+                '"text_delta"',
+                '"thinking_delta"',
+                '"thought_delta"',
+                '"reasoning"',
+                '"agent_thought_chunk"',
+                '"agent_message_chunk"',
+            )
+        ):
             return None
         try:
-            payload = json.loads(raw_line)
+            payload = json.loads(stripped)
         except ValueError:
             return None
-        step = payload.get("step_update") if isinstance(payload, dict) else None
-        fragment = step.get("text_delta") if isinstance(step, dict) else None
-        return fragment if isinstance(fragment, str) else None
+        if not isinstance(payload, dict):
+            return None
+        # OpenCode streamed reasoning deltas (`opencode run --format json --thinking`)
+        part = payload.get("part")
+        if isinstance(part, dict) and part.get("type") == "reasoning" and isinstance(part.get("text"), str):
+            return ("thinking", part["text"])
+        # Antigravity streamed thinking / reply fragments
+        step = payload.get("step_update")
+        if isinstance(step, dict):
+            for key in ("thinking_delta", "thought_delta"):
+                if isinstance(step.get(key), str):
+                    return ("thinking", step[key])
+            if isinstance(step.get("text_delta"), str):
+                return ("reply", step["text_delta"])
+        # Claude stream-json deltas
+        if payload.get("type") == "stream_event" and isinstance(payload.get("event"), dict):
+            delta = payload["event"].get("delta")
+            if isinstance(delta, dict):
+                if delta.get("type") == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                    return ("thinking", delta["thinking"])
+                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                    return ("reply", delta["text"])
+        # Kiro sessionUpdate thought / message chunks
+        if payload.get("type") == "sessionUpdate" and isinstance(payload.get("data"), dict):
+            update = payload["data"].get("update")
+            if isinstance(update, dict) and isinstance(update.get("content"), dict):
+                text = update["content"].get("text")
+                if isinstance(text, str):
+                    if update.get("sessionUpdate") == "agent_thought_chunk":
+                        return ("thinking", text)
+                    if update.get("sessionUpdate") == "agent_message_chunk":
+                        return ("reply", text)
+        return None
 
 
 def _pid_alive(pid: int) -> bool:
@@ -430,7 +585,8 @@ def run_viewer(argv: list[str] | None = None) -> int:
         for line in lines:
             if line != last_printed:
                 last_printed = line
-                sys.stdout.write(f"{line}\r\n")
+                rendered = f"\x1b[2;3m{line}\x1b[0m" if line.startswith(THINKING_PREFIX) else line
+                sys.stdout.write(f"{rendered}\r\n")
                 sys.stdout.flush()
 
     while True:

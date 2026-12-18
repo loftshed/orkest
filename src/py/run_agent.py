@@ -1322,6 +1322,7 @@ def build_executor_command(
             "build",
             "--format",
             "json",
+            "--thinking",
             "--auto",
             "Execute the attached execution brief exactly and return its required report.",
             "--file",
