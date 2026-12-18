@@ -83,6 +83,29 @@ function insideGitTree(cwd) {
   }
 }
 
+function savedRecord(db, id) {
+  const { origin, epoch } = localStream(db, "rooms-local");
+  const previous = db.tagStore.get`SELECT body FROM outbox_views WHERE scope='rooms-local'
+    AND origin=${origin} AND epoch=${epoch} AND kind='room.record' AND entity=${id}`;
+  return previous && JSON.parse(previous.body);
+}
+
+/**
+ * True when recording this unchanged room again would keep the binding it has. A binding that
+ * would change, or that the next record would refuse, still has to go through a save.
+ */
+export function isRoomProjectCurrent(db, room, options) {
+  const prior = savedRecord(db, room.id);
+  if (!prior || prior.removed) return false;
+  let next;
+  try {
+    next = roomProject(db, room, options);
+  } catch {
+    return false;
+  }
+  return next.project === prior.project && next.projectVerified === prior.projectVerified;
+}
+
 // The record fields for a binding. A record without projectVerified holds a legacy hash.
 function fields(project, verified) {
   return verified === undefined ? { project } : { project, projectVerified: verified };
@@ -93,10 +116,7 @@ function fields(project, verified) {
  * leaves the room closed: that only stops tracking, so it keeps the saved binding unchecked.
  */
 export function roomProject(db, room, { removed = false, closing = false } = {}) {
-  const { origin, epoch } = localStream(db, "rooms-local");
-  const previous = db.tagStore.get`SELECT body FROM outbox_views WHERE scope='rooms-local'
-    AND origin=${origin} AND epoch=${epoch} AND kind='room.record' AND entity=${room.id}`;
-  const prior = previous && JSON.parse(previous.body);
+  const prior = savedRecord(db, room.id);
   let binding = prior?.project ?? null;
   let verified = prior?.projectVerified;
   if (removed) return fields(binding, verified);

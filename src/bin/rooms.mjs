@@ -75,7 +75,7 @@ ork rooms extend-task --task-dir DIR --add DURATION --reason TEXT   (add time to
 ork rooms dispatch --room ID --member ID --task-dir DIR
                    [--kind investigation|implementation|consultation|challenge|continue|correction]
                    [--transport executor|native] [--packet FILE] [--request-id ID] [--role ROLE] [--cwd PATH]
-                   [--timeout DURATION]   (executor runner limit, default 15m; must fit the task deadline)
+                   [--timeout DURATION]   (executor runner limit, default 15m, 30m for codex; must fit the task deadline)
                    [--allow-credits]   (Codex credit spend; only with the user's permission)
                    [--verify-command CMD]... [--auto-correct ROUNDS]   (implementation gates; rounds 0-2)
                    [--protect-path PATH]...   (files an auto-correct round may not change)

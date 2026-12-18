@@ -52,7 +52,7 @@ worktrees in the repository are separate from that room. The peer mailbox's `pee
 For a model native to the conductor, add `--transport native`: it returns a reservation for the
 conductor's own agent tools instead of starting a CLI session.
 
-An executor run stops after the runner's default 15 minutes. For a longer run, give the task enough
+An executor run stops after the runner's default 15 minutes (30 for codex). For a longer run, give the task enough
 time with `init-task --time-budget DURATION` (default `1h`), then pass `dispatch --timeout DURATION`
 (or `"timeout"` on a launch-plan member). The coordinator refuses a timeout longer than the task's
 remaining time instead of shortening it; `ork hall extend-task --task-dir DIR --add 30m --reason TEXT`
