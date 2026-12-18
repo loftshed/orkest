@@ -14,6 +14,7 @@ import atexit
 import contextlib
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Mapping
@@ -26,6 +27,8 @@ STOP_MARKER = ".hc-mirror-stop"
 READ_BYTES = 65_536
 # One event carries a tool's whole output, so a line can be far longer than a read.
 MAX_LINE_BYTES = 4 * 1024 * 1024
+# Antigravity's own log: severity letter, date, time, process, source line, message.
+AGY_LOG_LINE = re.compile(r"^(I|W|E|F)\d{4} [\d:.]+\s+\d+ \S+:\d+\] (.*)$")
 
 ENGINE_APP_NAMES: dict[str, str] = {
     "agy": "antigravity",
@@ -86,18 +89,64 @@ def _format_opencode_part(part: Mapping[str, Any]) -> str | None:
     return f"{line} (failed)" if state.get("status") == "error" else line
 
 
+def _format_agy_step(step: Mapping[str, Any]) -> str | None:
+    """Antigravity reports a tool twice, starting and done; reply text arrives as fragments (StreamLines)."""
+    if step.get("step_type") != "tool" or step.get("state") != "ACTIVE" or not isinstance(step.get("tool_name"), str):
+        return None
+    info = step.get("tool_info") if isinstance(step.get("tool_info"), Mapping) else {}
+    parameters = info.get("parameters") if isinstance(info.get("parameters"), Mapping) else {}
+    command = _first_text(parameters, ("CommandLine",))
+    if command:
+        return f"$ {command[:200]}"
+    detail = _first_text(parameters, ("Path", "Query", "Url"))
+    return f"→ tool: {step['tool_name']}" + (f" {detail[-180:]}" if detail else "")
+
+
+def _format_codex_item(item: Mapping[str, Any]) -> str | None:
+    item_type = str(item.get("type") or "")
+    if item_type in {"agent_message", "message"}:
+        return _first_text(item, ("text",))[:220] or None
+    if item_type == "command_execution":
+        command = _first_text(item, ("command",))
+        return f"$ {command[:200]}" if command else None
+    if item_type in {"mcp_tool_call", "tool_call"} and isinstance(item.get("tool"), str):
+        return f"→ tool: {item['tool']}"
+    if item_type == "file_change":
+        changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+        paths = [
+            change["path"] for change in changes if isinstance(change, Mapping) and isinstance(change.get("path"), str)
+        ]
+        if not paths:
+            return None
+        more = f" (+{len(paths) - 1} more)" if len(paths) > 1 else ""
+        return f"→ tool: edit {paths[0][-180:]}{more}"
+    if item_type == "web_search":
+        query = _first_text(item, ("query",))
+        return f"→ tool: web_search {query[:180]}" if query else None
+    if item_type == "error":
+        message = _first_text(item, ("message",))
+        return f"error: {message[:210]}" if message else None
+    return None
+
+
 def format_stream_line(raw_line: str) -> str | None:
     """Turn one NDJSON or plain log line into a concise human-readable line for Herdr Peek."""
     stripped = raw_line.strip()
     if not stripped:
         return None
-    if not stripped.startswith("{"):
-        return stripped[:240]
+    if not stripped.startswith(("{", "[")):
+        log_line = AGY_LOG_LINE.match(stripped)
+        if not log_line:
+            return stripped[:240]
+        # Its routine lines outnumber the work several times over; only trouble is worth a line.
+        severity, message = log_line.groups()
+        return None if severity == "I" else f"{'warning' if severity == 'W' else 'error'}: {message[:210]}"
     try:
         payload = json.loads(stripped)
     except ValueError:
         return stripped[:240]
     if not isinstance(payload, dict):
+        # Claude prints its whole run as one array when it ends; the closing lines cover that.
         return None
 
     event_type = str(payload.get("type") or payload.get("event") or "")
@@ -119,19 +168,10 @@ def format_stream_line(raw_line: str) -> str | None:
 
     if isinstance(payload.get("part"), dict):
         return _format_opencode_part(payload["part"])
-
-    item = payload.get("item")
-    if isinstance(item, dict):
-        item_type = str(item.get("type") or "")
-        if item_type in {"agent_message", "message"} and isinstance(item.get("text"), str):
-            text = " ".join(item["text"].split())
-            if text:
-                return text[:220]
-        if item_type == "command_execution" and isinstance(item.get("command"), str):
-            cmd = " ".join(item["command"].split())
-            return f"$ {cmd[:200]}"
-        if item_type in {"mcp_tool_call", "tool_call"} and isinstance(item.get("tool"), str):
-            return f"→ tool: {item['tool']}"
+    if isinstance(payload.get("step_update"), dict):
+        return _format_agy_step(payload["step_update"])
+    if isinstance(payload.get("item"), dict):
+        return _format_codex_item(payload["item"])
 
     for key in ("text", "delta", "summary", "error"):
         val = payload.get(key)
@@ -144,6 +184,41 @@ def format_stream_line(raw_line: str) -> str | None:
         if detail:
             return f"error: {detail[:210]}"
     return None
+
+
+class StreamLines:
+    """The lines to show for one stream, with reply fragments joined into whole lines."""
+
+    def __init__(self) -> None:
+        self._reply = ""
+
+    def feed(self, raw_line: str) -> list[str]:
+        fragment = self._reply_fragment(raw_line)
+        if fragment is not None:
+            self._reply += fragment
+            return []
+        lines = self.flush()
+        formatted = format_stream_line(raw_line)
+        if formatted:
+            lines.append(formatted)
+        return lines
+
+    def flush(self) -> list[str]:
+        reply = " ".join(self._reply.split())
+        self._reply = ""
+        return [reply[:220]] if reply else []
+
+    @staticmethod
+    def _reply_fragment(raw_line: str) -> str | None:
+        if '"text_delta"' not in raw_line:
+            return None
+        try:
+            payload = json.loads(raw_line)
+        except ValueError:
+            return None
+        step = payload.get("step_update") if isinstance(payload, dict) else None
+        fragment = step.get("text_delta") if isinstance(step, dict) else None
+        return fragment if isinstance(fragment, str) else None
 
 
 def _pid_alive(pid: int) -> bool:
@@ -347,21 +422,28 @@ def run_viewer(argv: list[str] | None = None) -> int:
     sys.stdout.flush()
 
     offsets: dict[Path, int] = {path: 0 for path in stream_paths}
+    streams = {path: StreamLines() for path in stream_paths}
     last_printed = ""
+
+    def show(lines: list[str]) -> None:
+        nonlocal last_printed
+        for line in lines:
+            if line != last_printed:
+                last_printed = line
+                sys.stdout.write(f"{line}\r\n")
+                sys.stdout.flush()
 
     while True:
         for stream_path in stream_paths:
             new_off, raw_lines = _tail_new_lines(stream_path, offsets.get(stream_path, 0))
             offsets[stream_path] = new_off
             for raw in raw_lines:
-                formatted = format_stream_line(raw)
-                if formatted and formatted != last_printed:
-                    last_printed = formatted
-                    sys.stdout.write(f"{formatted}\r\n")
-                    sys.stdout.flush()
+                show(streams[stream_path].feed(raw))
 
         is_finished = result_path.is_file() or stop_path.is_file() or not _pid_alive(args.runner_pid)
         if is_finished:
+            for stream in streams.values():
+                show(stream.flush())
             break
         time.sleep(0.2)
 

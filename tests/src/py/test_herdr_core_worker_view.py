@@ -67,6 +67,49 @@ class TestHerdrCoreWorkerViewUnit(unittest.TestCase):
             "error: rate limited",
         )
 
+    def test_format_stream_line_extracts_codex_edits_searches_and_errors(self) -> None:
+        def item(**fields: object) -> str:
+            return json.dumps({"type": "item.started", "item": fields})
+
+        fmt = herdr_core_worker_view.format_stream_line
+        changes = [{"path": "/repo/src/a.py", "kind": "update"}, {"path": "/repo/src/b.py", "kind": "add"}]
+        self.assertEqual(fmt(item(type="file_change", changes=changes)), "→ tool: edit /repo/src/a.py (+1 more)")
+        self.assertEqual(fmt(item(type="web_search", query="tmux utf8 flag")), "→ tool: web_search tmux utf8 flag")
+        self.assertIsNone(fmt(item(type="web_search", query="")))
+        self.assertEqual(fmt(item(type="error", message="hooks config unreadable")), "error: hooks config unreadable")
+        self.assertIsNone(fmt(json.dumps({"type": "turn.started"})))
+
+    def test_antigravity_tools_show_once_and_reply_fragments_join(self) -> None:
+        def step(**fields: object) -> str:
+            return json.dumps({"event": "step_update", "step_update": {"step_index": 1, **fields}})
+
+        def tool(state: str, name: str, parameters: dict[str, object]) -> str:
+            return step(
+                step_type="tool", state=state, tool_name=name, tool_info={"name": name, "parameters": parameters}
+            )
+
+        stream = herdr_core_worker_view.StreamLines()
+        self.assertEqual(stream.feed(tool("ACTIVE", "run_command", {"CommandLine": "pnpm  test"})), ["$ pnpm test"])
+        self.assertEqual(stream.feed(tool("DONE", "run_command", {"CommandLine": "pnpm  test"})), [])
+        self.assertEqual(stream.feed(tool("ACTIVE", "read_file", {"Path": "src/a.py"})), ["→ tool: read_file src/a.py"])
+        self.assertEqual(stream.feed(step(step_type="agent_response", state="ACTIVE", text_delta="All tests ")), [])
+        self.assertEqual(stream.feed(step(step_type="agent_response", state="ACTIVE", text_delta="pass.")), [])
+        self.assertEqual(stream.feed(step(step_type="agent_response", state="DONE", usage={})), ["All tests pass."])
+        self.assertEqual(stream.feed(step(step_type="agent_response", state="ACTIVE", text_delta="Done")), [])
+        self.assertEqual(stream.flush(), ["Done"])
+        self.assertEqual(stream.flush(), [])
+
+    def test_routine_log_lines_and_whole_run_arrays_are_not_shown(self) -> None:
+        fmt = herdr_core_worker_view.format_stream_line
+        self.assertIsNone(fmt("I1216 02:00:39.123456    4242 runner.go:118] Monitor tool_safety FINISHED"))
+        self.assertEqual(
+            fmt("E1216 02:00:40.000001    4242 http_helpers.go:77] request failed"), "error: request failed"
+        )
+        self.assertEqual(fmt("W1216 02:00:40.000001    4242 runner.go:9] slow monitor"), "warning: slow monitor")
+        self.assertEqual(fmt("plain progress line"), "plain progress line")
+        self.assertEqual(fmt("[retry] attempt 2"), "[retry] attempt 2")
+        self.assertIsNone(fmt(json.dumps([{"type": "system"}, {"type": "result", "result": "done"}])))
+
     def test_tail_follows_a_line_longer_than_one_read(self) -> None:
         tail = herdr_core_worker_view._tail_new_lines
         read_bytes = herdr_core_worker_view.READ_BYTES
