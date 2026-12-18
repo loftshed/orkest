@@ -133,6 +133,29 @@ class ProgressTests(unittest.TestCase):
                 result = self.command("--goal", "G", "--task", "T", "--stage", "working")
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_an_antigravity_report_records_the_wake_route_of_its_own_shell(self):
+        self.peer = self.register("agy-conversation", "gemini")
+        control = self.base / "wakes" / mailbox.session_key("agy-conversation") / "agy-control.json"
+        shell = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:43210", "ANTIGRAVITY_CSRF_TOKEN": "token-1"}
+
+        self.caller(**shell)
+        self.assertEqual(
+            self.command("--goal", "Ship export", "--task", "Fix parser", "--stage", "working").returncode, 0
+        )
+        self.assertFalse(control.exists(), "a shell that names no conversation proves nothing")
+
+        self.caller(
+            ANTIGRAVITY_CONVERSATION_ID="agy-conversation", **{**shell, "ANTIGRAVITY_LS_ADDRESS": "10.0.0.7:43210"}
+        )
+        self.assertEqual(self.command("--stage", "testing").returncode, 0)
+        self.assertFalse(control.exists(), "the token never leaves this machine")
+
+        self.caller(ANTIGRAVITY_CONVERSATION_ID="agy-conversation", **shell)
+        self.assertEqual(self.command("--stage", "review").returncode, 0)
+        recorded = json.loads(control.read_text(encoding="utf-8"))
+        self.assertEqual((recorded["lsAddress"], recorded["csrfToken"]), ("127.0.0.1:43210", "token-1"))
+        self.assertEqual(control.stat().st_mode & 0o777, 0o600)
+
     def test_one_command_fills_work_fields_and_partial_updates_preserve_the_context(self):
         before = self.fields()
         self.assertEqual((before["goal"], before["task"], before["stage"]), ("not set", "not set", "not set"))
