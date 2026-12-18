@@ -1,5 +1,5 @@
 diff --git a/amp-orkest/main.js b/amp-orkest/main.js
-index 782baa7..b6dca31 100644
+index 782baa7..38b082b 100644
 --- a/amp-orkest/main.js
 +++ b/amp-orkest/main.js
 @@ -3,7 +3,7 @@
@@ -19,7 +19,16 @@ index 782baa7..b6dca31 100644
    spaces,
    terminalRows,
    terminals,
-@@ -155,11 +156,224 @@ function repoBasename(dir) {
+@@ -66,7 +67,7 @@ import {
+ const TYPE = { title: 14, body: 13, meta: 12 };
+ const GUTTER = 10;
+ const CONTROL_HEIGHT = 28;
+-const BAR_HEIGHT = 40;
++const BAR_HEIGHT = 35;
+ const DRAWER_MS = 145;
+ 
+ const API_WALLETS = [
+@@ -155,11 +156,239 @@ function repoBasename(dir) {
    return parts.at(-1) || trimmed;
  }
  
@@ -34,10 +43,11 @@ index 782baa7..b6dca31 100644
 +function ampThemeKey(t, cfg) {
 +  const raw = cfg?.font_family || cfg?.font;
 +  const mono = typeof raw === "string" && raw.trim() ? raw.trim() : "JetBrains Mono";
++  const phosphor = typeof shared("amp.phosphor") === "string" ? shared("amp.phosphor") : "default";
 +  return [
 +    t?.chrome, t?.surface, t?.canvas, t?.raised, t?.border,
 +    t?.input, t?.working, t?.accent, t?.done, t?.blocked,
-+    t?.muted, t?.foreground, t?.selected, mono,
++    t?.muted, t?.foreground, t?.selected, mono, phosphor,
 +  ].join("|");
 +}
 +
@@ -45,7 +55,7 @@ index 782baa7..b6dca31 100644
 +  const live = shared("amp.theme");
 +  const raw = cfg?.font_family || cfg?.font;
 +  const fallback = typeof raw === "string" && raw.trim() ? raw.trim() : "JetBrains Mono";
-+  return live?.mono && live.themeKey?.endsWith(`|${fallback}`) ? live.mono : fallback;
++  return live?.mono && live.themeKey?.includes(`|${fallback}|`) ? live.mono : fallback;
 +}
 +
 +function ampPalette(t) {
@@ -68,7 +78,7 @@ index 782baa7..b6dca31 100644
 +    cardBg: surf, cardBorder: bdr, switchBg: surf, switchBorder: bdr,
 +    filterOnBg: { blocked: lcd, working: lcd }, filterOnHoverBg: { blocked: surf, working: surf },
 +  };
-+  return new Proxy(base, { get: (obj, prop) => (prop in obj ? obj[prop] : bdr) });
++  return new Proxy(base, { get: (obj, prop) => (Object.hasOwn(obj, prop) ? obj[prop] : bdr) });
 +}
 +
 +function ampTokens() {
@@ -81,7 +91,7 @@ index 782baa7..b6dca31 100644
 +        usageBarHeight: 34,
 +        usageDockHeight: 44,
 +        usageDockExpandedHeight: 300,
-+        panelBarHeight: 40,
++        panelBarHeight: 35,
 +        grooveGap: 2.5,
 +      },
 +      control: { compactHeight: 24, height: 28 },
@@ -99,6 +109,20 @@ index 782baa7..b6dca31 100644
 +      },
 +    }
 +  );
++}
++
++function ampExtrudedBevel(p, { isPressed = false } = {}) {
++  const hi = isPressed ? p.rowBevelDark : p.rowBevelLight;
++  const lo = isPressed ? p.rowBevelLight : p.rowBevelDark;
++  return div()
++    .absolute()
++    .top(0)
++    .left(0)
++    .size_full()
++    .child(div().absolute().top(0).left(0).right(0).h(1).bg(hi).opacity(isPressed ? 0.65 : 0.42))
++    .child(div().absolute().top(0).bottom(0).left(0).w(1).bg(hi).opacity(isPressed ? 0.5 : 0.3))
++    .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(lo).opacity(isPressed ? 0.35 : 0.72))
++    .child(div().absolute().top(0).bottom(0).right(0).w(1).bg(lo).opacity(isPressed ? 0.25 : 0.55));
 +}
 +
 +function ampBrushedBg(top, bottom) {
@@ -245,7 +269,7 @@ index 782baa7..b6dca31 100644
      this.reduceMotion = settings().reduce_motion === true;
      this.inspectorHeight = 0;
      this.allSpaces = Boolean(
-@@ -174,7 +388,7 @@ export default class OrkestMod extends View {
+@@ -174,7 +403,7 @@ export default class OrkestMod extends View {
      this.menu = "";
      this.launchId = this.showMission && !this.allSpaces ? this.activeSpace()?.id : "";
      this.composing = false;
@@ -254,7 +278,7 @@ index 782baa7..b6dca31 100644
      this.agentSearch.on("change", (_event, eventCx) => eventCx.notify());
      this.screenRequest = 0;
      this.inboxInput = InputState.new({ placeholder: "Message…" });
-@@ -188,6 +402,8 @@ export default class OrkestMod extends View {
+@@ -188,6 +417,8 @@ export default class OrkestMod extends View {
  
      this.focusHandle = cx.focus_handle();
      this.drawerFocus = cx.focus_handle();
@@ -263,7 +287,7 @@ index 782baa7..b6dca31 100644
      this.agentScroll = ScrollHandle.new();
      this.deckHeight = 0;
      this.deckWidth = 0;
-@@ -264,6 +480,9 @@ export default class OrkestMod extends View {
+@@ -264,6 +495,9 @@ export default class OrkestMod extends View {
      this.inboxInput.on("change", (_ev, eventCx) => eventCx.notify());
      // `herdr-app check` executes `init()` for real: skip background processes and watches during check.
      if (checking()) return;
@@ -273,7 +297,7 @@ index 782baa7..b6dca31 100644
  
      // Desktop currently has no typed motion preference. Read the local Mac
      // setting once per mount, never on a space's machine or during mod checks.
-@@ -317,7 +536,18 @@ export default class OrkestMod extends View {
+@@ -317,7 +551,18 @@ export default class OrkestMod extends View {
  
    close() {
      this.isDisposed = true;
@@ -292,7 +316,7 @@ index 782baa7..b6dca31 100644
      this.pollTimer?.cancel?.();
      this.pollTimer = null;
  
-@@ -328,10 +558,25 @@ export default class OrkestMod extends View {
+@@ -328,10 +573,25 @@ export default class OrkestMod extends View {
      this.balanceInput?.release?.();
      this.focusHandle?.release?.();
      this.drawerFocus?.release?.();
@@ -318,7 +342,7 @@ index 782baa7..b6dca31 100644
      switch (command) {
        case "focus": {
          this.focusHandle?.focus?.();
-@@ -341,9 +586,21 @@ export default class OrkestMod extends View {
+@@ -341,9 +601,21 @@ export default class OrkestMod extends View {
        case "inbox":
        case "swarm":
        case "chief":
@@ -341,7 +365,7 @@ index 782baa7..b6dca31 100644
          this.navigate(command);
          this.focusHandle?.focus?.();
          asyncCx.notify();
-@@ -425,17 +682,107 @@ export default class OrkestMod extends View {
+@@ -425,17 +697,107 @@ export default class OrkestMod extends View {
      }
    }
  
@@ -456,7 +480,7 @@ index 782baa7..b6dca31 100644
    }
  
    usageStamp(ms) {
-@@ -755,42 +1102,51 @@ export default class OrkestMod extends View {
+@@ -755,42 +1117,51 @@ export default class OrkestMod extends View {
      }
      cx.notify();
      try {
@@ -531,7 +555,7 @@ index 782baa7..b6dca31 100644
        }
  
        if (!checking()) {
-@@ -813,6 +1169,11 @@ export default class OrkestMod extends View {
+@@ -813,6 +1184,11 @@ export default class OrkestMod extends View {
          }
        }
  
@@ -543,7 +567,7 @@ index 782baa7..b6dca31 100644
        const { rows } = this.directory(true);
        const activityKey = JSON.stringify(
          rows.map((row) => [
-@@ -982,9 +1343,9 @@ export default class OrkestMod extends View {
+@@ -982,9 +1358,9 @@ export default class OrkestMod extends View {
  
    openFloatingDesk() {
      openOverlay({
@@ -555,7 +579,7 @@ index 782baa7..b6dca31 100644
        keep: true,
        width: 480,
        height: 640,
-@@ -1154,15 +1515,19 @@ export default class OrkestMod extends View {
+@@ -1154,15 +1530,19 @@ export default class OrkestMod extends View {
      });
    }
  
@@ -578,7 +602,7 @@ index 782baa7..b6dca31 100644
        );
    }
  
-@@ -1369,8 +1734,163 @@ export default class OrkestMod extends View {
+@@ -1369,8 +1749,163 @@ export default class OrkestMod extends View {
    }
  
    monoFontFamily() {
@@ -744,7 +768,7 @@ index 782baa7..b6dca31 100644
    }
  
    control(id, t) {
-@@ -1383,6 +1903,7 @@ export default class OrkestMod extends View {
+@@ -1383,10 +1918,13 @@ export default class OrkestMod extends View {
    }
  
    renderQuietButton(id, childContent, t, onClick, { primary = false, disabled = false } = {}) {
@@ -752,7 +776,13 @@ index 782baa7..b6dca31 100644
      const highlight = primary && !disabled;
      return this.control(id, t)
        .disabled(disabled)
-@@ -1394,15 +1915,16 @@ export default class OrkestMod extends View {
+       .tab_stop(!disabled)
++      .relative()
++      .overflow_hidden()
+       .flex()
+       .items_center()
+       .justify_center()
+@@ -1394,20 +1932,22 @@ export default class OrkestMod extends View {
        .px(7)
        .h(CONTROL_HEIGHT)
        .flex_none()
@@ -776,7 +806,13 @@ index 782baa7..b6dca31 100644
        .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
        .on_click((ev, cx) => {
          cx.stop_propagation();
-@@ -1418,51 +1940,64 @@ export default class OrkestMod extends View {
+         onClick(ev, cx);
+       })
++      .when(!disabled && !highlight, (el) => el.child(ampExtrudedBevel(p)))
+       .child(childContent);
+   }
+ 
+@@ -1418,51 +1958,64 @@ export default class OrkestMod extends View {
        .flex()
        .items_center()
        .justify_center()
@@ -805,7 +841,8 @@ index 782baa7..b6dca31 100644
 +      .relative()
        .w_full()
        .flex_none()
-       .h(BAR_HEIGHT)
+-      .h(BAR_HEIGHT)
++      .h(ampTokens().header.panelBarHeight)
        .px(GUTTER)
 -      .gap(5)
 +      .gap(6)
@@ -860,7 +897,7 @@ index 782baa7..b6dca31 100644
        .child(
          this.iconButton(
            "ork-refresh",
-@@ -1484,67 +2019,327 @@ export default class OrkestMod extends View {
+@@ -1484,67 +2037,327 @@ export default class OrkestMod extends View {
        );
    }
  
@@ -1238,7 +1275,7 @@ index 782baa7..b6dca31 100644
    }
  
    inbox() {
-@@ -1567,31 +2362,86 @@ export default class OrkestMod extends View {
+@@ -1567,31 +2380,86 @@ export default class OrkestMod extends View {
        item.key = item.id;
      }
      const rooms = query || this.statusFilter ? [] : directory.rooms;
@@ -1347,7 +1384,7 @@ index 782baa7..b6dca31 100644
    }
  
    followFocus(inbox) {
-@@ -1618,6 +2468,19 @@ export default class OrkestMod extends View {
+@@ -1618,6 +2486,19 @@ export default class OrkestMod extends View {
    }
  
    toggleGroup(section, cx) {
@@ -1367,7 +1404,7 @@ index 782baa7..b6dca31 100644
      this.openGroups[section.id] = !section.open;
      if (section.open && section.items.some((item) => item.key === this.inboxKey))
        this.selectAgent(null);
-@@ -1625,42 +2488,43 @@ export default class OrkestMod extends View {
+@@ -1625,42 +2506,43 @@ export default class OrkestMod extends View {
      cx.notify();
    }
  
@@ -1440,7 +1477,7 @@ index 782baa7..b6dca31 100644
    }
  
    chooseScope(id, cx) {
-@@ -1695,135 +2559,321 @@ export default class OrkestMod extends View {
+@@ -1695,135 +2577,321 @@ export default class OrkestMod extends View {
        );
    }
  
@@ -1493,21 +1530,18 @@ index 782baa7..b6dca31 100644
 +        .flex_none()
 +        .flex()
 +        .items_center()
-+        .h(20)
++        .h(18)
 +        .px(isNarrow ? 4 : 5)
 +        .gap(3.5)
 +        .rounded(1.5)
-+        .border_1()
-+        .border_color(isOn ? activeColor : p.lcdDivider)
-+        .bg(isOn ? (p.filterOnBg?.[key] || p.lcdSlotHover) : p.lcdSlotBg)
++        .bg(isOn ? (p.filterOnBg?.[key] || p.lcdSlotHover) : "#00000000")
 +        .text_size(9)
 +        .font_semibold()
 +        .text_color(isOn ? activeColor : p.lcdUnitIdle)
 +        .hover((s) =>
 +          s
 +            .bg(isOn ? (p.filterOnHoverBg?.[key] || p.lcdSlotHover) : p.lcdSlotHover)
-+            .text_color(isOn ? activeColor : p.lcdInkFocus)
-+            .border_color(isOn ? activeColor : p.lcdSlotBorder),
++            .text_color(isOn ? activeColor : p.lcdInkFocus),
 +        )
 +        .tooltip(tooltip)
 +        .accessibility_label(`${tooltip}${isOn ? " (active)" : ""}`)
@@ -1761,6 +1795,8 @@ index 782baa7..b6dca31 100644
 -              }),
 -            ),
 +            h_flex()
++              .relative()
++              .overflow_hidden()
 +              .w_full()
 +              .h(28)
 +              .px(4)
@@ -1771,6 +1807,7 @@ index 782baa7..b6dca31 100644
 +              .border_l_1()
 +              .border_color(isSearchFocused ? p.lcdPeak : p.lcdInsetDark)
 +              .bg(p.lcdBg)
++              .child(ampVfdGlassBg(p))
 +              .child(
 +                Input.new(this.agentSearch)
 +                  .flex_1()
@@ -1854,7 +1891,7 @@ index 782baa7..b6dca31 100644
          ),
        );
    }
-@@ -1981,6 +3031,7 @@ export default class OrkestMod extends View {
+@@ -1981,6 +3049,7 @@ export default class OrkestMod extends View {
  
    renderInbox(t, inbox) {
      const selected = this.inboxSelection(inbox);
@@ -1862,7 +1899,7 @@ index 782baa7..b6dca31 100644
      return v_flex()
        .flex_1()
        .min_h(0)
-@@ -1991,71 +3042,112 @@ export default class OrkestMod extends View {
+@@ -1991,71 +3060,112 @@ export default class OrkestMod extends View {
            .min_h(0)
            .overflow_y_scrollbar()
            .track_scroll(this.agentScroll)
@@ -2025,7 +2062,7 @@ index 782baa7..b6dca31 100644
    }
  
    renderMetadata(t, location, model, context, tight) {
-@@ -2064,27 +3156,27 @@ export default class OrkestMod extends View {
+@@ -2064,27 +3174,27 @@ export default class OrkestMod extends View {
        .min_w(0)
        .gap(2)
        .tooltip(context)
@@ -2073,7 +2110,7 @@ index 782baa7..b6dca31 100644
        );
    }
  
-@@ -2102,7 +3194,9 @@ export default class OrkestMod extends View {
+@@ -2102,7 +3212,9 @@ export default class OrkestMod extends View {
          .filter(Boolean)
          .join(" · ");
      }
@@ -2084,7 +2121,7 @@ index 782baa7..b6dca31 100644
      const model = item.modelShort || item.model || item.harness;
      const details = isSelected ? agentDetails(item, this.chiefFailed) : [];
      const branch = isSelected && item.branch;
-@@ -2119,24 +3213,30 @@ export default class OrkestMod extends View {
+@@ -2119,24 +3231,30 @@ export default class OrkestMod extends View {
      const isCompact = item.status === "idle" && !isSelected && !item.current;
      const isShowFooter = Boolean(context || (!isCompact && (age || isEvent)));
      const surface = isEvent ? t.surface : t.canvas;
@@ -2131,7 +2168,7 @@ index 782baa7..b6dca31 100644
        .id(`inbox-${item.id}`)
        .when(!isSnoozed, (card) =>
          card
-@@ -2150,25 +3250,31 @@ export default class OrkestMod extends View {
+@@ -2150,25 +3268,31 @@ export default class OrkestMod extends View {
        )
        .child(
          h_flex()
@@ -2173,7 +2210,7 @@ index 782baa7..b6dca31 100644
                .on_click((_ev, cx) => {
                  cx.stop_propagation();
                  if (item.terminal) this.focusSession(item.terminal);
-@@ -2178,56 +3284,53 @@ export default class OrkestMod extends View {
+@@ -2178,56 +3302,53 @@ export default class OrkestMod extends View {
                  }
                })
                .child(
@@ -2253,7 +2290,7 @@ index 782baa7..b6dca31 100644
                  .hover((style) => style.bg(t.selected))
                  .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                  .on_click((_ev, cx) => {
-@@ -2236,52 +3339,58 @@ export default class OrkestMod extends View {
+@@ -2236,52 +3357,58 @@ export default class OrkestMod extends View {
                    cx.notify();
                  })
                  .child(
@@ -2339,7 +2376,7 @@ index 782baa7..b6dca31 100644
              )
              .when(!isCompact && isEvent, (line) =>
                line.child(this.snoozeButton(item, isSnoozed, t)),
-@@ -2290,41 +3399,47 @@ export default class OrkestMod extends View {
+@@ -2290,41 +3417,47 @@ export default class OrkestMod extends View {
        )
        .when(details.length > 0, (el) =>
          el.child(
@@ -2408,7 +2445,7 @@ index 782baa7..b6dca31 100644
        this.drawer("actions-" + item.key, isSelected ? this.inspectorHeight || 84 : 0).when(
          isSelected,
          (el) =>
-@@ -2343,6 +3458,8 @@ export default class OrkestMod extends View {
+@@ -2343,6 +3476,8 @@ export default class OrkestMod extends View {
            ),
        ),
      );
@@ -2417,7 +2454,7 @@ index 782baa7..b6dca31 100644
    }
  
    snoozeButton(item, restore, t) {
-@@ -2393,6 +3510,7 @@ export default class OrkestMod extends View {
+@@ -2393,6 +3528,7 @@ export default class OrkestMod extends View {
    }
  
    renderAgentInspector(t, row) {
@@ -2425,7 +2462,7 @@ index 782baa7..b6dca31 100644
      const isPending = this.peekTerminal === row.terminal && Boolean(row.terminal);
      const mailbox = this.mailOnly || !row.terminal;
      const sendLabel = mailbox ? "Mail" : "Send";
-@@ -2401,11 +3519,11 @@ export default class OrkestMod extends View {
+@@ -2401,11 +3537,11 @@ export default class OrkestMod extends View {
        : "Only sends when the terminal is idle.";
      return v_flex()
        .w_full()
@@ -2440,7 +2477,7 @@ index 782baa7..b6dca31 100644
        .when(!this.composing, (container) =>
          container.child(
            h_flex()
-@@ -2607,18 +3725,20 @@ export default class OrkestMod extends View {
+@@ -2607,18 +3743,20 @@ export default class OrkestMod extends View {
    }
  
    renderInput(input, t) {
@@ -2466,7 +2503,7 @@ index 782baa7..b6dca31 100644
    }
  
    renderMission(t) {
-@@ -2718,140 +3838,511 @@ export default class OrkestMod extends View {
+@@ -2718,140 +3856,511 @@ export default class OrkestMod extends View {
    }
  
    renderQuotaCell(label, percent, reset, resetAt, acc, t) {
@@ -2480,7 +2517,7 @@ index 782baa7..b6dca31 100644
 -    const detail = [label, text, cell.status !== text && cell.status, cell.reset]
 +    const isLow = value != null && value <= 20;
 +    const isMid = value != null && value > 20 && value <= 50;
-+    const barColor = isLow ? t.blocked : isMid ? p.lcdPeak : t.working;
++    const barColor = isLow ? t.blocked : isMid ? p.lcdPeak : p.lcdPhosphor;
 +    const valueColor = isLow ? t.blocked : isMid ? p.lcdPeak : t.foreground;
 +    const missing = cell.status === "No data" ? "N/A" : "…";
 +    const text = value == null ? missing : `${value}%`;
@@ -2519,8 +2556,6 @@ index 782baa7..b6dca31 100644
        .child(
 -        div().flex_none().text_size(TYPE.meta).font_medium().text_color(t.muted).child(caption),
 -      )
--      .child(
--        div()
 +        this.etched(
 +          div()
 +            .flex_none()
@@ -2533,8 +2568,8 @@ index 782baa7..b6dca31 100644
 +        ),
 +      )
 +      // Col 2: Clean recessed horizontal VU bar — starts dead-aligned under the account title.
-+      .child(
-+        div()
+       .child(
+         div()
            .flex_1()
 -          .min_w(0)
 -          .h(9)
@@ -2615,7 +2650,7 @@ index 782baa7..b6dca31 100644
 +        ? p.lcdPeak
 +        : isIdleFull
 +          ? p.lcdPhosphorDim
-+          : t.working;
++          : p.lcdPhosphor;
 +    const valueColor = isLow
 +      ? t.blocked
 +      : isMid
@@ -2680,10 +2715,9 @@ index 782baa7..b6dca31 100644
 +            .text_color(value == null ? t.dim : valueColor)
 +            .child(text),
 +        ),
-       );
-   }
- 
--  renderQuotaPool(acc, t) {
++      );
++  }
++
 +  // Single-line primary 7d weekly fuel bar with even-pace tick, % and reset countdown on one baseline.
 +  renderWeeklyGauge(acc, t) {
 +    const p = ampPalette(t);
@@ -2692,7 +2726,7 @@ index 782baa7..b6dca31 100644
 +    const value = cell.value;
 +    const isLow = value != null && value <= 20;
 +    const isMid = value != null && value > 20 && value <= 50;
-+    const barColor = isLow ? t.blocked : isMid ? p.lcdPeak : t.working;
++    const barColor = isLow ? t.blocked : isMid ? p.lcdPeak : p.lcdPhosphor;
 +    const valueColor = isLow ? t.blocked : isMid ? p.lcdPeak : t.foreground;
 +    const missing = cell.status === "No data" ? "N/A" : "…";
 +    const text = value == null ? missing : `${value}%`;
@@ -2789,9 +2823,10 @@ index 782baa7..b6dca31 100644
 +            .text_color(cell.countdown ? t.dim : p.ledOff)
 +            .child(countdown),
 +        ),
-+      );
-+  }
-+
+       );
+   }
+ 
+-  renderQuotaPool(acc, t) {
 +  groupQuotaByProvider(windows) {
 +    const groups = [];
 +    const byKey = new Map();
@@ -3062,7 +3097,7 @@ index 782baa7..b6dca31 100644
    walletReading(id) {
      const local = parseJsonSafe(localStorage.getItem(`orkest.balance.${id}`));
      const reading = latestBalance(local, this.externalBalances.get(id));
-@@ -2905,124 +4396,147 @@ export default class OrkestMod extends View {
+@@ -2905,124 +4414,147 @@ export default class OrkestMod extends View {
    }
  
    renderApiWallet(wallet, t) {
@@ -3304,7 +3339,7 @@ index 782baa7..b6dca31 100644
      const mono = this.monoFontFamily();
      const balances = this.quotaAccounts.filter((acc) => acc.isCredits);
      const credits = balances.filter((acc) => !acc.isApiWallet);
-@@ -3031,24 +4545,37 @@ export default class OrkestMod extends View {
+@@ -3031,24 +4563,37 @@ export default class OrkestMod extends View {
        this.renderAmount(
          acc,
          acc.creditsText,
@@ -3351,12 +3386,12 @@ index 782baa7..b6dca31 100644
      const isWide = this.deckWidth >= 640;
      const column = () =>
        v_flex()
-@@ -3064,13 +4591,19 @@ export default class OrkestMod extends View {
+@@ -3064,13 +4609,19 @@ export default class OrkestMod extends View {
          ),
        );
      const spending = column()
 -      .child(heading("API spending"))
-+      .child(heading("API spending", usage.length || null, t.working))
++      .child(heading("API spending", usage.length || null, p.lcdPhosphor))
        .when(Boolean(this.spendingFailed), (el) =>
          el.child(
            div()
@@ -3375,7 +3410,7 @@ index 782baa7..b6dca31 100644
              .text_color(t.blocked)
              .child(
                this.spendingUpdatedAt || (this.apiSpending || []).length > 0
-@@ -3080,11 +4613,13 @@ export default class OrkestMod extends View {
+@@ -3080,11 +4631,13 @@ export default class OrkestMod extends View {
          ),
        )
        .when(usage.length === 0, (el) =>
@@ -3391,7 +3426,7 @@ index 782baa7..b6dca31 100644
              [
                acc.source,
                formatRelativeAge(acc.fetchedAt),
-@@ -3096,40 +4631,115 @@ export default class OrkestMod extends View {
+@@ -3096,40 +4649,115 @@ export default class OrkestMod extends View {
            ]),
          ),
        );
@@ -3478,7 +3513,7 @@ index 782baa7..b6dca31 100644
 +              .when(this.isFetchingQuota || this.isFetchingSpending, (el) =>
 +                el.child(
 +                  this.etched(
-+                    div().text_size(10).font_semibold().text_color(t.working).child("UPDATING…"),
++                    div().text_size(10).font_semibold().text_color(p.lcdPhosphor).child("UPDATING…"),
 +                  ),
 +                ),
 +              )
@@ -3522,7 +3557,7 @@ index 782baa7..b6dca31 100644
              .text_color(t.blocked)
              .child(
                this.quotaUpdatedAt || this.showingCache
-@@ -3138,27 +4748,510 @@ export default class OrkestMod extends View {
+@@ -3138,27 +4766,511 @@ export default class OrkestMod extends View {
              ),
          ),
        )
@@ -3575,7 +3610,7 @@ index 782baa7..b6dca31 100644
 +    const refreshing = this.isFetchingQuota || this.isFetchingSpending;
 +    const statusLedColor =
 +      refreshing && livePools.length === 0
-+        ? t.working
++        ? p.lcdPhosphor
 +        : this.quotaFailed && livePools.length === 0
 +          ? t.blocked
 +          : livePools.length > 0
@@ -3620,7 +3655,7 @@ index 782baa7..b6dca31 100644
 +          ? p.lcdPeak
 +          : fiveIdleFull
 +            ? p.lcdPhosphorDim
-+            : t.working;
++            : p.lcdPhosphor;
 +      const fiveLit =
 +        fiveVal == null ? 0 : Math.max(fiveVal > 0 ? 1 : 0, Math.round((Math.min(100, fiveVal) / 100) * 5));
 +      const provKey = String(acc.provider || "").toLowerCase();
@@ -3833,6 +3868,7 @@ index 782baa7..b6dca31 100644
 +      .hover((s) => s.border_color(p.vfdCellHoverBorder))
 +      .on_change((next, toggleCx) => this.toggleUsageDock(next, toggleCx))
 +      .child(ampVfdGlassBg(p, { cell: true }))
++      .child(ampExtrudedBevel(p, { isPressed: isExpanded }))
 +      .child(
 +        v_flex()
 +          .size_full()
@@ -4050,7 +4086,7 @@ index 782baa7..b6dca31 100644
    }
  
    renderQuotaLabel(acc, t) {
-@@ -3167,97 +5260,137 @@ export default class OrkestMod extends View {
+@@ -3167,97 +5279,137 @@ export default class OrkestMod extends View {
        .min_w(0)
        .gap(7)
        .items_center()
@@ -4251,7 +4287,7 @@ index 782baa7..b6dca31 100644
        );
    }
  
-@@ -3273,6 +5406,13 @@ export default class OrkestMod extends View {
+@@ -3273,6 +5425,13 @@ export default class OrkestMod extends View {
        this.peekTerminal = "";
      }
      const t = theme();
@@ -4265,7 +4301,7 @@ index 782baa7..b6dca31 100644
      const inbox = this.inbox();
      this.followFocus(inbox);
      const counts = summarizeCounts(inbox.rows);
-@@ -3285,6 +5425,7 @@ export default class OrkestMod extends View {
+@@ -3285,6 +5444,7 @@ export default class OrkestMod extends View {
          .min_h(0)
          .overflow_hidden()
          .bg(this.isBare ? t.chrome : t.surface)
@@ -4273,7 +4309,7 @@ index 782baa7..b6dca31 100644
          .text_color(t.foreground)
          .text_size(TYPE.body)
          .track_focus(this.focusHandle)
-@@ -3358,24 +5499,27 @@ export default class OrkestMod extends View {
+@@ -3358,24 +5518,27 @@ export default class OrkestMod extends View {
                sizeCx.notify();
              })
              .child(v_flex().flex_1().min_h(0).overflow_hidden().child(this.renderInbox(t, inbox)))
@@ -4316,10 +4352,10 @@ index 782baa7..b6dca31 100644
    }
  }
 diff --git a/amp-pane/main.js b/amp-pane/main.js
-index ef935c8..c4024c0 100644
+index ef935c8..2b76d93 100644
 --- a/amp-pane/main.js
 +++ b/amp-pane/main.js
-@@ -1,12 +1,332 @@
+@@ -1,12 +1,469 @@
 -// Low-key graphical GPUI Agent Bar (`orkest-pane`) for Herdr Desktop (`layouts/orkest.json`).
 -// Two rows keep the current task visible as pane width changes.
 +// Winamp-inspired GPUI Agent Bar (`amp-pane`) for Herdr Desktop (`layouts/orkest-amp.json`).
@@ -4353,10 +4389,11 @@ index ef935c8..c4024c0 100644
 +function ampThemeKey(t, cfg) {
 +  const raw = cfg?.font_family || cfg?.font;
 +  const mono = typeof raw === "string" && raw.trim() ? raw.trim() : "JetBrains Mono";
++  const phosphor = typeof shared("amp.phosphor") === "string" ? shared("amp.phosphor") : "default";
 +  return [
 +    t?.chrome, t?.surface, t?.canvas, t?.raised, t?.border,
 +    t?.input, t?.working, t?.accent, t?.done, t?.blocked,
-+    t?.muted, t?.foreground, t?.selected, mono,
++    t?.muted, t?.foreground, t?.selected, mono, phosphor,
 +  ].join("|");
 +}
 +
@@ -4364,7 +4401,7 @@ index ef935c8..c4024c0 100644
 +  const live = shared("amp.theme");
 +  const raw = cfg?.font_family || cfg?.font;
 +  const fallback = typeof raw === "string" && raw.trim() ? raw.trim() : "JetBrains Mono";
-+  return live?.mono && live.themeKey?.endsWith(`|${fallback}`) ? live.mono : fallback;
++  return live?.mono && live.themeKey?.includes(`|${fallback}|`) ? live.mono : fallback;
 +}
 +
 +function ampPalette(t) {
@@ -4416,6 +4453,17 @@ index ef935c8..c4024c0 100644
 +  .line_to("0%", "100%")
 +  .close()
 +  .build();
++
++// Classic Winamp geometric play triangle
++const PLAY_TRI = PathBuilder.fill()
++  .move_to("15%", "12%")
++  .line_to("92%", "50%")
++  .line_to("15%", "88%")
++  .close()
++  .build();
++
++const PHOSPHOR_PRESETS = ["default", "amber", "cyan", "ice"];
++const PHOSPHOR_LABELS = { default: "GRN", amber: "GOLD", cyan: "CYAN", ice: "ICE" };
 +
 +const EQ_BANDS = 7;
 +const EQ_MAX_H = 14;
@@ -4538,23 +4586,46 @@ index ef935c8..c4024c0 100644
 +  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 +}
 +
-+function dotGlyph(ch, litColor, ghostColor, litOpacity) {
++function dotHash(charIdx, rowIdx, colIdx, seed = 0) {
++  const n = (charIdx * 37 + rowIdx * 17 + colIdx * 13 + seed * 29 + 7) % 97;
++  return (n * 53 % 97) / 97;
++}
++
++function dotGlyph(ch, litColor, ghostColor, litOpacity, charIdx = 0, morph = null) {
 +  const rows = DOT_FONT[ch] ?? DOT_FONT["-"];
 +  return v_flex()
 +    .flex_none()
 +    .gap(0.65)
 +    .children(
-+      rows.map((row) =>
++      rows.map((row, rIdx) =>
 +        h_flex()
 +          .gap(0.45)
 +          .children(
-+            Array.from(row, (bit) =>
-+              div()
-+                .size(1.15)
-+                .rounded_full()
-+                .bg(bit === "1" ? litColor : ghostColor)
-+                .opacity(bit === "1" ? litOpacity : 0.16),
-+            ),
++            Array.from(row, (bit, cIdx) => {
++              let color = bit === "1" ? litColor : ghostColor;
++              let opacity = bit === "1" ? litOpacity : 0.16;
++              if (morph && bit === "1") {
++                const h = dotHash(charIdx, rIdx, cIdx, morph.seed) * 0.76 + (rIdx / 7) * 0.24;
++                if (morph.dir === "in") {
++                  if (morph.progress < h) {
++                    color = ghostColor;
++                    opacity = 0.16;
++                  } else if (morph.progress < h + 0.18) {
++                    color = morph.sparkColor;
++                    opacity = litOpacity;
++                  }
++                } else if (morph.dir === "out") {
++                  if (morph.progress >= h + 0.16) {
++                    color = ghostColor;
++                    opacity = 0.16;
++                  } else if (morph.progress >= h) {
++                    color = morph.emberColor;
++                    opacity = litOpacity * 0.42;
++                  }
++                }
++              }
++              return div().size(1.15).rounded_full().bg(color).opacity(opacity);
++            }),
 +          ),
 +      ),
 +    );
@@ -4565,17 +4636,119 @@ index ef935c8..c4024c0 100644
 +  return typeof mode === "string" && VIS_MODES.includes(mode) ? mode : "spectrum";
 +}
 +
++// Classic Winamp geometric transport indicator inside the VFD glass.
++function lcdTransport(paneId, status, focused, p, t) {
++  if (status === "working") {
++    return div()
++      .relative()
++      .w(7)
++      .h(9)
++      .flex_none()
++      .tooltip("Working")
++      .child(
++        globalThis.window
++          .paint_path(PLAY_TRI, Background.solid(focused ? p.lcdPhosphor : p.lcdPhosphorDim))
++          .absolute()
++          .top(0)
++          .left(0)
++          .size_full(),
++      );
++  }
++  if (status === "blocked") {
++    return v_flex()
++      .id(`amp-tr-blk-${paneId}`)
++      .w(7)
++      .h(10)
++      .flex_none()
++      .items_center()
++      .justify_center()
++      .gap(1.5)
++      .tooltip("Blocked · needs attention")
++      .loop("opacity", { from: 0.35, to: 1, period: 850, easing: "ease-in-out" })
++      .child(div().w(2).h(5).rounded(0.5).bg(t.blocked))
++      .child(div().w(2).h(2).rounded_full().bg(t.blocked));
++  }
++  if (status === "done") {
++    return h_flex()
++      .w(7)
++      .h(9)
++      .flex_none()
++      .items_center()
++      .justify_center()
++      .tooltip("Done")
++      .child(div().size(5.5).rounded(0.5).bg(focused ? p.lcdDone : p.lcdPhosphorDim));
++  }
++  // Idle: twin recessed pause bars (classic pause glyph)
++  return h_flex()
++    .w(7)
++    .h(9)
++    .flex_none()
++    .items_center()
++    .justify_center()
++    .gap(1.5)
++    .tooltip("Idle")
++    .child(div().w(1.5).h(6).rounded(0.5).bg(p.lcdOff).opacity(focused ? 0.8 : 0.55))
++    .child(div().w(1.5).h(6).rounded(0.5).bg(p.lcdOff).opacity(focused ? 0.8 : 0.55));
++}
++
++function tickerSlice(text, offset, capacity) {
++  if (!text || text.length <= capacity || offset <= 0) return text;
++  const loop = `${text}   ···   `;
++  const idx = offset % loop.length;
++  return (loop.slice(idx) + loop.slice(0, idx)).slice(0, Math.max(capacity + 6, text.length));
++}
++
 +// Fixed-width 4x7 / 5x7 slender radio VFD dot-matrix clock (zero horizontal shift).
-+// Briefly displays a centered dot-matrix VFD mode readout (SPEC/WAVE/VU/TAPE/OFF)
-+// when switching visualizer modes, just like a single-tube hi-fi deck display.
-+function lcdClock(text, status, focused, p, t, flashLabel) {
-+  let litColor = focused ? p.lcdUnitFocus : p.lcdUnitIdle;
-+  if (flashLabel) litColor = p.lcdPeak;
-+  else if (status === "working") litColor = focused ? p.lcdPhosphor : p.lcdPhosphorDim;
-+  else if (status === "blocked") litColor = t.blocked;
-+  else if (status === "done") litColor = focused ? p.lcdDone : p.lcdPhosphorDim;
++// Materializes and disintegrates pixel-by-pixel when switching visualizer/phosphor modes.
++function lcdClock(text, status, focused, p, t, flashLabel, flashFrame = 0, flashSeed = 0) {
++  let clockColor = focused ? p.lcdUnitFocus : p.lcdUnitIdle;
++  if (status === "working") clockColor = focused ? p.lcdPhosphor : p.lcdPhosphorDim;
++  else if (status === "blocked") clockColor = t.blocked;
++  else if (status === "done") clockColor = focused ? p.lcdDone : p.lcdPhosphorDim;
 +  const litOpacity = focused ? 1 : 0.92;
-+  const display = flashLabel ? flashLabel.toUpperCase() : text;
++
++  let display = text;
++  let litColor = clockColor;
++  let morph = null;
++
++  if (flashLabel) {
++    if (flashFrame <= 3) {
++      display = flashLabel.toUpperCase();
++      litColor = p.lcdPeak;
++      morph = {
++        dir: "in",
++        progress: flashFrame / 3,
++        sparkColor: p.lcdInkFocus,
++        emberColor: p.lcdMid,
++        seed: flashSeed,
++      };
++    } else if (flashFrame <= 15) {
++      display = flashLabel.toUpperCase();
++      litColor = p.lcdPeak;
++    } else if (flashFrame <= 23) {
++      display = flashLabel.toUpperCase();
++      litColor = p.lcdPeak;
++      morph = {
++        dir: "out",
++        progress: (flashFrame - 15) / 8,
++        sparkColor: p.lcdInkFocus,
++        emberColor: p.lcdMid,
++        seed: flashSeed,
++      };
++    } else {
++      // Final frames: clock digits scatter-ignite back in right after word disintegrates
++      display = text;
++      litColor = clockColor;
++      morph = {
++        dir: "in",
++        progress: (flashFrame - 23) / 3,
++        sparkColor: p.lcdPhosphor,
++        emberColor: p.lcdPhosphorDim,
++        seed: flashSeed + 1,
++      };
++    }
++  }
++
 +  const chars = Array.from(display);
 +
 +  return h_flex()
@@ -4586,7 +4759,7 @@ index ef935c8..c4024c0 100644
 +    .justify_center()
 +    .gap(2)
 +    .tooltip(`Elapsed: ${text}`)
-+    .children(chars.map((ch) => dotGlyph(ch, litColor, p.lcdOff, litOpacity)));
++    .children(chars.map((ch, idx) => dotGlyph(ch, litColor, p.lcdOff, litOpacity, idx, morph)));
 +}
 +
 +function setLayoutPaneHeight(height) {
@@ -4657,7 +4830,7 @@ index ef935c8..c4024c0 100644
  export function taskLinks(task, goal) {
    const links = [];
    for (const match of [task, goal]
-@@ -23,17 +343,15 @@ export function taskLinks(task, goal) {
+@@ -23,17 +480,15 @@ export function taskLinks(task, goal) {
    return links;
  }
  
@@ -4677,7 +4850,7 @@ index ef935c8..c4024c0 100644
  export function terminalUsage(
    telemetry,
    address,
-@@ -87,8 +405,6 @@ export function terminalUsage(
+@@ -87,8 +542,6 @@ export function terminalUsage(
    return paneUsage(telemetry.fuelStrip, harness, model, now);
  }
  
@@ -4686,7 +4859,7 @@ index ef935c8..c4024c0 100644
  export function paneUsage(rows, harness, model, now = Date.now()) {
    if (!Array.isArray(rows)) return null;
    const key = harness.toLowerCase();
-@@ -138,6 +454,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
+@@ -138,6 +591,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
    };
  }
  
@@ -4715,7 +4888,7 @@ index ef935c8..c4024c0 100644
  const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
  
  const EFFORT_LEVELS = Object.freeze({
-@@ -293,7 +631,7 @@ function channels(background) {
+@@ -293,7 +768,7 @@ function channels(background) {
  function programInk(baseTheme, background) {
    const rgb = channels(background);
    const ink = contrastInk(rgb);
@@ -4724,7 +4897,7 @@ index ef935c8..c4024c0 100644
      "#" +
      rgb
        .map((channel) =>
-@@ -302,13 +640,13 @@ function programInk(baseTheme, background) {
+@@ -302,13 +777,13 @@ function programInk(baseTheme, background) {
            .padStart(2, "0"),
        )
        .join("");
@@ -4741,7 +4914,7 @@ index ef935c8..c4024c0 100644
      accent: foreground,
      working: foreground,
      blocked: foreground,
-@@ -316,24 +654,655 @@ function programInk(baseTheme, background) {
+@@ -316,24 +791,820 @@ function programInk(baseTheme, background) {
    };
  }
  
@@ -5024,7 +5197,63 @@ index ef935c8..c4024c0 100644
 +    );
 +}
 +
-+function lcdVisualizer(paneId, mode, status, focused, levels, peaks, history, tick, p, t, onCycle) {
++// Phosphor particle disintegration / re-materialization field when switching visualizer modes.
++function renderDissolveParticles(phase, seed, focused, p) {
++  const cols = 10;
++  const rows = 4;
++  // phase 1..3 = disintegrating scatter (dense -> sparse); phase 4..6 = lingering re-materialize sparks
++  const density = [0, 0.72, 0.48, 0.24, 0.34, 0.16, 0.06][phase] ?? 0;
++  return v_flex()
++    .absolute()
++    .top(0)
++    .left(0)
++    .w(VIS_W)
++    .h(EQ_MAX_H)
++    .justify_center()
++    .items_center()
++    .gap(1.5)
++    .children(
++      Array.from({ length: rows }, (_, rIdx) =>
++        h_flex()
++          .gap(1)
++          .children(
++            Array.from({ length: cols }, (_, cIdx) => {
++              const h = dotHash(phase, rIdx, cIdx, seed);
++              const isSpark = h < density;
++              const isHot = h < density * 0.35;
++              const isEmber = h >= density * 0.72;
++              const color = !isSpark
++                ? "#00000000"
++                : isHot
++                  ? p.lcdPeak
++                  : isEmber
++                    ? p.lcdPhosphorDim
++                    : p.lcdPhosphor;
++              const op = !isSpark
++                ? 0
++                : (focused ? 1 : 0.72) * (phase <= 3 ? (isEmber ? 0.45 : 0.92) : 0.75);
++              return div().w(2).h(2).rounded(0.5).bg(color).opacity(op);
++            }),
++          ),
++      ),
++    );
++}
++
++function lcdVisualizer(
++  paneId,
++  mode,
++  status,
++  focused,
++  levels,
++  peaks,
++  history,
++  tick,
++  p,
++  t,
++  onCycle,
++  morphFrame = 0,
++  morphSeed = 0,
++) {
 +  const nextMode = VIS_MODES[(VIS_MODES.indexOf(mode) + 1) % VIS_MODES.length];
 +  const tip = `Visualizer: ${VIS_TITLES[mode] ?? mode} · click for ${VIS_TITLES[nextMode]}`;
 +  let inner;
@@ -5034,8 +5263,14 @@ index ef935c8..c4024c0 100644
 +  else if (mode === "off") inner = renderOffVis(status, focused, p, t);
 +  else inner = renderSpectrumVis(paneId, status, focused, levels, peaks, p, t);
 +
++  const isDissolvingOut = morphFrame >= 1 && morphFrame <= 3;
++  const isMaterializingIn = morphFrame >= 4 && morphFrame <= 6;
++  const modeOpacity = isDissolvingOut ? 0.14 : isMaterializingIn ? 0.45 + (morphFrame - 3) * 0.18 : 1;
++
 +  return h_flex()
 +    .id(`amp-eq-trigger-${paneId}`)
++    .relative()
++    .overflow_hidden()
 +    .w(VIS_W)
 +    .h(EQ_MAX_H)
 +    .items_center()
@@ -5050,18 +5285,30 @@ index ef935c8..c4024c0 100644
 +      cx.stop_propagation();
 +      onCycle(cx);
 +    })
-+    .child(inner);
++    .child(div().size_full().opacity(modeOpacity).child(inner))
++    .when(morphFrame >= 1 && morphFrame <= 6, (el) =>
++      el.child(renderDissolveParticles(morphFrame, morphSeed, focused, p)),
++    );
 +}
 +
 +export default class AmpPane extends View {
 +  init(_props, cx) {
      this.isHovered = false;
++    this.isTickerHovered = false;
      this.isCopied = false;
      this.barWidth = 720;
 +    this.barHeight = FULL_HEIGHT;
      this.copyTimer = null;
 +    this.flashTimer = null;
 +    this.flashLabel = "";
++    this.flashFrame = 0;
++    this.flashSeed = 0;
++    this.visMorphTimer = null;
++    this.visMorphFrame = 0;
++    this.visMorphSeed = 0;
++    this.tickerOffset = 0;
++    this.tickerTask = "";
++    this.tickerPhase = 0;
 +    this.isDisposed = false;
 +    this.sampler = null;
 +    this.lastTerm = null;
@@ -5093,18 +5340,66 @@ index ef935c8..c4024c0 100644
      this.copyTimer = null;
 +    this.flashTimer?.cancel?.();
 +    this.flashTimer = null;
++    this.visMorphTimer?.cancel?.();
++    this.visMorphTimer = null;
 +    this.stopSampler();
 +    if (this.publishedStreaming) {
 +      this.publishStreaming(false);
 +    }
 +  }
 +
-+  flashVfdLabel(label, cx, ms = 950) {
++  flashVfdLabel(label, cx, ms = 1040) {
 +    this.flashLabel = label;
++    this.flashSeed = (this.flashSeed + 1) % 31;
 +    this.flashTimer?.cancel?.();
-+    this.flashTimer = cx.timer.after(ms, (timerCx) => {
-+      if (this.isDisposed) return;
-+      this.flashLabel = "";
++    if (settings().reduce_motion === true) {
++      this.flashFrame = 8;
++      this.flashTimer = cx.timer.after(ms, (timerCx) => {
++        if (this.isDisposed) return;
++        this.flashLabel = "";
++        this.flashFrame = 0;
++        timerCx.notify();
++      });
++      return;
++    }
++    this.flashFrame = 0;
++    this.flashTimer = cx.timer.every(40, (timerCx) => {
++      if (this.isDisposed) {
++        this.flashTimer?.cancel?.();
++        this.flashTimer = null;
++        return;
++      }
++      this.flashFrame += 1;
++      if (this.flashFrame > 26) {
++        this.flashTimer?.cancel?.();
++        this.flashTimer = null;
++        this.flashLabel = "";
++        this.flashFrame = 0;
++      }
++      timerCx.notify();
++    });
++  }
++
++  triggerVisDissolve(cx) {
++    this.visMorphTimer?.cancel?.();
++    if (settings().reduce_motion === true) {
++      this.visMorphFrame = 0;
++      return;
++    }
++    this.visMorphSeed = (this.visMorphSeed + 1) % 31;
++    this.visMorphFrame = 1;
++    this.visMorphTimer = cx.timer.every(40, (timerCx) => {
++      if (this.isDisposed) {
++        this.visMorphTimer?.cancel?.();
++        this.visMorphTimer = null;
++        return;
++      }
++      this.visMorphFrame += 1;
++      if (this.visMorphFrame > 6) {
++        this.visMorphTimer?.cancel?.();
++        this.visMorphTimer = null;
++        this.visMorphFrame = 0;
++      }
 +      timerCx.notify();
 +    });
 +  }
@@ -5114,7 +5409,8 @@ index ef935c8..c4024c0 100644
 +    if (dedupe) {
 +      const last = Number(shared("amp.visAt")) || 0;
 +      if (now - last < 200) {
-+        this.flashVfdLabel(VIS_LABELS[getVisMode()] ?? "", cx, 950);
++        this.flashVfdLabel(VIS_LABELS[getVisMode()] ?? "", cx);
++        this.triggerVisDissolve(cx);
 +        if (getVisMode() !== "off") this.triggerVisBurst(cx, 1650);
 +        else cx.notify();
 +        return;
@@ -5124,7 +5420,8 @@ index ef935c8..c4024c0 100644
 +    const cur = getVisMode();
 +    const next = VIS_MODES[(VIS_MODES.indexOf(cur) + 1) % VIS_MODES.length];
 +    setShared("amp.visMode", next);
-+    this.flashVfdLabel(VIS_LABELS[next] ?? next.toUpperCase(), cx, 950);
++    this.flashVfdLabel(VIS_LABELS[next] ?? next.toUpperCase(), cx);
++    this.triggerVisDissolve(cx);
 +    if (next !== "off") {
 +      this.triggerVisBurst(cx, 1650);
 +    } else {
@@ -5132,6 +5429,27 @@ index ef935c8..c4024c0 100644
 +      this.lastMeterKey = "";
 +      cx.notify();
 +    }
++  }
++
++  cyclePhosphor(cx, dedupe = false) {
++    const now = Date.now();
++    if (dedupe) {
++      const last = Number(shared("amp.phosphorAt")) || 0;
++      if (now - last < 200) {
++        const cur = typeof shared("amp.phosphor") === "string" ? shared("amp.phosphor") : "default";
++        this.flashVfdLabel(PHOSPHOR_LABELS[cur] ?? "GRN", cx);
++        this.triggerVisDissolve(cx);
++        cx.notify();
++        return;
++      }
++    }
++    setShared("amp.phosphorAt", now);
++    const cur = typeof shared("amp.phosphor") === "string" ? shared("amp.phosphor") : "default";
++    const next = PHOSPHOR_PRESETS[(PHOSPHOR_PRESETS.indexOf(cur) + 1) % PHOSPHOR_PRESETS.length];
++    setShared("amp.phosphor", next);
++    this.flashVfdLabel(PHOSPHOR_LABELS[next] ?? "GRN", cx);
++    this.triggerVisDissolve(cx);
++    this.triggerVisBurst(cx, 1200);
 +  }
 +
 +  startCommandLoop(cx) {
@@ -5144,6 +5462,8 @@ index ef935c8..c4024c0 100644
 +          asyncCx.notify();
 +        } else if (command === "vis") {
 +          this.cycleVisualizer(asyncCx, true);
++        } else if (command === "phosphor") {
++          this.cyclePhosphor(asyncCx, true);
 +        }
 +      }
 +    });
@@ -5341,6 +5661,22 @@ index ef935c8..c4024c0 100644
 +    this.clockText = formatClock(quantMs);
 +
 +    const visMode = getVisMode();
++    // Subtle Winamp songticker step on focused overflowing tasks (pauses on hover, respects reduce_motion)
++    const shouldTick =
++      Boolean(paneInfo.focused) &&
++      !this.isTickerHovered &&
++      settings().reduce_motion !== true &&
++      this.tickerOverflow === true;
++    if (shouldTick) {
++      this.tickerPhase += 1;
++      if (this.tickerPhase >= 14 && this.tickerPhase % 2 === 0) {
++        this.tickerOffset += 1;
++      }
++    } else if (!paneInfo.focused) {
++      this.tickerOffset = 0;
++      this.tickerPhase = 0;
++    }
++
 +    const waveTickKey = visMode === "wave" && maxEnergy > 0.04 ? `|w${this.tick}` : "";
 +    const historyKey = visMode === "spark" ? `|h${this.history.map((v) => Math.round(v * 10)).join(",")}` : "";
 +    const meterKey =
@@ -5351,6 +5687,8 @@ index ef935c8..c4024c0 100644
 +      this.peaks.map((v) => Math.round(v * (EQ_MAX_H - 2))).join(",") +
 +      "|" +
 +      this.clockText +
++      "|" +
++      this.tickerOffset +
 +      waveTickKey +
 +      historyKey;
 +    if (meterKey !== this.lastMeterKey) {
@@ -5400,7 +5738,7 @@ index ef935c8..c4024c0 100644
        .text_color(t.dim)
        .tooltip(label)
        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-@@ -342,103 +1311,157 @@ export default class OrkestPane extends View {
+@@ -342,103 +1613,158 @@ export default class OrkestPane extends View {
          cx.stop_propagation();
          run(command, args);
        })
@@ -5432,12 +5770,13 @@ index ef935c8..c4024c0 100644
 -      .rounded(5)
 -      .bg(t.background)
 +      .h(18)
-+      .px(5)
++      .pl(8)
++      .pr(4)
 +      .gap(6)
-+      .rounded(2)
-+      .bg(p.lcdSlotBg)
-+      .border_1()
++      .rounded(1.5)
++      .border_l_1()
 +      .border_color(reading?.warning ? p.lcdWarningBorder : p.lcdDivider)
++      .when(Boolean(reading?.warning), (el) => el.bg(`${t.blocked}16`))
        .cursor_pointer()
 -      .text_size(PRIMARY)
 -      .font_medium()
@@ -5446,7 +5785,7 @@ index ef935c8..c4024c0 100644
        .tooltip([reading?.hint, "Open Usage"].filter(Boolean).join("\n"))
 -      .hover((style) => style.bg(t.hover).text_color(t.foreground))
 -      .focus((style) => style.border_2().border_color(t.accent))
-+      .hover((style) => style.bg(p.lcdSlotHover).border_color(p.lcdSlotBorder))
++      .hover((style) => style.bg(p.lcdSlotHover))
 +      .focus((style) => style.border_1().border_color(p.lcdPeak))
        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
 -      .on_click((_e, cx) => {
@@ -5611,7 +5950,7 @@ index ef935c8..c4024c0 100644
      );
    }
  
-@@ -447,7 +1470,7 @@ export default class OrkestPane extends View {
+@@ -447,7 +1773,7 @@ export default class OrkestPane extends View {
        h_flex()
          .flex_none()
          .items_center()
@@ -5620,7 +5959,7 @@ index ef935c8..c4024c0 100644
          .child(
            this.renderActionButton(t, `ph-r-${paneId}`, "split-right", "Split right", "pane.split", {
              direction: "right",
-@@ -478,7 +1501,7 @@ export default class OrkestPane extends View {
+@@ -478,7 +1804,7 @@ export default class OrkestPane extends View {
      );
    }
  
@@ -5629,7 +5968,7 @@ index ef935c8..c4024c0 100644
      const fallbackTitle =
        paneInfo.title && paneInfo.title !== paneInfo.terminal && !/^t\d+$/u.test(paneInfo.title)
          ? paneInfo.title
-@@ -494,14 +1517,35 @@ export default class OrkestPane extends View {
+@@ -494,14 +1820,35 @@ export default class OrkestPane extends View {
        ? `${formatFolder(paneInfo.cwd)} · ${paneInfo.branch}`
        : formatFolder(paneInfo.cwd);
  
@@ -5668,7 +6007,7 @@ index ef935c8..c4024c0 100644
        .on_hover((isHovered, cx) => {
          this.isHovered = isHovered;
          cx.notify();
-@@ -529,7 +1573,10 @@ export default class OrkestPane extends View {
+@@ -529,7 +1876,10 @@ export default class OrkestPane extends View {
        .when(this.isHovered, (el) => this.appendHoverControls(el, paneId, paneInfo, t));
    }
  
@@ -5680,7 +6019,7 @@ index ef935c8..c4024c0 100644
      const paneId = props()?.pane;
      const allPanes = panes();
      const source = allPanes.find((item) => item.pane === paneId);
-@@ -541,6 +1588,7 @@ export default class OrkestPane extends View {
+@@ -541,6 +1891,7 @@ export default class OrkestPane extends View {
      const base = theme();
      const background = paneInfo.program_background;
      const t = base;
@@ -5688,7 +6027,7 @@ index ef935c8..c4024c0 100644
  
      const labels = liveTerm?.labels && typeof liveTerm.labels === "object" ? liveTerm.labels : {};
  
-@@ -556,6 +1604,7 @@ export default class OrkestPane extends View {
+@@ -556,6 +1907,7 @@ export default class OrkestPane extends View {
          paneInfo,
          allPanes,
          background ? programInk(base, background) : base,
@@ -5696,7 +6035,7 @@ index ef935c8..c4024c0 100644
          background,
        );
      }
-@@ -611,14 +1660,13 @@ export default class OrkestPane extends View {
+@@ -611,14 +1963,13 @@ export default class OrkestPane extends View {
      const task = rawTask || cleanPaneTitle || goal || repo;
      const width = this.barWidth / (Number(settings().zoom) || 1);
      const available =
@@ -5714,7 +6053,7 @@ index ef935c8..c4024c0 100644
      const details = [
        fullAgentName,
        state,
-@@ -631,6 +1679,7 @@ export default class OrkestPane extends View {
+@@ -631,6 +1982,7 @@ export default class OrkestPane extends View {
      ]
        .filter(Boolean)
        .join("\n");
@@ -5722,7 +6061,7 @@ index ef935c8..c4024c0 100644
      const harness = field("harness") || paneInfo.program?.key || sharedAgent?.harness || "";
      const reading = terminalUsage(
        telemetry,
-@@ -640,144 +1689,352 @@ export default class OrkestPane extends View {
+@@ -640,142 +1992,410 @@ export default class OrkestPane extends View {
        model,
        planner && executor,
      );
@@ -5765,6 +6104,32 @@ index ef935c8..c4024c0 100644
 +    const visMode = getVisMode();
 +    const showClock = width >= 250;
 +    const shaded = isShadedLayout() || this.barHeight <= SHADE_HEIGHT + 8;
++    const captionText = taskCaption(task, links);
++    if (captionText !== this.tickerTask) {
++      this.tickerTask = captionText;
++      this.tickerOffset = 0;
++      this.tickerPhase = 0;
++    }
++    const reservedLcdPx =
++      VIS_W +
++      (showClock ? 64 : 18) +
++      (isShowUsage ? 158 : 0) +
++      (showStage ? 84 : 0) +
++      (showGoal ? 120 : 0) +
++      links.length * 76 +
++      44;
++    const taskCharsCap = Math.max(12, Math.floor(Math.max(80, width - reservedLcdPx) / 6.7));
++    this.tickerOverflow = Boolean(captionText && captionText.length > taskCharsCap);
++    const displayTaskText =
++      paneInfo.focused &&
++      this.tickerOverflow &&
++      !this.isTickerHovered &&
++      settings().reduce_motion !== true
++        ? tickerSlice(captionText, this.tickerOffset, taskCharsCap)
++        : captionText;
++    const tickerTooltip = [goal && goal !== captionText ? goal : "", captionText]
++      .filter(Boolean)
++      .join("\n");
 +
 +    // WindowShade mode: razor-thin single-line recessed LCD strip (30px)
 +    if (shaded) {
@@ -5776,7 +6141,7 @@ index ef935c8..c4024c0 100644
 +        .px(width < 420 ? 6 : 8)
 +        .py(3)
 +        .items_center()
-+        .border_l_3()
++        .border_t_2()
 +        .border_color(paneInfo.focused ? t.accent : p.switchBorder)
 +        .child(
 +          globalThis.window
@@ -5825,7 +6190,6 @@ index ef935c8..c4024c0 100644
 +                .px(7)
 +                .items_center()
 +                .gap(7)
-+                .tooltip(details)
 +                .child(
 +                  lcdVisualizer(
 +                    paneId,
@@ -5839,11 +6203,26 @@ index ef935c8..c4024c0 100644
 +                    p,
 +                    t,
 +                    (c) => this.cycleVisualizer(c),
++                    this.visMorphFrame,
++                    this.visMorphSeed,
 +                  ),
 +                )
++                .child(lcdTransport(paneId, st, paneInfo.focused, p, t))
 +                .when(showClock, (el) =>
-+                  el.child(lcdClock(clockDisplay, st, paneInfo.focused, p, t, this.flashLabel)),
++                  el.child(
++                    lcdClock(
++                      clockDisplay,
++                      st,
++                      paneInfo.focused,
++                      p,
++                      t,
++                      this.flashLabel,
++                      this.flashFrame,
++                      this.flashSeed,
++                    ),
++                  ),
 +                )
++                .child(div().w(1).h(12).flex_none().bg(p.lcdDivider))
 +                .child(
 +                  etched(
 +                    div()
@@ -5857,15 +6236,36 @@ index ef935c8..c4024c0 100644
 +                  ),
 +                )
 +                .child(
-+                  etched(
-+                    div()
-+                      .min_w(0)
-+                      .flex_1()
-+                      .truncate()
-+                      .text_size(11)
-+                      .text_color(lcdInk)
-+                      .child(taskCaption(task, links)),
-+                  ),
++                  h_flex()
++                    .id(`amp-ticker-shade-${paneId}`)
++                    .min_w(0)
++                    .flex_1()
++                    .h(18)
++                    .px(3)
++                    .items_center()
++                    .rounded(1.5)
++                    .overflow_hidden()
++                    .tooltip(tickerTooltip || details)
++                    .hover((s) => s.bg(p.lcdSlotHover))
++                    .on_hover((isHov, hovCx) => {
++                      this.isTickerHovered = isHov;
++                      if (isHov) {
++                        this.tickerOffset = 0;
++                        this.tickerPhase = 0;
++                      }
++                      hovCx.notify();
++                    })
++                    .child(
++                      etched(
++                        div()
++                          .min_w(0)
++                          .flex_1()
++                          .truncate()
++                          .text_size(11)
++                          .text_color(lcdInk)
++                          .child(displayTaskText),
++                      ),
++                    ),
 +                )
 +                .when(isShowUsage, (line) =>
 +                  line.child(this.usageButton(paneId, reading, paneInfo.focused, monoFont, p, t)),
@@ -5895,11 +6295,12 @@ index ef935c8..c4024c0 100644
 -      .on_size_change(({ width }, cx) => {
 +      .font_family(monoFont)
 +      .px(width < 420 ? 7 : 9)
-+      .py(3)
++      .pt(2)
++      .pb(3)
 +      .justify_between()
 +      .gap(1.5)
-+      // Focus owns t.accent on the left bezel; status owns its dedicated semantic chip on the right.
-+      .border_l_3()
++      // Top amber focus accent mirrors active tab language without doubling Herdr's pane frame border.
++      .border_t_2()
 +      .border_color(paneInfo.focused ? t.accent : p.switchBorder)
 +      // Restrained anodized faceplate gradient so the bar never overpowers the conversation
 +      .child(
@@ -6035,8 +6436,13 @@ index ef935c8..c4024c0 100644
 -                      .text_size(PRIMARY)
 -                      .text_color(t.dim)
 -                      .child(model),
+-                  ),
+-                )
+-                .when(available >= 390 && Boolean(effort), (inner) =>
+-                  inner.child(
+-                    this.renderEffortBadge(identity.effortLevel, effort, headerBackground, t),
 +                      .h(19)
-+                      .px(2)
++                      .pr(2)
 +                      .gap(5)
 +                      .items_center()
 +                      .rounded(2)
@@ -6088,36 +6494,12 @@ index ef935c8..c4024c0 100644
 +                      ),
 +                    ),
                    ),
--                )
--                .when(available >= 390 && Boolean(effort), (inner) =>
--                  inner.child(
--                    this.renderEffortBadge(identity.effortLevel, effort, headerBackground, t),
--                  ),
--                ),
--            ),
--          )
--          .child(div().flex_1())
--          .when(available >= 530 && Boolean(repo) && task !== repo, (el) =>
--            el.child(
--              h_flex()
--                .min_w(0)
--                .items_center()
--                .gap(4)
--                .text_color(t.dim)
--                .tooltip(paneInfo.cwd)
--                .child(svg("mods/workspace-chrome/folder.svg").size(13).flex_none())
--                .child(
--                  div()
 +              )
 +              .when(available >= 300 && Boolean(model || progIcon), (el) =>
 +                el.child(
 +                  h_flex()
 +                    .flex_initial()
-                     .min_w(0)
--                    .max_w(available * 0.19)
--                    .truncate()
--                    .text_size(PRIMARY)
--                    .child(repo),
++                    .min_w(0)
 +                    .overflow_hidden()
 +                    .items_center()
 +                    .gap(5)
@@ -6145,58 +6527,67 @@ index ef935c8..c4024c0 100644
 +              .when(available >= 390 && Boolean(effort), (el) =>
 +                el.child(this.renderEffortBadge(identity.effortLevel, effort, p, monoFont, t)),
 +              ),
-+          )
+           )
+-          .child(div().flex_1())
+-          .when(available >= 530 && Boolean(repo) && task !== repo, (el) =>
 +          .when(showGrooves, (el) => el.child(faceplateGrooves(paneId, paneInfo.focused, p)))
 +          .when(!showGrooves, (el) => el.child(div().flex_1()))
 +          .when(available >= 500 && Boolean(repo) && task !== repo, (el) =>
-+            el
-+              .child(
-+                Button.new(`ph-repo-${paneId}`)
-+                  .tab_stop(true)
-+                  .flex_none()
-+                  .flex()
-+                  .items_center()
-+                  .h(18)
-+                  .px(4)
-+                  .gap(4)
-+                  .rounded(2)
-+                  .text_color(paneInfo.focused ? t.muted : t.dim)
-+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-+                  .focus((s) => s.border_1().border_color(t.accent).text_color(t.foreground))
-+                  .tooltip(paneInfo.cwd ? `${repo}\n${paneInfo.cwd}` : repo)
-+                  .accessibility_label(`Repository: ${repo}${paneInfo.cwd ? ` (${paneInfo.cwd})` : ""}`)
-+                  .on_mouse_down("left", (_e, clickCx) => clickCx.stop_propagation())
-+                  .on_click((_e, clickCx) => {
-+                    clickCx.stop_propagation();
-+                    run("pane.focus", { pane: paneId });
-+                  })
-+                  .child(
-+                    svg("mods/workspace-chrome/git-branch.svg")
-+                      .size(11)
+             el.child(
+-              h_flex()
+-                .min_w(0)
++              Button.new(`ph-repo-${paneId}`)
++                .tab_stop(true)
++                .flex_none()
++                .flex()
+                 .items_center()
++                .h(18)
++                .px(4)
+                 .gap(4)
+-                .text_color(t.dim)
+-                .tooltip(paneInfo.cwd)
+-                .child(svg("mods/workspace-chrome/folder.svg").size(13).flex_none())
++                .rounded(2)
++                .text_color(paneInfo.focused ? t.muted : t.dim)
++                .hover((s) => s.bg(t.hover).text_color(t.foreground))
++                .focus((s) => s.border_1().border_color(t.accent).text_color(t.foreground))
++                .tooltip(paneInfo.cwd ? `${repo}\n${paneInfo.cwd}` : repo)
++                .accessibility_label(`Repository: ${repo}${paneInfo.cwd ? ` (${paneInfo.cwd})` : ""}`)
++                .on_mouse_down("left", (_e, clickCx) => clickCx.stop_propagation())
++                .on_click((_e, clickCx) => {
++                  clickCx.stop_propagation();
++                  run("pane.focus", { pane: paneId });
++                })
+                 .child(
+-                  div()
+-                    .min_w(0)
+-                    .max_w(available * 0.19)
+-                    .truncate()
+-                    .text_size(PRIMARY)
+-                    .child(repo),
++                  svg("mods/workspace-chrome/git-branch.svg")
++                    .size(11)
++                    .flex_none()
++                    .text_color(t.dim),
++                )
++                .child(
++                  etched(
++                    div()
 +                      .flex_none()
-+                      .text_color(t.dim),
-+                  )
-+                  .child(
-+                    etched(
-+                      div()
-+                        .flex_none()
-+                        .text_size(10.5)
-+                        .font_medium()
-+                        .child(repoDisplay),
-+                    ),
++                      .text_size(10.5)
++                      .font_medium()
++                      .child(repoDisplay),
 +                  ),
-+              )
-+              .child(div().w(1).h(10).flex_none().bg(p.grooveHiFocus).opacity(0.65)),
+                 ),
+             ),
            )
-           .when(paneInfo.zoomed && width >= 350, (el) =>
-             this.appendZoomPill(el, paneId, paneInfo, allPanes, t),
-@@ -786,98 +2043,164 @@ export default class OrkestPane extends View {
+@@ -786,98 +2406,207 @@ export default class OrkestPane extends View {
              el.child(
                h_flex()
                  .flex_none()
 -                .gap(6)
 +                .h(17)
-+                .px(5)
++                .px(4)
 +                .gap(5)
                  .items_center()
 -                .text_size(PRIMARY)
@@ -6208,24 +6599,31 @@ index ef935c8..c4024c0 100644
 -                )
 -                .when(st !== "blocked", (el) =>
 -                  el.child(div().size(6).rounded_full().bg(stateColor)),
--                )
-+                .rounded(2)
-+                .bg(p.stateTintBg?.[st] || p.switchBg)
-+                .border_1()
-+                .border_color(st === "idle" ? p.switchBorder : `${stateColor}48`)
-+                .text_size(10.5)
++                .text_size(10)
 +                .font_semibold()
-+                .text_color(st === "idle" ? t.dim : stateColor)
++                .text_color(
++                  st === "idle"
++                    ? t.dim
++                    : st === "working"
++                      ? paneInfo.focused
++                        ? p.lcdPhosphor
++                        : p.lcdPhosphorDim
++                      : stateColor,
+                 )
                  .tooltip(state)
 -                .when(available >= 205, (line) => line.child(state)),
 +                .child(
 +                  ledDot(
-+                    st === "idle" ? p.ledOff : stateColor,
++                    st === "idle"
++                      ? p.ledOff
++                      : st === "working"
++                        ? p.lcdPhosphor
++                        : stateColor,
 +                    st === "blocked",
 +                  ),
 +                )
 +                .accessibility_label(state)
-+                .when(st === "blocked" && available < 205, line=>line.child(div().child("!")))
++                .when(st === "blocked" && available < 205, (line) => line.child(div().child("!")))
 +                .when(available >= 205, (line) => line.child(etched(div().child(state)))),
              ),
            )
@@ -6273,21 +6671,116 @@ index ef935c8..c4024c0 100644
 +              .px(8)
 +              .items_center()
 +              .gap(8)
-+              .tooltip(details)
-               .child(
--                div()
--                  .min_w(0)
--                  .max_w(width * 0.25)
--                  .truncate()
--                  .text_size(PRIMARY)
--                  .text_color(t.muted)
--                  .child(goal),
++              .child(
 +                globalThis.window
 +                  .paint_path(FULL_RECT, Background.linear_gradient(180, p.vfdGlassTop, p.vfdGlassBot))
 +                  .absolute()
 +                  .top(0)
 +                  .left(0)
 +                  .size_full(),
++              )
++              .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.vfdGlassSheen))
++              .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(p.vfdGlassWarmGlow))
+               .child(
+-                div()
++                lcdVisualizer(
++                  paneId,
++                  visMode,
++                  st,
++                  paneInfo.focused,
++                  this.levels,
++                  this.peaks,
++                  this.history,
++                  this.tick,
++                  p,
++                  t,
++                  (c) => this.cycleVisualizer(c),
++                  this.visMorphFrame,
++                  this.visMorphSeed,
++                ),
++              )
++              .child(lcdTransport(paneId, st, paneInfo.focused, p, t))
++              .when(showClock, (el) =>
++                el.child(
++                  lcdClock(
++                    clockDisplay,
++                    st,
++                    paneInfo.focused,
++                    p,
++                    t,
++                    this.flashLabel,
++                    this.flashFrame,
++                    this.flashSeed,
++                  ),
++                ),
++              )
++              .child(div().w(1).h(12).flex_none().bg(p.lcdDivider))
++              .when(Boolean(showStage), (el) =>
++                el.child(
++                  etched(
++                    div()
++                      .flex_none()
++                      .text_size(10)
++                      .font_semibold()
++                      .text_color(p.lcdPeak)
++                      .max_w(width * 0.2)
++                      .truncate()
++                      .child(stage.toUpperCase()),
++                  ),
++                ),
++              )
++              .when(Boolean(showGoal), (el) =>
++                el
++                  .child(
++                    etched(
++                      div()
++                        .min_w(0)
++                        .max_w(width * 0.24)
++                        .truncate()
++                        .text_size(11)
++                        .text_color(p.lcdUnitFocus)
++                        .child(goal),
++                    ),
++                  )
++                  .child(etched(div().text_size(11).text_color(p.lcdUnitIdle).child("›"))),
++              )
++              .child(
++                h_flex()
++                  .id(`amp-ticker-${paneId}`)
+                   .min_w(0)
+-                  .max_w(width * 0.25)
+-                  .truncate()
+-                  .text_size(PRIMARY)
+-                  .text_color(t.muted)
+-                  .child(goal),
++                  .flex_1()
++                  .h(18)
++                  .px(3)
++                  .items_center()
++                  .rounded(1.5)
++                  .overflow_hidden()
++                  .tooltip(tickerTooltip || details)
++                  .hover((s) => s.bg(p.lcdSlotHover))
++                  .on_hover((isHov, hovCx) => {
++                    this.isTickerHovered = isHov;
++                    if (isHov) {
++                      this.tickerOffset = 0;
++                      this.tickerPhase = 0;
++                    }
++                    hovCx.notify();
++                  })
++                  .child(
++                    etched(
++                      div()
++                        .min_w(0)
++                        .flex_1()
++                        .truncate()
++                        .text_size(11)
++                        .font_medium()
++                        .text_color(lcdInk)
++                        .child(displayTaskText),
++                    ),
++                  ),
                )
 -              .child(div().text_size(PRIMARY).text_color(t.dim).child("›")),
 -          )
@@ -6327,71 +6820,9 @@ index ef935c8..c4024c0 100644
 -                  cx.open_url(url);
 -                })
 -                .child(
-+              .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.vfdGlassSheen))
-+              .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(p.vfdGlassWarmGlow))
-+              .child(
-+                lcdVisualizer(
-+                  paneId,
-+                  visMode,
-+                  st,
-+                  paneInfo.focused,
-+                  this.levels,
-+                  this.peaks,
-+                  this.history,
-+                  this.tick,
-+                  p,
-+                  t,
-+                  (c) => this.cycleVisualizer(c),
-+                ),
-+              )
-+              .when(showClock, (el) =>
-+                el.child(lcdClock(clockDisplay, st, paneInfo.focused, p, t, this.flashLabel)),
-+              )
-+              .when(Boolean(showStage), (el) =>
-+                el.child(
-+                  etched(
-+                    div()
-+                      .flex_none()
-+                      .text_size(10)
-+                      .font_semibold()
-+                      .text_color(p.lcdPeak)
-+                      .max_w(width * 0.2)
-+                      .truncate()
-+                      .child(stage.toUpperCase()),
-+                  ),
-+                ),
-+              )
-+              .when(Boolean(showGoal), (el) =>
-+                el
-+                  .child(
-+                    etched(
-+                      div()
-+                        .min_w(0)
-+                        .max_w(width * 0.24)
-+                        .truncate()
-+                        .text_size(11)
-+                        .text_color(p.lcdUnitFocus)
-+                        .child(goal),
-+                    ),
-+                  )
-+                  .child(etched(div().text_size(11).text_color(p.lcdUnitIdle).child("›"))),
-+              )
-+              .child(
-+                etched(
-                   div()
-+                    .min_w(0)
-+                    .flex_1()
-                     .truncate()
+-                  div()
+-                    .truncate()
 -                    .child(label + " ↗"),
-+                    .text_size(11)
-+                    .font_medium()
-+                    .text_color(lcdInk)
-+                    .child(taskCaption(task, links)),
-                 ),
--            ),
--          )
--          .when(isShowUsage, (line) => line.child(this.usageButton(paneId, reading, t))),
-+              )
 +              .children(
 +                links.map(({ url, label }) =>
 +                  Button.new("task-link-" + paneId + "-" + url)
@@ -6426,7 +6857,10 @@ index ef935c8..c4024c0 100644
 +                          .child(label + " ↗"),
 +                      ),
 +                    ),
-+                ),
+                 ),
+-            ),
+-          )
+-          .when(isShowUsage, (line) => line.child(this.usageButton(paneId, reading, t))),
 +              )
 +              .when(isShowUsage, (line) =>
 +                line.child(this.usageButton(paneId, reading, paneInfo.focused, monoFont, p, t)),
@@ -7005,7 +7439,7 @@ index 7e98902..f4b2c4d 100644
    }
  }
 diff --git a/amp-side/main.js b/amp-side/main.js
-index bdc76ee..dc0c633 100644
+index bdc76ee..173f432 100644
 --- a/amp-side/main.js
 +++ b/amp-side/main.js
 @@ -1,12 +1,16 @@
@@ -7027,7 +7461,7 @@ index bdc76ee..dc0c633 100644
    init(_props, cx) {
      const options = props();
      if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
-@@ -20,73 +24,214 @@ export default class SheetSide extends View {
+@@ -20,73 +24,213 @@ export default class SheetSide extends View {
      }
    }
  
@@ -7101,19 +7535,18 @@ index bdc76ee..dc0c633 100644
 +            return el.child(
 +              h_flex()
 +                .flex_none()
-+                .h(18)
-+                .px(6)
-+                .gap(2.5)
++                .h(16)
++                .pl(7)
++                .pr(1)
++                .gap(2)
 +                .items_center()
 +                .justify_center()
-+                .rounded(1.5)
-+                .bg(p.lcdSlotBg)
-+                .border_1()
-+                .border_color(p.lcdSlotBorder)
++                .border_l_1()
++                .border_color(p.lcdDivider)
 +                .font_family(mono)
 +                .text_size(9.5)
 +                .font_medium()
-+                .text_color(p.lcdPhosphor)
++                .text_color(p.lcdUnitFocus)
 +                .children(tokens.map((tok) => div().flex_none().child(tok))),
 +            );
 +          }),
@@ -7291,7 +7724,7 @@ index bdc76ee..dc0c633 100644
    }
  
    revealSpace() {
-@@ -99,66 +244,144 @@ export default class SheetSide extends View {
+@@ -99,66 +243,144 @@ export default class SheetSide extends View {
      cx.notify();
    }
  
@@ -7760,7 +8193,7 @@ index c66a37d..0afab37 100644
        .on_click(() => run("space.select", { id: w.id }))
        .on_mouse_down("right", () => this.menu(w))
 diff --git a/amp-tabs/main.js b/amp-tabs/main.js
-index ffb7e1f..08ebe8a 100644
+index ffb7e1f..808622d 100644
 --- a/amp-tabs/main.js
 +++ b/amp-tabs/main.js
 @@ -1,5 +1,5 @@
@@ -7771,17 +8204,18 @@ index ffb7e1f..08ebe8a 100644
  /* eslint-disable unicorn/max-nested-calls -- GPUI fluent element trees compose nested .child(...) calls. */
  
  import { Button, h_flex, ScrollHandle, v_flex } from "gpui-base";
-@@ -36,14 +36,51 @@ import {
+@@ -36,14 +36,52 @@ import {
    sidebarWidthKey,
    toggleSidebar,
  } from "./sidebar.js";
 +function ampThemeKey(t, cfg) {
 +  const raw = cfg?.font_family || cfg?.font;
 +  const mono = typeof raw === "string" && raw.trim() ? raw.trim() : "JetBrains Mono";
++  const phosphor = typeof shared("amp.phosphor") === "string" ? shared("amp.phosphor") : "default";
 +  return [
 +    t?.chrome, t?.surface, t?.canvas, t?.raised, t?.border,
 +    t?.input, t?.working, t?.accent, t?.done, t?.blocked,
-+    t?.muted, t?.foreground, t?.selected, mono,
++    t?.muted, t?.foreground, t?.selected, mono, phosphor,
 +  ].join("|");
 +}
 +
@@ -7789,7 +8223,7 @@ index ffb7e1f..08ebe8a 100644
 +  const live = shared("amp.theme");
 +  const raw = cfg?.font_family || cfg?.font;
 +  const fallback = typeof raw === "string" && raw.trim() ? raw.trim() : "JetBrains Mono";
-+  return live?.mono && live.themeKey?.endsWith(`|${fallback}`) ? live.mono : fallback;
++  return live?.mono && live.themeKey?.includes(`|${fallback}|`) ? live.mono : fallback;
 +}
 +
 +function ampPalette(t) {
@@ -7804,7 +8238,7 @@ index ffb7e1f..08ebe8a 100644
 +    barTop: bg, barBot: bg, switchBg: surf, switchBorder: bdr, lcdBg: lcd,
 +    lcdPhosphor: t.working || "#32db82", lcdPeak: t.accent || "#ebb336",
 +  };
-+  return new Proxy(base, { get: (obj, prop) => (prop in obj ? obj[prop] : bdr) });
++  return new Proxy(base, { get: (obj, prop) => (Object.hasOwn(obj, prop) ? obj[prop] : bdr) });
 +}
  
  const TAB_HEIGHT = 35;
@@ -7827,7 +8261,7 @@ index ffb7e1f..08ebe8a 100644
    if (!Number.isFinite(tabWidth)) return isActive ? 360 : 220;
    const dragReserve = isCompact ? 0 : 48;
    const usable = Math.max(0, tabWidth - dragReserve);
-@@ -140,7 +177,53 @@ function orkestStatusSummary() {
+@@ -140,7 +178,53 @@ function orkestStatusSummary() {
    return { hasBlocked, hasWorking };
  }
  
@@ -7882,7 +8316,7 @@ index ffb7e1f..08ebe8a 100644
    init(_props, cx) {
      this.isDisposed = false;
      if (props()?.hidden) {
-@@ -325,7 +408,8 @@ export default class OrkestTabs extends View {
+@@ -325,7 +409,8 @@ export default class OrkestTabs extends View {
        .min_h(0)
        .p(5)
        .bg(t.popover)
@@ -7892,7 +8326,7 @@ index ffb7e1f..08ebe8a 100644
        .when(tabs.length > 9, (el) =>
          el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(this.menu.scroll),
        )
-@@ -356,7 +440,7 @@ export default class OrkestTabs extends View {
+@@ -356,7 +441,7 @@ export default class OrkestTabs extends View {
              .h(31)
              .px(8)
              .gap(9)
@@ -7901,7 +8335,7 @@ index ffb7e1f..08ebe8a 100644
              .items_center()
              .flex_none()
              .text_color(t.foreground)
-@@ -377,17 +461,9 @@ export default class OrkestTabs extends View {
+@@ -377,17 +462,9 @@ export default class OrkestTabs extends View {
                  ),
              )
              .child(div().flex_1().min_w(0).truncate().child(tabLabel(tab, lead)))
@@ -7921,7 +8355,7 @@ index ffb7e1f..08ebe8a 100644
              );
          }),
        );
-@@ -395,6 +471,9 @@ export default class OrkestTabs extends View {
+@@ -395,6 +472,9 @@ export default class OrkestTabs extends View {
  
    render(cx) {
      const t = theme();
@@ -7931,7 +8365,7 @@ index ffb7e1f..08ebe8a 100644
      if (this.menu) return this.renderMenu(t);
      const space = spaces().find((p) => p.active);
      const shown = space?.tabs ?? [];
-@@ -438,19 +517,19 @@ export default class OrkestTabs extends View {
+@@ -438,19 +518,19 @@ export default class OrkestTabs extends View {
      const captions = win?.buttons ? 3 * (isWindows ? 28 : 22) + 2 * 8 + 16 : 0;
      const restore = sidebar?.hidden ? 28 : 0;
      const isCompact = rowWidth - Math.max(11, lightsPadding) - 12 - captions - restore - 28 < 90;
@@ -7957,7 +8391,7 @@ index ffb7e1f..08ebe8a 100644
      const hasPanelLabels = tabRoom >= 110 + panelWidths;
      const hasPanelIcons = hasPanelLabels || tabRoom >= 110 + iconWidths;
      let reservedPanelWidth = 0;
-@@ -460,7 +539,7 @@ export default class OrkestTabs extends View {
+@@ -460,7 +540,7 @@ export default class OrkestTabs extends View {
      const isNarrowTab = tabWidth < 145;
  
      const stop = (_e, stopCx) => stopCx.stop_propagation();
@@ -7966,7 +8400,7 @@ index ffb7e1f..08ebe8a 100644
        div()
          .id(id)
          .size(size)
-@@ -468,36 +547,34 @@ export default class OrkestTabs extends View {
+@@ -468,36 +548,34 @@ export default class OrkestTabs extends View {
          .flex()
          .items_center()
          .justify_center()
@@ -8019,7 +8453,7 @@ index ffb7e1f..08ebe8a 100644
        const shouldSqueeze = Boolean(tabInfo.active && isNarrowTab);
        const labelMaxW = tabLabelMaxWidth(
          tabWidth,
-@@ -506,25 +583,35 @@ export default class OrkestTabs extends View {
+@@ -506,25 +584,35 @@ export default class OrkestTabs extends View {
          isCompact,
          shouldSqueeze,
        );
@@ -8063,7 +8497,7 @@ index ffb7e1f..08ebe8a 100644
          .text_color(ink)
          .on_mouse_down("left", (event, downCx) => {
            downCx.stop_propagation();
-@@ -553,11 +640,11 @@ export default class OrkestTabs extends View {
+@@ -553,11 +641,11 @@ export default class OrkestTabs extends View {
            el.child(
              div()
                .flex_none()
@@ -8078,7 +8512,7 @@ index ffb7e1f..08ebe8a 100644
                ),
            ),
          )
-@@ -567,15 +654,13 @@ export default class OrkestTabs extends View {
+@@ -567,15 +655,13 @@ export default class OrkestTabs extends View {
          )
          .when(!shouldSqueeze && tabInfo.status === "working", (el) =>
            el.child(
@@ -8098,7 +8532,7 @@ index ffb7e1f..08ebe8a 100644
          )
          .when(tabInfo.active && !shouldSqueeze, (el) =>
            el.child(
-@@ -591,7 +676,7 @@ export default class OrkestTabs extends View {
+@@ -591,7 +677,7 @@ export default class OrkestTabs extends View {
                  closeCx.stop_propagation();
                  run("tab.close", { id: tabInfo.id });
                })
@@ -8107,7 +8541,7 @@ index ffb7e1f..08ebe8a 100644
            ),
          );
  
-@@ -599,9 +684,9 @@ export default class OrkestTabs extends View {
+@@ -599,9 +685,9 @@ export default class OrkestTabs extends View {
          .id(`tab-slot-${tabInfo.id}`)
          .relative()
          .h(TAB_HEIGHT)
@@ -8119,7 +8553,7 @@ index ffb7e1f..08ebe8a 100644
          .on_size_change((size, sizeCx) => {
            this.widths.set(tabInfo.id, size.width / (Number(settings().zoom) || 1));
            if (idx <= active) {
-@@ -610,9 +695,7 @@ export default class OrkestTabs extends View {
+@@ -610,9 +696,7 @@ export default class OrkestTabs extends View {
            }
            this.measure(sizeCx);
          })
@@ -8130,7 +8564,7 @@ index ffb7e1f..08ebe8a 100644
      };
  
      this.shown = shown;
-@@ -649,8 +732,11 @@ export default class OrkestTabs extends View {
+@@ -649,8 +733,11 @@ export default class OrkestTabs extends View {
              .h(22)
              .px(7)
              .items_center()
@@ -8144,7 +8578,7 @@ index ffb7e1f..08ebe8a 100644
              .font_medium()
              .bg(t.raised)
              .text_color(t.muted)
-@@ -660,7 +746,7 @@ export default class OrkestTabs extends View {
+@@ -660,7 +747,7 @@ export default class OrkestTabs extends View {
              .on_mouse_down("left", stop)
              .on_click(() =>
                openOverlay({
@@ -8153,7 +8587,7 @@ index ffb7e1f..08ebe8a 100644
                  kind: "popup",
                  width: 220,
                  height: Math.min(310, hiddenIds.length * 31 + 10),
-@@ -670,25 +756,18 @@ export default class OrkestTabs extends View {
+@@ -670,25 +757,18 @@ export default class OrkestTabs extends View {
              .child(side === "left" ? `‹ ${hiddenIds.length}` : `${hiddenIds.length} ›`),
          );
  
@@ -8181,7 +8615,7 @@ index ffb7e1f..08ebe8a 100644
                Background.linear_gradient(side === "left" ? 270 : 90, `${t.chrome}00`, t.chrome),
              )
              .absolute()
-@@ -702,37 +781,42 @@ export default class OrkestTabs extends View {
+@@ -702,37 +782,42 @@ export default class OrkestTabs extends View {
      this.syncPanel(space, panel, body, enabled, cx);
      const orkestSummary = orkestStatusSummary();
  
@@ -8236,7 +8670,7 @@ index ffb7e1f..08ebe8a 100644
      }
  
      const windowIcon = (name) =>
-@@ -746,8 +830,18 @@ export default class OrkestTabs extends View {
+@@ -746,8 +831,18 @@ export default class OrkestTabs extends View {
        .relative()
        .size_full()
        .min_w(0)
@@ -8255,7 +8689,7 @@ index ffb7e1f..08ebe8a 100644
        .on_size_change(({ width }, sizeCx) => {
          if (width === this.rowWidth) return;
          this.rowWidth = width;
-@@ -770,14 +864,18 @@ export default class OrkestTabs extends View {
+@@ -770,14 +865,18 @@ export default class OrkestTabs extends View {
              .self_end()
              .flex_none()
              .items_center()
@@ -8276,7 +8710,7 @@ index ffb7e1f..08ebe8a 100644
                  .text_color(t.muted)
                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
                  .focus((s) => s.bg(t.selected))
-@@ -785,7 +883,7 @@ export default class OrkestTabs extends View {
+@@ -785,7 +884,7 @@ export default class OrkestTabs extends View {
                  .tooltip("Show sidebar")
                  .on_mouse_down("left", stop)
                  .on_click(toggleSidebar)
@@ -8285,7 +8719,7 @@ index ffb7e1f..08ebe8a 100644
              ),
          ),
        )
-@@ -823,22 +921,24 @@ export default class OrkestTabs extends View {
+@@ -823,22 +922,24 @@ export default class OrkestTabs extends View {
            .flex_none()
            .flex()
            .items_center()
@@ -8314,7 +8748,7 @@ index ffb7e1f..08ebe8a 100644
            )
            .when(hasPanelIcons && enabled.includes("files"), (el) =>
              el.child(panelButton("files", "Files", "mods/files/file.svg")),
-@@ -849,8 +949,8 @@ export default class OrkestTabs extends View {
+@@ -849,8 +950,8 @@ export default class OrkestTabs extends View {
            .when(Boolean(win?.buttons), (el) =>
              el.child(
                h_flex()

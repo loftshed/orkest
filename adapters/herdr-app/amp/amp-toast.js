@@ -12,6 +12,7 @@ import { closeOverlay, layout, props, run, settings, shared, theme } from "herdr
 function ampThemeKey(t, cfg) {
   const raw = cfg?.font_family || cfg?.font;
   const mono = typeof raw === "string" && raw.trim() ? raw.trim() : "JetBrains Mono";
+  const phosphor = typeof shared("amp.phosphor") === "string" ? shared("amp.phosphor") : "default";
   return [
     t?.chrome,
     t?.surface,
@@ -27,6 +28,7 @@ function ampThemeKey(t, cfg) {
     t?.foreground,
     t?.selected,
     mono,
+    phosphor,
   ].join("|");
 }
 
@@ -34,7 +36,7 @@ function ampMonoFont(cfg) {
   const live = shared("amp.theme");
   const raw = cfg?.font_family || cfg?.font;
   const fallback = typeof raw === "string" && raw.trim() ? raw.trim() : "JetBrains Mono";
-  return live?.mono && live.themeKey?.endsWith(`|${fallback}`) ? live.mono : fallback;
+  return live?.mono && live.themeKey?.includes(`|${fallback}|`) ? live.mono : fallback;
 }
 
 function ampPalette(t) {
