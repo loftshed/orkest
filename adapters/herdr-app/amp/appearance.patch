@@ -1,5 +1,5 @@
 diff --git a/amp-orkest/main.js b/amp-orkest/main.js
-index 782baa7..fca08ec 100644
+index 782baa7..bf0db98 100644
 --- a/amp-orkest/main.js
 +++ b/amp-orkest/main.js
 @@ -3,7 +3,7 @@
@@ -2988,7 +2988,7 @@ index 782baa7..fca08ec 100644
    }
  
    renderMission(t) {
-@@ -2718,164 +3951,516 @@ export default class OrkestMod extends View {
+@@ -2718,165 +3951,517 @@ export default class OrkestMod extends View {
    }
  
    renderQuotaCell(label, percent, reset, resetAt, acc, t) {
@@ -3325,6 +3325,7 @@ index 782baa7..fca08ec 100644
 -      this.quotaFetchedAtMs = 0;
 -      this.spendingFetchedAtMs = 0;
 -      this.spendingRetryAt = 0;
+-    }
 +    return h_flex()
 +      .flex_1()
 +      .min_w(0)
@@ -3627,9 +3628,10 @@ index 782baa7..fca08ec 100644
 +      this.quotaFetchedAtMs = 0;
 +      this.spendingFetchedAtMs = 0;
 +      this.spendingRetryAt = 0;
-     }
++    }
    }
  
+   saveBalance(cx) {
 @@ -2905,19 +4490,20 @@ export default class OrkestMod extends View {
    }
  
@@ -3907,7 +3909,7 @@ index 782baa7..fca08ec 100644
              [
                acc.source,
                formatRelativeAge(acc.fetchedAt),
-@@ -3096,124 +4740,776 @@ export default class OrkestMod extends View {
+@@ -3096,124 +4740,774 @@ export default class OrkestMod extends View {
            ]),
          ),
        );
@@ -4172,31 +4174,43 @@ index 782baa7..fca08ec 100644
 +        acc.advice || "",
 +      ].filter(Boolean);
 +
-+      return Button.new(`usage-dock-pool-${acc.id || idx}`)
-+        .relative()
-+        .overflow_hidden()
++      // Single-bevel recessed VFD cutout matching amp-pane bays directly above (zero box-in-box nesting).
++      return div()
 +        .flex_1()
 +        .min_w(0)
-+        .h(30)
-+        .px(isTight ? 5 : 7)
-+        .py(2.5)
++        .h(34)
 +        .rounded(tk.radius.md)
-+        .bg(p.lcdSlotBg)
-+        .border_1()
-+        .border_color(p.vfdCellBorder)
-+        .hover((s) => s.border_color(p.vfdCellHoverBorder))
-+        .cursor_pointer()
-+        .tooltip(tooltipLines.join("\n"))
-+        .accessibility_label(tooltipLines.join(" · "))
-+        .on_click((_ev, clickCx) => this.toggleUsageDock(!isExpanded, clickCx))
-+        .child(ampVfdGlassBg(p, { cell: true }))
++        .border_r_1()
++        .border_b_1()
++        .border_color(p.lcdInsetLight)
 +        .child(
-+          v_flex()
++          Button.new(`usage-dock-pool-${acc.id || idx}`)
++            .relative()
++            .overflow_hidden()
 +            .size_full()
-+            .justify_between()
-+            .gap(1)
-+            // Top micro-row: provider icon + pool name + 7D % + reset countdown
++            .px(isTight ? 6 : 8)
++            .py(4)
++            .rounded(tk.radius.md)
++            .bg(p.lcdBg)
++            .border_t_1()
++            .border_l_1()
++            .border_color(p.lcdInsetDark)
++            .hover((s) => s.bg(p.lcdSlotHover))
++            .cursor_pointer()
++            .tooltip(tooltipLines.join("\n"))
++            .accessibility_label(tooltipLines.join(" · "))
++            .on_click((_ev, clickCx) => this.toggleUsageDock(!isExpanded, clickCx))
++            .child(ampVfdGlassBg(p))
 +            .child(
++              v_flex()
++                .size_full()
++                .justify_between()
++                .gap(1)
++            // Top micro-row: provider icon + pool name + 7D % + reset countdown
+             .child(
+-              this.quotaUpdatedAt || this.showingCache
+-                ? "Quota refresh failed · showing stale data"
+-                : "Quota refresh failed · try again",
 +              h_flex()
 +                .w_full()
 +                .h(13)
@@ -4247,10 +4261,7 @@ index 782baa7..fca08ec 100644
 +                ),
 +            )
 +            // Bottom micro-row: 12-segment Hi-Fi VFD level bar w/ white pace tick + inline 5H burst pips or credits
-             .child(
--              this.quotaUpdatedAt || this.showingCache
--                ? "Quota refresh failed · showing stale data"
--                : "Quota refresh failed · try again",
++            .child(
 +              h_flex()
 +                .w_full()
 +                .h(10)
@@ -4344,6 +4355,7 @@ index 782baa7..fca08ec 100644
 +                ),
              ),
 -        ),
++            ),
 +        );
 +    };
 +
@@ -4444,139 +4456,127 @@ index 782baa7..fca08ec 100644
 +          ),
 +      );
 +
-+    const vfdBay =
++    const vfdBays =
 +      livePools.length === 0
-+        ? h_flex()
-+            .id("usage-dock-empty")
-+            .relative()
-+            .overflow_hidden()
-+            .flex_1()
-+            .min_w(0)
-+            .h(34)
-+            .px(3)
-+            .py(2)
-+            .gap(4)
-+            .items_center()
-+            .rounded(tk.radius.md)
-+            .bg(p.lcdBg)
-+            .border_t_1()
-+            .border_l_1()
-+            .border_color(p.lcdInsetDark)
-+            .child(ampVfdGlassBg(p))
-+            .child(
-+              h_flex()
-+                .flex_1()
-+                .min_w(0)
-+                .h(30)
-+                .px(8)
-+                .items_center()
-+                .cursor_pointer()
-+                .on_click((_ev, clickCx) => this.toggleUsageDock(!isExpanded, clickCx))
-+                .child(
-+                  this.etched(
-+                    div()
-+                      .text_size(10)
-+                      .font_medium()
-+                      .text_color(this.quotaFailed ? t.blocked : p.lcdUnitFocus)
-+                      .child(
-+                        this.quotaFailed
-+                          ? "QUOTA UNAVAILABLE · CLICK TO INSPECT"
-+                          : "CHECKING ACCOUNT QUOTAS…",
-+                      ),
-+                  ),
-+                ),
-+            )
-+        : h_flex()
-+            .relative()
-+            .overflow_hidden()
-+            .flex_1()
-+            .min_w(0)
-+            .h(34)
-+            .px(3)
-+            .py(2)
-+            .gap(4)
-+            .items_center()
-+            .rounded(tk.radius.md)
-+            .bg(p.lcdBg)
-+            .border_t_1()
-+            .border_l_1()
-+            .border_color(p.lcdInsetDark)
-+            .child(ampVfdGlassBg(p))
-+            .children(livePools.map((acc, idx) => renderPoolCell(acc, idx)))
-+            .when(unavailablePools.length > 0 && !isTight, (el) =>
-+              el.child(
-+                Button.new("usage-dock-na")
++        ? [
++            div()
++              .flex_1()
++              .min_w(0)
++              .h(34)
++              .rounded(tk.radius.md)
++              .border_r_1()
++              .border_b_1()
++              .border_color(p.lcdInsetLight)
++              .child(
++                h_flex()
++                  .id("usage-dock-empty")
 +                  .relative()
 +                  .overflow_hidden()
-+                  .flex_none()
-+                  .h(30)
-+                  .px(7)
++                  .size_full()
++                  .px(8)
++                  .items_center()
 +                  .rounded(tk.radius.md)
-+                  .bg(p.lcdSlotBg)
-+                  .border_1()
-+                  .border_color(p.vfdCellBorder)
-+                  .hover((s) => s.border_color(p.vfdCellHoverBorder))
++                  .bg(p.lcdBg)
++                  .border_t_1()
++                  .border_l_1()
++                  .border_color(p.lcdInsetDark)
++                  .hover((s) => s.bg(p.lcdSlotHover))
 +                  .cursor_pointer()
-+                  .tooltip(
-+                    unavailablePools
-+                      .map((acc) => `${acc.label || acc.provider}: unavailable`)
-+                      .join("\n"),
-+                  )
 +                  .on_click((_ev, clickCx) => this.toggleUsageDock(!isExpanded, clickCx))
-+                  .child(ampVfdGlassBg(p, { cell: true }))
++                  .child(ampVfdGlassBg(p))
 +                  .child(
-+                    v_flex()
-+                      .size_full()
-+                      .justify_center()
-+                      .items_center()
-+                      .gap(0.5)
-+                      .child(
-+                        this.etched(
-+                          div()
-+                            .text_size(8.5)
-+                            .font_semibold()
-+                            .text_color(t.dim)
-+                            .child(
-+                              unavailablePools.length === 1
-+                                ? String(unavailablePools[0].label || unavailablePools[0].provider || "N/A")
-+                                    .split(/\s*·\s*/u)[0]
-+                                    .toUpperCase()
-+                                : `${unavailablePools.length} OFF`,
-+                            ),
++                    this.etched(
++                      div()
++                        .text_size(10)
++                        .font_medium()
++                        .text_color(this.quotaFailed ? t.blocked : p.lcdUnitFocus)
++                        .child(
++                          this.quotaFailed
++                            ? "QUOTA UNAVAILABLE · CLICK TO INSPECT"
++                            : "CHECKING ACCOUNT QUOTAS…",
 +                        ),
-+                      )
-+                      .child(
-+                        this.etched(
-+                          div().text_size(8).font_medium().text_color(p.lcdPeak).child("N/A"),
-+                        ),
-+                      ),
++                    ),
 +                  ),
 +              ),
-+            );
++          ]
++        : [
++            ...livePools.map((acc, idx) => renderPoolCell(acc, idx)),
++            ...(unavailablePools.length > 0 && !isTight
++              ? [
++                  div()
++                    .flex_none()
++                    .h(34)
++                    .rounded(tk.radius.md)
++                    .border_r_1()
++                    .border_b_1()
++                    .border_color(p.lcdInsetLight)
++                    .child(
++                      Button.new("usage-dock-na")
++                        .relative()
++                        .overflow_hidden()
++                        .h_full()
++                        .px(8)
++                        .rounded(tk.radius.md)
++                        .bg(p.lcdBg)
++                        .border_t_1()
++                        .border_l_1()
++                        .border_color(p.lcdInsetDark)
++                        .hover((s) => s.bg(p.lcdSlotHover))
++                        .cursor_pointer()
++                        .tooltip(
++                          unavailablePools
++                            .map((acc) => `${acc.label || acc.provider}: unavailable`)
++                            .join("\n"),
++                        )
++                        .on_click((_ev, clickCx) => this.toggleUsageDock(!isExpanded, clickCx))
++                        .child(ampVfdGlassBg(p))
++                        .child(
++                          v_flex()
++                            .size_full()
++                            .justify_center()
++                            .items_center()
++                            .gap(0.5)
++                            .child(
++                              this.etched(
++                                div()
++                                  .text_size(8.5)
++                                  .font_semibold()
++                                  .text_color(t.dim)
++                                  .child(
++                                    unavailablePools.length === 1
++                                      ? String(unavailablePools[0].label || unavailablePools[0].provider || "N/A")
++                                          .split(/\s*·\s*/u)[0]
++                                          .toUpperCase()
++                                      : `${unavailablePools.length} OFF`,
++                                  ),
++                              ),
++                            )
++                            .child(
++                              this.etched(
++                                div().text_size(8).font_medium().text_color(p.lcdPeak).child("N/A"),
++                              ),
++                            ),
++                        ),
++                    ),
++                ]
++              : []),
++          ];
 +
++    // px(10) matches amp-pane's outer 1px pane border + 9px inner padding so Bay 1 / WORK and Bay 3 / eject align to the pixel.
 +    const bottomRack = h_flex()
 +      .relative()
 +      .flex_none()
 +      .w_full()
 +      .h(dockH)
-+      .px(9)
++      .px(10)
 +      .gap(5)
 +      .items_center()
 +      .border_t_1()
 +      .border_color(t.border)
 +      .child(ampBrushedBg(p.barTop, p.barBot))
 +      .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.sheenIdle))
-+      // Pure smoked-glass VFD meter bay alongside the physical chassis deck-lift pushbutton
-+      .child(
-+        div()
-+          .flex_1()
-+          .min_w(0)
-+          .rounded(tk.radius.md)
-+          .border_r_1()
-+          .border_b_1()
-+          .border_color(p.lcdInsetLight)
-+          .child(vfdBay),
-+      )
++      // Individual recessed VFD meter cutouts alongside the physical chassis eject key
++      .children(vfdBays)
 +      .child(deckToggleKey);
 +
 +    const targetOpen = Boolean(shared("amp.usageDockOpen"));
@@ -4747,7 +4747,7 @@ index 782baa7..fca08ec 100644
            .justify_between()
            .gap(8)
            .child(
-@@ -3221,42 +5517,70 @@ export default class OrkestMod extends View {
+@@ -3221,42 +5515,70 @@ export default class OrkestMod extends View {
                .flex_1()
                .min_w(0)
                .items_center()
@@ -4842,7 +4842,7 @@ index 782baa7..fca08ec 100644
          ),
        );
    }
-@@ -3273,6 +5597,13 @@ export default class OrkestMod extends View {
+@@ -3273,6 +5595,13 @@ export default class OrkestMod extends View {
        this.peekTerminal = "";
      }
      const t = theme();
@@ -4856,7 +4856,7 @@ index 782baa7..fca08ec 100644
      const inbox = this.inbox();
      this.followFocus(inbox);
      const counts = summarizeCounts(inbox.rows);
-@@ -3285,6 +5616,7 @@ export default class OrkestMod extends View {
+@@ -3285,6 +5614,7 @@ export default class OrkestMod extends View {
          .min_h(0)
          .overflow_hidden()
          .bg(this.isBare ? t.chrome : t.surface)
@@ -4864,7 +4864,7 @@ index 782baa7..fca08ec 100644
          .text_color(t.foreground)
          .text_size(TYPE.body)
          .track_focus(this.focusHandle)
-@@ -3353,29 +5685,35 @@ export default class OrkestMod extends View {
+@@ -3353,29 +5683,35 @@ export default class OrkestMod extends View {
              .overflow_hidden()
              .on_size_change(({ height, width }, sizeCx) => {
                const zoom = Number(settings().zoom) || 1;
@@ -8630,7 +8630,7 @@ index 7e98902..c2e9285 100644
    }
  }
 diff --git a/amp-side/main.js b/amp-side/main.js
-index bdc76ee..4554ef9 100644
+index bdc76ee..43bfa7e 100644
 --- a/amp-side/main.js
 +++ b/amp-side/main.js
 @@ -1,12 +1,16 @@
@@ -8652,7 +8652,7 @@ index bdc76ee..4554ef9 100644
    init(_props, cx) {
      const options = props();
      if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
-@@ -20,73 +24,217 @@ export default class SheetSide extends View {
+@@ -20,73 +24,215 @@ export default class SheetSide extends View {
      }
    }
  
@@ -8876,7 +8876,6 @@ index bdc76ee..4554ef9 100644
 +        .border_color(t.border)
 +        .child(brushedBg(p.barTop, p.barBot))
 +        .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.sheenIdle))
-+        .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(p.rowSubtleBorder))
 +        .child(this.button(t, p, "sheet-machines", machine ? "server" : "monitor", label, openMachines).w(22))
 +        .child(settingsBtn.w(22));
 +    }
@@ -8885,20 +8884,19 @@ index bdc76ee..4554ef9 100644
 +    return h_flex()
 +      .relative()
 +      .size_full()
-+      .px(9)
++      .px(6)
 +      .items_center()
 +      .justify_between()
 +      .border_t_1()
 +      .border_color(t.border)
 +      .child(brushedBg(p.barTop, p.barBot))
 +      .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.sheenIdle))
-+      .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(p.rowSubtleBorder))
 +      .child(
 +        h_flex()
 +          .id("sheet-machines")
 +          .h(24)
 +          .min_w(0)
-+          .px(6)
++          .px(4)
 +          .gap(7)
 +          .items_center()
 +          .rounded(2)
@@ -8919,7 +8917,7 @@ index bdc76ee..4554ef9 100644
    }
  
    revealSpace() {
-@@ -99,66 +247,144 @@ export default class SheetSide extends View {
+@@ -99,66 +245,144 @@ export default class SheetSide extends View {
      cx.notify();
    }
  
