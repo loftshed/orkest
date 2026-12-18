@@ -784,6 +784,20 @@ def argument_problem(
     return None
 
 
+SAFE_ARGUMENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+
+
+def argument_site(problem: str, properties: dict[str, Any]) -> str:
+    """Which argument check refused a call, for diagnostics: argument names only, never a value."""
+    kind, _, names = problem.partition(": ")
+    if kind in ("unknown argument(s)", "missing argument(s)"):
+        named = [name for name in names.split(", ") if SAFE_ARGUMENT.fullmatch(name)]
+        return f"arguments.{kind.split()[0]}:{','.join(named[:4])}"
+    words = problem.split()
+    key = words[1] if words[:1] == ["every"] and len(words) > 1 else "".join(words[:1])
+    return f"arguments.value:{key}" if key in properties else "arguments.rule"
+
+
 def mail_response(
     found: list[dict[str, Any]],
     *,
@@ -1397,6 +1411,10 @@ class Server:
             arguments = normalize_arguments(params["name"], arguments)
             # Bad arguments are a tool error the model can correct; nothing is touched before they pass.
             problem = argument_problem(params["name"], arguments, tools=self.tools(), stdio=self.stdio)
+            site = None
+            if problem:
+                schema = next(tool["inputSchema"] for tool in self.tools() if tool["name"] == params["name"])
+                site = argument_site(problem, schema["properties"])
             if (
                 modern
                 and params["name"] != "register"
@@ -1409,6 +1427,7 @@ class Server:
                 )
             ):
                 problem = "modern tool calls require an explicit session or sessionId metadata"
+                site = "arguments.session"
             response = None
             failure = None
             if not problem:
@@ -1441,6 +1460,7 @@ class Server:
                         params["name"],
                         arguments.get("scope", "project"),
                         failure or mailbox.MailboxError("invalid request"),
+                        site=site,
                     )
                     prompt = mailbox.feedback_request(self.base, peer)
                     if prompt:
