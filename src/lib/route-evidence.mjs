@@ -41,7 +41,13 @@ const NON_QUALITY_OUTCOMES = new Set([
   "provider_quota_exhausted",
 ]);
 
-const FAILURE_STATUSES = new Set(["FAILED", "FAILURE", "PARTIAL", "VERIFICATION_FAILED"]);
+const FAILURE_STATUSES = new Set([
+  "FAILED",
+  "FAILURE",
+  "PARTIAL",
+  "VERIFICATION_FAILED",
+  "TIMED_OUT",
+]);
 
 const PRIOR_META_KEYS = new Set([
   "engine",
@@ -262,6 +268,11 @@ function extractVerification(result) {
   let isFailed = false;
   let isSeen = false;
   for (const verification of [result.verification, review.verification]) {
+    if (verification === true) {
+      isSeen = true;
+      isPassed = true;
+      continue;
+    }
     if (verification === false) {
       isSeen = true;
       isFailed = true;
@@ -269,7 +280,9 @@ function extractVerification(result) {
     }
     if (typeof verification === "string") {
       isSeen = true;
-      if (FAILURE_STATUSES.has(verification.trim().toUpperCase())) isFailed = true;
+      const status = verification.trim().toUpperCase();
+      if (FAILURE_STATUSES.has(status)) isFailed = true;
+      if (["PASSED", "PASS", "OK"].includes(status)) isPassed = true;
       continue;
     }
     if (!isPlainObject(verification)) continue;
@@ -461,7 +474,12 @@ function costStats(items) {
 
 function qualityStats(items) {
   const quality = items.filter((item) => item.quality);
+  const passed = quality.filter((item) => item.verification === "passed").length;
+  const failed = quality.filter((item) => item.verification === "failed").length;
   return {
+    verification_passed_runs: passed,
+    verification_failed_runs: failed,
+    verification_unknown_runs: quality.length - passed - failed,
     accepted_runs: quality.filter((item) => item.accepted).length,
     completed_not_accepted_runs: quality.filter((item) => item.completed && !item.accepted).length,
     completed_runs: quality.filter((item) => item.completed).length,
@@ -631,6 +649,10 @@ function formatNumber(value, digits = 4) {
   return typeof value === "number" && Number.isFinite(value) ? value.toFixed(digits) : "unknown";
 }
 
+function verificationSummary(stats) {
+  return `  checks: passed=${stats.verification_passed_runs} failed=${stats.verification_failed_runs} unknown=${stats.verification_unknown_runs}`;
+}
+
 function formatHuman(report) {
   const lines = [
     "Route evidence (local only, read-only)",
@@ -659,6 +681,7 @@ function formatHuman(report) {
         : `${row.local.cost_usd.toFixed(4)} USD (${row.local.cost_kind})`;
     lines.push(
       `  local: quality=${row.local.quality_runs} completed=${row.local.completed_runs} accepted=${row.local.accepted_runs} cost=${cost}`,
+      verificationSummary(row.local),
     );
   }
   lines.push("", "Coverage:");
@@ -681,6 +704,7 @@ function formatHuman(report) {
     `  completed=${local.completed_runs} accepted=${local.accepted_runs} completed_not_accepted=${local.completed_not_accepted_runs}`,
   );
   lines.push(
+    verificationSummary(local),
     `  retried=${local.retried_runs} resumed=${local.resumed_runs} unknown_cost=${local.unknown_cost_runs}`,
   );
   lines.push(
@@ -689,8 +713,7 @@ function formatHuman(report) {
   );
   lines.push(`  matched task IDs: ${local.matched_task_ids.join(", ") || "none"}`);
   lines.push(`  mixed harness task IDs: ${local.mixed_harness_task_ids.join(", ") || "none"}`);
-  for (const unknown of [...report.unknowns, ...local.unknowns])
-    lines.push(`  unknown: ${unknown}`);
+  for (const unknown of report.unknowns) lines.push(`  unknown: ${unknown}`);
   lines.push("", "Read-only evidence; no automatic route switching.");
   return lines.join("\n");
 }

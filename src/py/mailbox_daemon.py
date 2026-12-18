@@ -291,6 +291,24 @@ def runtime_bundle(base: Path) -> Path:
     return destination / "scripts/mailbox_daemon.py"
 
 
+def pin_login_runtime(base: Path, script: Path) -> None:
+    """Keep launchd's cached command stable across setup and hook-driven upgrades."""
+    directory = daemon_base(base)
+    link = directory / "login-runtime"
+    bundle = script.parents[1]
+    if bundle.parent != directory / "runtimes" or bundle.is_symlink() or not script.is_file():
+        raise ValueError("invalid login runtime")
+    if link.is_symlink():
+        if link.readlink() == bundle.absolute():
+            return
+    elif link.exists():
+        raise FileExistsError(link)
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        staged = Path(temp) / link.name
+        staged.symlink_to(bundle.absolute(), target_is_directory=True)
+        staged.replace(link)
+
+
 def private_directory(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.is_symlink() or path.stat().st_uid != os.getuid():
@@ -1142,6 +1160,13 @@ def ensure_running(base: Path, port: int = 0, *, startup_timeout: float = 15) ->
                 raise mailbox.MailboxError(
                     "daemon startup failed; check its private log or endpoint conflict; no unrelated process was stopped"
                 )
+            # Only follow a successful replacement, never opt a new root into login startup.
+            directory = daemon_base(base)
+            if (directory / "login-runtime").is_symlink():
+                with contextlib.suppress(OSError, ValueError, RecursionError):
+                    if live["runtimeRevision"] == runtime_revision_for(base):
+                        script = directory / "runtimes" / live["runtimeRevision"] / "scripts/mailbox_daemon.py"
+                        pin_login_runtime(base, script)
     with contextlib.suppress(OSError, RecursionError):
         # Warm the revision cache outside the startup lock: callers compare it right after this returns,
         # and a source hiccup here must never fail a daemon that is already live.

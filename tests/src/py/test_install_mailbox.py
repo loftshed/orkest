@@ -791,6 +791,31 @@ class InstallMailboxTests(unittest.TestCase):
         self.assertEqual((self.base / ".codex/skills/chief").resolve(), (self.base / ".agents/skills/chief").resolve())
         self.assertFalse((self.base / ".claude/skills/chief").exists())
 
+    @mock.patch.object(sys, "platform", "darwin")
+    def test_cached_login_command_tracks_new_bundle_without_reloading(self):
+        root = self.base / "cache/mailbox-v1"
+        directory = mailbox_daemon.daemon_base(root)
+        plist = self.base / "Library/LaunchAgents/dev.loftshed.agent-mailbox.plist"
+
+        def install(revision, dry_run=False):
+            script = directory / "runtimes" / revision / "scripts/mailbox_daemon.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("# daemon")
+            with mock.patch.object(mailbox_daemon, "runtime_bundle", return_value=script):
+                installer.install_login_startup(self.base, root, script, stdio=False, dry_run=dry_run)
+            return script
+
+        old = install("old")
+        cached = Path(plistlib.loads(plist.read_bytes())["ProgramArguments"][1])
+        self.assertEqual(cached.resolve(), old.resolve())
+        install("preview", dry_run=True)
+        self.assertEqual(cached.resolve(), old.resolve())
+        new = install("new")
+        installer.prune_daemon_runtimes(root, grace_seconds=0)
+        self.assertEqual(cached.resolve(), new.resolve())
+        self.assertTrue(cached.is_file())
+        self.assertFalse(old.exists())
+
     def test_backup_rotation_keeps_newest_and_prunes_inactive_daemon_runtimes(self):
         import os
         import time

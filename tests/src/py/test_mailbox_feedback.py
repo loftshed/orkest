@@ -56,6 +56,13 @@ class MailboxFeedbackTests(unittest.TestCase):
         }
         return FEEDBACK.submit(self.base, self.peer, **(arguments | changes))
 
+    def test_rejected_route_setup_is_distinct_from_delivery_and_other_bad_requests(self):
+        for operation in ("attach-wake-route", "send"):
+            FEEDBACK.observe(self.base, self.peer, category="delivery", code="invalid_request", operation=operation)
+        summary = FEEDBACK.summary(self.base, peer=self.peer)
+        self.assertEqual(summary["wakeSignalsByHarness"], {"codex": {"wake_route_setup_rejected": 1}})
+        self.assertEqual(summary["signals"], {"invalid_request": 2})
+
     def test_wake_reports_are_directional_and_deduplicated(self):
         for operation in ("wake-send", "wake-receive"):
             for _ in range(2):

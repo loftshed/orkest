@@ -14,6 +14,7 @@ import {
   migrateLegacyDirectory,
   migrateLegacyState,
   parseCleanupArgs,
+  pruneDaemonRuntimes,
   pruneDisposableWorktrees,
   pruneStaleLocks,
   resolveCleanupPaths,
@@ -256,6 +257,30 @@ describe("ork cleanup (Slice 1D)", () => {
     expect(keptByName["wt-unmerged"]).toBe("unmerged_commits");
     expect(keptByName["wt-recent"]).toBe("within_grace_window");
     expect(keptByName["wt-active-run"]).toBe("active_run");
+  });
+
+  it("keeps the login runtime when it differs from the running daemon", () => {
+    const cache = path.join(fakeHome, ".cache", "orchestrate");
+    const daemon = path.join(cache, "mailbox-daemon-v1");
+    const runtimes = path.join(daemon, "runtimes");
+    for (const name of ["active", "login", "obsolete"]) {
+      const directory = path.join(runtimes, name);
+      fs.mkdirSync(directory, { recursive: true });
+      setOldMtime(directory, 7200);
+    }
+    fs.writeFileSync(
+      path.join(daemon, "state.json"),
+      JSON.stringify({ runtimeRevision: "active" }),
+    );
+    const link = path.join(daemon, "login-runtime");
+    fs.symlinkSync(path.join(runtimes, "login"), link, "dir");
+    for (const dryRun of [true, false]) {
+      expect(pruneDaemonRuntimes(cache, { dryRun }).pruned).toEqual([
+        path.join(runtimes, "obsolete"),
+      ]);
+      expect(fs.existsSync(link)).toBe(true);
+      expect(fs.existsSync(path.join(runtimes, "obsolete"))).toBe(dryRun);
+    }
   });
 
   it("rotates .mailbox-bak.* backups, prunes share backups, and prunes inactive staged daemon runtimes", () => {
