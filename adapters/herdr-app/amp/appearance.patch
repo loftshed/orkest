@@ -1,5 +1,5 @@
 diff --git a/amp-orkest/main.js b/amp-orkest/main.js
-index 782baa7..38b082b 100644
+index 782baa7..11d5e41 100644
 --- a/amp-orkest/main.js
 +++ b/amp-orkest/main.js
 @@ -3,7 +3,7 @@
@@ -1457,9 +1457,6 @@ index 782baa7..38b082b 100644
 -          .font_semibold()
 -          .text_color(id === "waiting" ? t.blocked : t.foreground)
 -          .child(title),
--      )
--      .when(!open && items.some((item) => item.current), (el) =>
--        el.child(this.agentLabel("Current", t.accent)),
 +        this.etched(
 +          div()
 +            .flex_none()
@@ -1469,6 +1466,9 @@ index 782baa7..38b082b 100644
 +            .child(isSpaceGroup ? title : title.toUpperCase()),
 +        ),
        )
+-      .when(!open && items.some((item) => item.current), (el) =>
+-        el.child(this.agentLabel("Current", t.accent)),
+-      )
 -      .child(div().text_size(TYPE.meta).text_color(t.muted).child(String(items.length)));
 +      .child(ampGrooves(p, 4))
 +      .when(!open && items.some(item => item.current), el =>
@@ -2503,7 +2503,7 @@ index 782baa7..38b082b 100644
    }
  
    renderMission(t) {
-@@ -2718,140 +3856,511 @@ export default class OrkestMod extends View {
+@@ -2718,136 +3856,523 @@ export default class OrkestMod extends View {
    }
  
    renderQuotaCell(label, percent, reset, resetAt, acc, t) {
@@ -2518,7 +2518,7 @@ index 782baa7..38b082b 100644
 +    const isLow = value != null && value <= 20;
 +    const isMid = value != null && value > 20 && value <= 50;
 +    const barColor = isLow ? t.blocked : isMid ? p.lcdPeak : p.lcdPhosphor;
-+    const valueColor = isLow ? t.blocked : isMid ? p.lcdPeak : t.foreground;
++    const valueColor = isLow ? t.blocked : isMid ? p.lcdPeak : p.lcdInkFocus;
 +    const missing = cell.status === "No data" ? "N/A" : "…";
 +    const text = value == null ? missing : `${value}%`;
 +    const detail = [
@@ -2535,108 +2535,131 @@ index 782baa7..38b082b 100644
 -      cell.countdown && isStandard
 -        ? cell.countdown
 -        : [label, cell.countdown].filter(Boolean).join(" · ");
-+    const winTag = String(label || "").toUpperCase();
-+    const isStandardWin = winTag === "5H" || winTag === "7D";
-+    const countdown = cell.countdown ? cell.countdown.toUpperCase() : "—";
-+
-     return h_flex()
+-    return h_flex()
 -      .flex_1()
 -      .min_w(0)
 -      .h(24)
 -      .px(5)
 -      .gap(4)
-+      .w_full()
-+      .h(20)
-       .items_center()
+-      .items_center()
 -      .rounded(6)
 -      .bg(t.canvas)
-       .tooltip(detail)
-       .accessibility_label(detail)
-+      // Col 1: Window tag aligned to the card's 23px title rail (16px icon + 7px gap).
-       .child(
+-      .tooltip(detail)
+-      .accessibility_label(detail)
+-      .child(
 -        div().flex_none().text_size(TYPE.meta).font_medium().text_color(t.muted).child(caption),
 -      )
-+        this.etched(
-+          div()
-+            .flex_none()
-+            .when(isStandardWin, (el) => el.w(23))
-+            .when(!isStandardWin, (el) => el.min_w(23).max_w(88).pr(6).truncate())
-+            .text_size(10.5)
-+            .font_semibold()
-+            .text_color(t.muted)
-+            .child(winTag),
-+        ),
-+      )
-+      // Col 2: Clean recessed horizontal VU bar — starts dead-aligned under the account title.
++    const winTag = String(label || "").toUpperCase();
++    const isStandardWin = winTag === "5H" || winTag === "7D";
++    const countdown = cell.countdown ? cell.countdown.toUpperCase() : "—";
++    const segCount = 18;
++    const litSegments =
++      value == null
++        ? 0
++        : Math.max(value > 0 ? 1 : 0, Math.round((Math.min(100, value) / 100) * segCount));
++
++    return div()
++      .w_full()
++      .rounded(2)
++      .border_r_1()
++      .border_b_1()
++      .border_color(p.vfdCellBorder)
        .child(
-         div()
-           .flex_1()
+-        div()
+-          .flex_1()
 -          .min_w(0)
 -          .h(9)
 -          .rounded(4)
 -          .bg(t.border)
-+          .min_w(48)
-+          .h(6)
-+          .rounded(1.5)
-+          .bg(p.lcdBg)
-+          .border_1()
-+          .border_color(p.rowSubtleBorder)
+-          .when(value > 0, (el) =>
+-            el.child(
++        h_flex()
++          .relative()
 +          .overflow_hidden()
-           .when(value > 0, (el) =>
-             el.child(
++          .w_full()
++          .h(22)
++          .px(7)
++          .items_center()
++          .rounded(2)
++          .border_t_1()
++          .border_l_1()
++          .border_color(p.lcdInsetDark)
++          .bg(p.lcdBg)
++          .tooltip(detail)
++          .accessibility_label(detail)
++          .child(ampVfdGlassBg(p, { cell: true }))
++          .child(
++            this.etched(
                div()
 -                .w(value + "%")
-+                .w(`${Math.max(4, Math.min(100, value))}%`)
-                 .h_full()
+-                .h_full()
 -                .rounded(4)
 -                .bg(tone),
-+                .rounded(1)
-+                .bg(barColor),
++                .flex_none()
++                .when(isStandardWin, (el) => el.w(20))
++                .when(!isStandardWin, (el) => el.min_w(20).max_w(84).pr(6).truncate())
++                .text_size(9)
++                .font_semibold()
++                .text_color(p.lcdUnitIdle)
++                .child(winTag),
++            ),
++          )
++          .child(
++            h_flex()
++              .flex_1()
++              .min_w(48)
++              .h(6)
++              .gap(1.5)
++              .items_center()
++              .children(
++                Array.from({ length: segCount }, (_, segIdx) =>
++                  div()
++                    .flex_1()
++                    .h_full()
++                    .rounded(0.5)
++                    .bg(segIdx < litSegments ? barColor : p.vfdSegmentOff),
++                ),
++              ),
++          )
++          .child(
++            this.etched(
++              div()
++                .flex_none()
++                .w(36)
++                .pl(6)
++                .flex()
++                .justify_end()
++                .text_size(10.5)
++                .font_bold()
++                .text_color(value == null ? p.lcdUnitIdle : valueColor)
++                .child(text),
++            ),
++          )
++          .child(
++            this.etched(
++              div()
++                .flex_none()
++                .w(50)
++                .pl(6)
++                .flex()
++                .justify_end()
++                .text_size(9)
++                .font_medium()
++                .text_color(cell.countdown ? p.lcdUnitIdle : p.lcdOff)
++                .child(countdown),
              ),
            ),
-       )
-+      // Col 3: Fixed-width right-aligned percentage (legible 11.5px bold mono).
-       .child(
--        div()
--          .text_size(TYPE.meta)
-+        this.etched(
-+          div()
-+            .flex_none()
-+            .w(42)
-+            .pl(8)
-+            .flex()
-+            .justify_end()
-+            .text_size(11.5)
-+            .font_bold()
-+            .text_color(value == null ? t.dim : valueColor)
-+            .child(text),
-+        ),
-+      )
-+      // Col 4: Fixed-width right-aligned reset countdown so every bar shares one right rail.
-+      .child(
-+        this.etched(
-+          div()
-+            .flex_none()
-+            .w(56)
-+            .pl(8)
-+            .flex()
-+            .justify_end()
-+            .text_size(10.5)
-+            .font_medium()
-+            .text_color(cell.countdown ? t.dim : p.ledOff)
-+            .child(countdown),
-+        ),
 +      );
 +  }
 +
-+  // Compact single-line 5-cell hourly burst gauge (1 LED cell per hour of the 5h window).
++  // Compact single-line 5-cell hourly VFD burst gauge (1 LED cell per hour of the 5h window).
 +  renderFiveHourGauge(acc, hasFive, t) {
 +    const p = ampPalette(t);
 +    const isNarrow = this.deckWidth > 0 && this.deckWidth < 310;
-+    const slotW = isNarrow ? 68 : 74;
++    const slotW = isNarrow ? 66 : 72;
 +    // Preserve identical 7D bar rail width on accounts without a 5h window (e.g. Codex) without fake labels.
 +    if (!hasFive) {
-+      return div().w(slotW).h(20).flex_none();
++      return div().w(slotW).h(18).flex_none();
 +    }
 +
 +    const cell = quotaWindow(acc.fiveHour, acc.isRemaining, acc.fiveReset, acc.fiveResetAt);
@@ -2656,8 +2679,8 @@ index 782baa7..38b082b 100644
 +      : isMid
 +        ? p.lcdPeak
 +        : isIdleFull
-+          ? t.dim
-+          : t.muted;
++          ? p.lcdUnitIdle
++          : p.lcdUnitFocus;
 +    const missing = cell.status === "No data" ? "N/A" : "…";
 +    const text = value == null ? missing : `${value}%`;
 +    const litCells = value == null ? 0 : Math.max(value > 0 ? 1 : 0, Math.round((Math.min(100, value) / 100) * 5));
@@ -2672,7 +2695,7 @@ index 782baa7..38b082b 100644
 +
 +    return h_flex()
 +      .w(slotW)
-+      .h(20)
++      .h(18)
 +      .flex_none()
 +      .items_center()
 +      .justify_between()
@@ -2681,25 +2704,26 @@ index 782baa7..38b082b 100644
 +      .accessibility_label(detail)
 +      .child(
 +        this.etched(
-+          div().flex_none().text_size(9).font_semibold().text_color(t.dim).child("5H"),
++          div().flex_none().text_size(8.5).font_semibold().text_color(p.lcdUnitIdle).child("5H"),
 +        ),
-+      )
-+      .child(
+       )
+       .child(
+-        div()
+-          .text_size(TYPE.meta)
 +        h_flex()
            .flex_none()
 -          .font_semibold()
 -          .text_color(value == null ? t.muted : valueColor)
 -          .child(text),
 +          .items_center()
-+          .gap(1.5)
++          .gap(1)
 +          .children(
 +            Array.from({ length: 5 }, (_, idx) =>
 +              div()
 +                .w(2.5)
-+                .h(9)
++                .h(7.5)
 +                .rounded(0.5)
-+                .bg(idx < litCells ? pipColor : p.lcdBg)
-+                .when(idx >= litCells, (pip) => pip.border_1().border_color(p.rowSubtleBorder)),
++                .bg(idx < litCells ? pipColor : p.vfdSegmentOff),
 +            ),
 +          ),
 +      )
@@ -2707,18 +2731,19 @@ index 782baa7..38b082b 100644
 +        this.etched(
 +          div()
 +            .flex_none()
-+            .w(25)
++            .w(24)
 +            .flex()
 +            .justify_end()
-+            .text_size(10)
++            .text_size(9.5)
 +            .font_semibold()
-+            .text_color(value == null ? t.dim : valueColor)
++            .text_color(value == null ? p.lcdUnitIdle : valueColor)
 +            .child(text),
 +        ),
-+      );
-+  }
-+
-+  // Single-line primary 7d weekly fuel bar with even-pace tick, % and reset countdown on one baseline.
+       );
+   }
+ 
+-  renderQuotaPool(acc, t) {
++  // Single-line primary 7d weekly 20-segment VFD bar graph with even-pace needle, % and reset countdown.
 +  renderWeeklyGauge(acc, t) {
 +    const p = ampPalette(t);
 +    const isNarrow = this.deckWidth > 0 && this.deckWidth < 330;
@@ -2727,12 +2752,12 @@ index 782baa7..38b082b 100644
 +    const isLow = value != null && value <= 20;
 +    const isMid = value != null && value > 20 && value <= 50;
 +    const barColor = isLow ? t.blocked : isMid ? p.lcdPeak : p.lcdPhosphor;
-+    const valueColor = isLow ? t.blocked : isMid ? p.lcdPeak : t.foreground;
++    const valueColor = isLow ? t.blocked : isMid ? p.lcdPeak : p.lcdInkFocus;
 +    const missing = cell.status === "No data" ? "N/A" : "…";
 +    const text = value == null ? missing : `${value}%`;
 +    const countdown = cell.countdown ? cell.countdown.toUpperCase() : "—";
 +    const pacePct = Number.isFinite(acc.pacePct)
-+      ? Math.max(0, Math.min(100, Math.round(acc.pacePct)))
++      ? Math.max(2, Math.min(98, Math.round(acc.pacePct)))
 +      : null;
 +    const showPaceTick = pacePct !== null && pacePct > 3 && pacePct < 97;
 +    const surplus = Number.isFinite(acc.surplusPts) ? Math.round(acc.surplusPts) : null;
@@ -2744,11 +2769,16 @@ index 782baa7..38b082b 100644
 +    ]
 +      .filter(Boolean)
 +      .join(" · ");
++    const segCount = 20;
++    const litSegments =
++      value == null
++        ? 0
++        : Math.max(value > 0 ? 1 : 0, Math.round((Math.min(100, value) / 100) * segCount));
 +
 +    return h_flex()
 +      .flex_1()
 +      .min_w(0)
-+      .h(20)
++      .h(18)
 +      .items_center()
 +      .tooltip(detail)
 +      .accessibility_label(detail)
@@ -2757,42 +2787,39 @@ index 782baa7..38b082b 100644
 +          div()
 +            .w(18)
 +            .flex_none()
-+            .text_size(10)
++            .text_size(9)
 +            .font_semibold()
-+            .text_color(t.muted)
++            .text_color(p.lcdUnitIdle)
 +            .child("7D"),
 +        ),
 +      )
 +      .child(
-+        div()
++        h_flex()
 +          .relative()
 +          .flex_1()
-+          .min_w(44)
++          .min_w(48)
 +          .h(6)
-+          .rounded(1.5)
-+          .bg(p.lcdBg)
-+          .border_1()
-+          .border_color(p.rowSubtleBorder)
-+          .overflow_hidden()
-+          .when(value > 0, (track) =>
-+            track.child(
++          .gap(1.5)
++          .items_center()
++          .children(
++            Array.from({ length: segCount }, (_, segIdx) =>
 +              div()
-+                .w(`${Math.max(4, Math.min(100, value))}%`)
++                .flex_1()
 +                .h_full()
-+                .rounded(1)
-+                .bg(barColor),
++                .rounded(0.5)
++                .bg(segIdx < litSegments ? barColor : p.vfdSegmentOff),
 +            ),
 +          )
 +          .when(showPaceTick, (track) =>
 +            track.child(
 +              div()
 +                .absolute()
-+                .top(0)
-+                .bottom(0)
++                .top(-1)
++                .bottom(-1)
 +                .left(`${pacePct}%`)
 +                .w(1.5)
-+                .bg(t.foreground)
-+                .opacity(0.75),
++                .bg(p.lcdInkFocus)
++                .opacity(0.85),
 +            ),
 +          ),
 +      )
@@ -2800,13 +2827,13 @@ index 782baa7..38b082b 100644
 +        this.etched(
 +          div()
 +            .flex_none()
-+            .w(36)
++            .w(34)
 +            .pl(6)
 +            .flex()
 +            .justify_end()
-+            .text_size(11)
++            .text_size(10.5)
 +            .font_bold()
-+            .text_color(value == null ? t.dim : valueColor)
++            .text_color(value == null ? p.lcdUnitIdle : valueColor)
 +            .child(text),
 +        ),
 +      )
@@ -2818,15 +2845,14 @@ index 782baa7..38b082b 100644
 +            .pl(6)
 +            .flex()
 +            .justify_end()
-+            .text_size(9.5)
++            .text_size(9)
 +            .font_medium()
-+            .text_color(cell.countdown ? t.dim : p.ledOff)
++            .text_color(cell.countdown ? p.lcdUnitIdle : p.lcdOff)
 +            .child(countdown),
 +        ),
-       );
-   }
- 
--  renderQuotaPool(acc, t) {
++      );
++  }
++
 +  groupQuotaByProvider(windows) {
 +    const groups = [];
 +    const byKey = new Map();
@@ -2870,8 +2896,7 @@ index 782baa7..38b082b 100644
 -      .flex_none()
 -      .px(GUTTER)
 -      .py(6)
-+      .pt(6)
-       .gap(4)
+-      .gap(4)
 -      .border_b_1()
 -      .border_color(t.border)
 -      .child(
@@ -2902,14 +2927,13 @@ index 782baa7..38b082b 100644
 -        el.child(div().text_size(TYPE.meta).text_color(t.muted).child("No data")),
 -      )
 -      .when(isStandard && !acc.unavailable, (el) =>
-+      .border_t_1()
-+      .border_color(p.rowSubtleBorder)
++      .gap(3)
 +      .when(Boolean(subLabel || showItemAge), (el) =>
          el.child(
            h_flex()
              .w_full()
 -            .items_start()
-+            .h(16)
++            .h(14)
              .gap(8)
 -            .when(hasFive, (line) =>
 -              line.child(
@@ -2922,10 +2946,10 @@ index 782baa7..38b082b 100644
 +                  .flex_1()
 +                  .min_w(0)
 +                  .truncate()
-+                  .text_size(10.5)
-+                  .font_medium()
++                  .text_size(9.5)
++                  .font_semibold()
 +                  .text_color(t.muted)
-+                  .child(subLabel || acc.label),
++                  .child(String(subLabel || acc.label).toUpperCase()),
                ),
              )
 -            .when(hasWeek, (line) =>
@@ -2936,7 +2960,7 @@ index 782baa7..38b082b 100644
 +                this.etched(
 +                  div()
 +                    .flex_none()
-+                    .text_size(9.5)
++                    .text_size(9)
 +                    .font_medium()
 +                    .text_color(status === "Stale" ? t.accent : t.dim)
 +                    .tooltip("Monitor · " + age)
@@ -2948,11 +2972,12 @@ index 782baa7..38b082b 100644
        )
 -      .children(
 -        other.map((item) =>
+-          h_flex()
 +      .when(Boolean(status && status !== "Stale"), (el) =>
 +        el.child(
 +          this.etched(
 +            div()
-+              .text_size(10)
++              .text_size(9.5)
 +              .font_semibold()
 +              .text_color(t.accent)
 +              .child(status.toUpperCase()),
@@ -2961,16 +2986,17 @@ index 782baa7..38b082b 100644
 +      )
 +      .when(!isStandard && other.length === 0 && !acc.unavailable, (el) =>
 +        el.child(
-+          this.etched(div().text_size(10).text_color(t.dim).child("NO DATA")),
++          this.etched(div().text_size(9.5).text_color(t.dim).child("NO DATA")),
 +        ),
 +      )
 +      .when(hasWeek && !acc.unavailable, (el) =>
 +        el.child(
-           h_flex()
++          div()
              .w_full()
-+            .h(20)
-+            .items_center()
-+            .child(this.renderWeeklyGauge(acc, t))
++            .rounded(2)
++            .border_r_1()
++            .border_b_1()
++            .border_color(p.vfdCellBorder)
              .child(
 -              this.renderQuotaCell(
 -                item.windowLabel,
@@ -2979,14 +3005,31 @@ index 782baa7..38b082b 100644
 -                item.resetAt,
 -                acc,
 -                t,
-+              div()
-+                .w(1)
-+                .h(12)
-+                .mx(isNarrow ? 5 : 7)
-+                .flex_none()
-+                .bg(hasFive ? p.rowSubtleBorder : "#00000000"),
-+            )
-+            .child(this.renderFiveHourGauge(acc, hasFive, t)),
++              h_flex()
++                .relative()
++                .overflow_hidden()
++                .w_full()
++                .h(22)
++                .px(7)
++                .items_center()
++                .rounded(2)
++                .border_t_1()
++                .border_l_1()
++                .border_color(p.lcdInsetDark)
++                .bg(p.lcdBg)
++                .hover((s) => s.bg(p.lcdSlotHover))
++                .child(ampVfdGlassBg(p, { cell: true }))
++                .child(this.renderWeeklyGauge(acc, t))
++                .child(
++                  div()
++                    .w(1)
++                    .h(12)
++                    .mx(isNarrow ? 5 : 7)
++                    .flex_none()
++                    .bg(hasFive ? p.lcdDivider : "#00000000"),
++                )
++                .child(this.renderFiveHourGauge(acc, hasFive, t)),
++            ),
 +        ),
 +      )
 +      .when(!hasWeek && hasFive && !acc.unavailable, (el) =>
@@ -3009,12 +3052,12 @@ index 782baa7..38b082b 100644
 +                  acc,
 +                  t,
 +                ),
-               ),
-             ),
-         ),
-       );
-   }
- 
++              ),
++            ),
++        ),
++      );
++  }
++
 +  renderQuotaProviderGroup(group, t) {
 +    const p = ampPalette(t);
 +    const icon = harnessIconSpec(group.provider);
@@ -3029,75 +3072,56 @@ index 782baa7..38b082b 100644
 +      .w_full()
 +      .flex_none()
 +      .px(GUTTER)
-+      .pb(6)
++      .py(7)
++      .gap(6)
++      .border_b_1()
++      .border_color(p.rowSubtleBorder)
 +      .child(
-+        v_flex()
++        h_flex()
 +          .w_full()
-+          .px(10)
-+          .py(8)
++          .h(16)
 +          .gap(6)
-+          .rounded(2)
-+          .bg(p.cardBg)
-+          .border_1()
-+          .border_color(p.cardBorder)
++          .items_center()
 +          .child(
 +            h_flex()
-+              .w_full()
-+              .h(18)
-+              .gap(8)
++              .w(14)
++              .flex_none()
 +              .items_center()
-+              .child(
-+                h_flex()
-+                  .min_w(0)
-+                  .flex_1()
-+                  .gap(7)
-+                  .items_center()
-+                  .child(
-+                    h_flex()
-+                      .w(16)
-+                      .flex_none()
-+                      .items_center()
-+                      .justify_center()
-+                      .child(this.renderHarnessIcon(icon.icon, icon.tint, 14, t.muted)),
-+                  )
-+                  .child(
-+                    this.etched(
-+                      div()
-+                        .min_w(0)
-+                        .truncate()
-+                        .text_size(11.5)
-+                        .font_bold()
-+                        .text_color(t.foreground)
-+                        .child(group.title),
-+                    ),
-+                  ),
-+              )
-+              .when(Boolean(groupAge), (el) =>
-+                el.child(
-+                  this.etched(
-+                    div()
-+                      .flex_none()
-+                      .text_size(9.5)
-+                      .font_medium()
-+                      .text_color(anyStale ? t.accent : t.dim)
-+                      .tooltip("Monitor · " + groupAge)
-+                      .child((anyStale ? "STALE · " + groupAge : groupAge).toUpperCase()),
-+                  ),
-+                ),
-+              ),
++              .justify_center()
++              .child(this.renderHarnessIcon(icon.icon, icon.tint, 13, t.muted)),
 +          )
-+          .children(
-+            group.items.map(({ acc, subLabel }) =>
-+              this.renderQuotaPoolEntry(acc, subLabel, groupAge, t),
++          .child(
++            this.etched(
++              div()
++                .flex_none()
++                .text_size(10.5)
++                .font_bold()
++                .text_color(t.foreground)
++                .child(String(group.title).toUpperCase()),
 +            ),
++          )
++          .child(div().flex_1().h(1).bg(p.rowSubtleBorder).opacity(0.65))
++          .when(Boolean(groupAge), (el) =>
++            el.child(
++              this.etched(
++                div()
++                  .flex_none()
++                  .text_size(9)
++                  .font_medium()
++                  .text_color(anyStale ? t.accent : t.dim)
++                  .tooltip("Monitor · " + groupAge)
++                  .child((anyStale ? "STALE · " + groupAge : groupAge).toUpperCase()),
+               ),
+             ),
 +          ),
-+      );
-+  }
-+
-   walletReading(id) {
-     const local = parseJsonSafe(localStorage.getItem(`orkest.balance.${id}`));
-     const reading = latestBalance(local, this.externalBalances.get(id));
-@@ -2905,124 +4414,147 @@ export default class OrkestMod extends View {
++      )
++      .children(
++        group.items.map(({ acc, subLabel }) =>
++          this.renderQuotaPoolEntry(acc, subLabel, groupAge, t),
+         ),
+       );
+   }
+@@ -2905,19 +4430,20 @@ export default class OrkestMod extends View {
    }
  
    renderApiWallet(wallet, t) {
@@ -3113,223 +3137,148 @@ index 782baa7..38b082b 100644
        .flex_none()
        .px(GUTTER)
 -      .py(6)
--      .gap(4)
--      .border_b_1()
++      .py(7)
+       .gap(4)
+       .border_b_1()
 -      .border_color(t.border)
-+      .pb(6)
++      .border_color(p.rowSubtleBorder)
        .child(
--        h_flex()
-+        v_flex()
+         h_flex()
            .w_full()
--          .items_center()
--          .justify_between()
--          .gap(6)
--          .child(
--            this.control(`billing-${wallet.id}`, t)
--              .flex()
--              .items_center()
+@@ -2928,36 +4454,56 @@ export default class OrkestMod extends View {
+             this.control(`billing-${wallet.id}`, t)
+               .flex()
+               .items_center()
 -              .h(CONTROL_HEIGHT)
--              .accessibility_label("Open " + wallet.label + " billing dashboard")
++              .h(20)
++              .rounded(2)
+               .accessibility_label("Open " + wallet.label + " billing dashboard")
 -              .text_size(TYPE.meta)
 -              .font_medium()
 -              .text_color(t.working)
--              .tooltip("Open billing dashboard")
--              .hover((el) => el.text_color(t.accent))
--              .on_click((_event, cx) => cx.open_url(wallet.url))
++              .text_size(10.5)
++              .font_bold()
++              .text_color(t.foreground)
+               .tooltip("Open billing dashboard")
+               .hover((el) => el.text_color(t.accent))
+               .on_click((_event, cx) => cx.open_url(wallet.url))
 -              .child(`${wallet.label} ↗`),
--          )
-+          .px(10)
-+          .py(8)
-+          .gap(5)
-+          .rounded(2)
-+          .bg(p.cardBg)
-+          .border_1()
-+          .border_color(p.cardBorder)
++              .child(`${wallet.label.toUpperCase()} ↗`),
+           )
            .child(
              h_flex()
 -              .gap(6)
-+              .w_full()
++              .gap(8)
                .items_center()
--              .when(!isEditing && !balance, (el) =>
--                el.child(
+               .when(!isEditing && !balance, (el) =>
+                 el.child(
 -                  div()
 -                    .text_size(TYPE.meta)
 -                    .text_color(t.muted)
 -                    .tooltip("API keys cannot read your balance. Open billing to check it.")
 -                    .child("Not set"),
--                ),
--              )
--              .when(!isEditing && Boolean(balance), (el) =>
--                el.child(div().text_size(TYPE.body).font_semibold().child(balance.amount)),
-+              .justify_between()
-+              .gap(6)
-+              .child(
-+                this.control(`billing-${wallet.id}`, t)
-+                  .flex()
-+                  .items_center()
-+                  .h(22)
-+                  .rounded(2)
-+                  .accessibility_label("Open " + wallet.label + " billing dashboard")
-+                  .text_size(12)
-+                  .font_semibold()
-+                  .text_color(t.foreground)
-+                  .tooltip("Open billing dashboard")
-+                  .hover((el) => el.text_color(t.accent))
-+                  .on_click((_event, cx) => cx.open_url(wallet.url))
-+                  .child(`${wallet.label} ↗`),
++                  this.etched(
++                    div()
++                      .text_size(9.5)
++                      .text_color(t.dim)
++                      .tooltip("API keys cannot read your balance. Open billing to check it.")
++                      .child("NOT SET"),
++                  ),
+                 ),
                )
-               .child(
--                this.renderQuietButton(
--                  `edit-${wallet.id}`,
--                  isEditing ? "Cancel" : action,
--                  t,
--                  (_ev, cx) => {
--                    this.editingWallet = isEditing ? null : key;
--                    const editor = balanceEditor(reading);
--                    this.balanceCurrency = editor.currency;
--                    this.balanceInput.set_value(editor.amount);
--                    if (!isEditing) this.balanceInput.focus();
--                    cx.notify();
--                  },
--                ),
--              ),
--          ),
--      )
--      .when(wallet.id === "gemini", (row) =>
--        row.child(
--          div().text_size(TYPE.meta).text_color(t.muted).child("Prepaid + eligible credits"),
--        ),
--      )
--      .when(isEditing, (row) =>
--        row.child(
--          h_flex()
--            .w_full()
--            .gap(6)
--            .items_center()
--            .children(
--              [...new Set(["USD", "CAD", this.balanceCurrency])].map((currency) =>
--                this.renderQuietButton(
--                  `currency-${wallet.id}-${currency}`,
--                  currency,
--                  t,
--                  (_event, cx) => {
--                    this.balanceCurrency = currency;
--                    this.balanceInput.focus();
--                    cx.notify();
--                  },
--                  { primary: this.balanceCurrency === currency },
--                ),
-+                h_flex()
-+                  .gap(8)
-+                  .items_center()
-+                  .when(!isEditing && !balance, (el) =>
-+                    el.child(
+               .when(!isEditing && Boolean(balance), (el) =>
+-                el.child(div().text_size(TYPE.body).font_semibold().child(balance.amount)),
++                el.child(
++                  div()
++                    .px(6)
++                    .py(1.5)
++                    .rounded(1.5)
++                    .bg(p.lcdBg)
++                    .border_1()
++                    .border_color(p.vfdCellBorder)
++                    .child(
 +                      this.etched(
 +                        div()
-+                          .text_size(10)
-+                          .text_color(t.dim)
-+                          .tooltip("API keys cannot read your balance. Open billing to check it.")
-+                          .child("NOT SET"),
-+                      ),
-+                    ),
-+                  )
-+                  .when(!isEditing && Boolean(balance), (el) =>
-+                    el.child(
-+                      this.etched(
-+                        div()
-+                          .text_size(11.5)
++                          .text_size(10.5)
 +                          .font_bold()
-+                          .text_color(t.foreground)
++                          .text_color(p.lcdInkFocus)
 +                          .child(balance.amount),
 +                      ),
 +                    ),
-+                  )
-+                  .child(
-+                    this.renderQuietButton(
-+                      `edit-${wallet.id}`,
-+                      isEditing ? "CANCEL" : action,
-+                      t,
-+                      (_ev, cx) => {
-+                        this.editingWallet = isEditing ? null : key;
-+                        const editor = balanceEditor(reading);
-+                        this.balanceCurrency = editor.currency;
-+                        this.balanceInput.set_value(editor.amount);
-+                        if (!isEditing) this.balanceInput.focus();
-+                        cx.notify();
-+                      },
-+                    ).h(22),
-+                  ),
++                ),
+               )
+               .child(
+                 this.renderQuietButton(
+                   `edit-${wallet.id}`,
+-                  isEditing ? "Cancel" : action,
++                  isEditing ? "CANCEL" : action,
+                   t,
+                   (_ev, cx) => {
+                     this.editingWallet = isEditing ? null : key;
+@@ -2967,13 +4513,17 @@ export default class OrkestMod extends View {
+                     if (!isEditing) this.balanceInput.focus();
+                     cx.notify();
+                   },
+-                ),
++                )
++                  .h(20)
++                  .text_size(9),
                ),
--            )
--            .child(this.renderInput(this.balanceInput, t))
--            .child(
+           ),
+       )
+       .when(wallet.id === "gemini", (row) =>
+         row.child(
+-          div().text_size(TYPE.meta).text_color(t.muted).child("Prepaid + eligible credits"),
++          this.etched(
++            div().text_size(9.5).text_color(t.dim).child("PREPAID + ELIGIBLE CREDITS"),
++          ),
+         ),
+       )
+       .when(isEditing, (row) =>
+@@ -2994,35 +4544,42 @@ export default class OrkestMod extends View {
+                     cx.notify();
+                   },
+                   { primary: this.balanceCurrency === currency },
+-                ),
++                ).h(22),
+               ),
+             )
+             .child(this.renderInput(this.balanceInput, t))
+             .child(
 -              this.renderQuietButton("save-balance", "Save", t, (_ev, cx) => this.saveBalance(cx)),
-+          )
-+          .when(wallet.id === "gemini", (row) =>
-+            row.child(
-+              div().text_size(11).text_color(t.dim).child("Prepaid + eligible credits"),
++              this.renderQuietButton("save-balance", "SAVE", t, (_ev, cx) =>
++                this.saveBalance(cx),
++              ).h(22),
              ),
--        ),
--      )
--      .when(!isEditing && Boolean(balance), (row) =>
--        row
--          .child(
+         ),
+       )
+       .when(!isEditing && Boolean(balance), (row) =>
+         row
+           .child(
 -            div()
 -              .text_size(TYPE.meta)
 -              .text_color(t.muted)
 -              .child(`${balance.status} · ${balance.detail}`),
++            this.etched(
++              div()
++                .text_size(9.5)
++                .text_color(t.muted)
++                .child(`${balance.status} · ${balance.detail}`.toUpperCase()),
++            ),
            )
--          .when(Boolean(balance.latest), (el) =>
--            el.child(
+           .when(Boolean(balance.latest), (el) =>
+             el.child(
 -              div()
 -                .text_size(TYPE.meta)
 -                .text_color(t.dim)
 -                .child(`Latest usage · ${balance.latest}`),
-+          .when(isEditing, (row) =>
-+            row.child(
-+              h_flex()
-+                .w_full()
-+                .gap(6)
-+                .items_center()
-+                .children(
-+                  [...new Set(["USD", "CAD", this.balanceCurrency])].map((currency) =>
-+                    this.renderQuietButton(
-+                      `currency-${wallet.id}-${currency}`,
-+                      currency,
-+                      t,
-+                      (_event, cx) => {
-+                        this.balanceCurrency = currency;
-+                        this.balanceInput.focus();
-+                        cx.notify();
-+                      },
-+                      { primary: this.balanceCurrency === currency },
-+                    ).h(24),
-+                  ),
-+                )
-+                .child(this.renderInput(this.balanceInput, t))
-+                .child(
-+                  this.renderQuietButton("save-balance", "SAVE", t, (_ev, cx) =>
-+                    this.saveBalance(cx),
-+                  ).h(24),
-+                ),
-             ),
-+          )
-+          .when(!isEditing && Boolean(balance), (row) =>
-+            row
-+              .child(
++              this.etched(
 +                div()
-+                  .text_size(11)
-+                  .text_color(t.muted)
-+                  .child(`${balance.status} · ${balance.detail}`),
-+              )
-+              .when(Boolean(balance.latest), (el) =>
-+                el.child(
-+                  div()
-+                    .text_size(10.5)
-+                    .text_color(t.dim)
-+                    .child(`Latest usage · ${balance.latest}`),
-+                ),
++                  .text_size(9)
++                  .text_color(t.dim)
++                  .child(`LATEST USAGE · ${balance.latest}`.toUpperCase()),
 +              ),
+             ),
            ),
        );
    }
@@ -3339,7 +3288,7 @@ index 782baa7..38b082b 100644
      const mono = this.monoFontFamily();
      const balances = this.quotaAccounts.filter((acc) => acc.isCredits);
      const credits = balances.filter((acc) => !acc.isApiWallet);
-@@ -3031,24 +4563,37 @@ export default class OrkestMod extends View {
+@@ -3031,24 +4588,30 @@ export default class OrkestMod extends View {
        this.renderAmount(
          acc,
          acc.creditsText,
@@ -3354,39 +3303,35 @@ index 782baa7..38b082b 100644
 +    const cacheLabel = this.showingCache ? "CACHED QUOTAS" : "NO SUCCESSFUL REFRESH YET";
      const windows = this.quotaAccounts.filter((acc) => !acc.isCredits);
 -    const heading = (title) =>
-+    const heading = (title, count = null, countColor = p.lcdUnitFocus) =>
-       h_flex()
-         .w_full()
-         .flex_none()
+-      h_flex()
+-        .w_full()
+-        .flex_none()
 -        .px(GUTTER)
 -        .py(6)
 -        .bg(t.canvas)
 -        .items_center()
 -        .justify_between()
 -        .child(div().text_size(TYPE.body).font_semibold().text_color(t.foreground).child(title));
-+        .pt(6)
-+        .pb(5)
++    const heading = (title, count = null, countColor = p.lcdUnitFocus) =>
++      applySectionBand(h_flex(), p, { px: GUTTER, interactive: false })
 +        .child(
-+          applySectionBand(h_flex(), p, { px: GUTTER, interactive: false })
-+            .child(
-+              this.etched(
-+                div()
-+                  .flex_none()
-+                  .text_size(ampTokens().type.section)
-+                  .font_semibold()
-+                  .text_color(p.sectionLabel)
-+                  .child(title.toUpperCase()),
-+              ),
-+            )
-+            .child(ampGrooves(p, 4))
-+            .when(count != null, (el) =>
-+              el.child(ampCountBadge(count, countColor, p, this.monoFontFamily())),
-+            ),
++          this.etched(
++            div()
++              .flex_none()
++              .text_size(ampTokens().type.section)
++              .font_semibold()
++              .text_color(p.sectionLabel)
++              .child(title.toUpperCase()),
++          ),
++        )
++        .child(ampGrooves(p, 4))
++        .when(count != null, (el) =>
++          el.child(ampCountBadge(count, countColor, p, this.monoFontFamily())),
 +        );
      const isWide = this.deckWidth >= 640;
      const column = () =>
        v_flex()
-@@ -3064,13 +4609,19 @@ export default class OrkestMod extends View {
+@@ -3064,13 +4627,19 @@ export default class OrkestMod extends View {
          ),
        );
      const spending = column()
@@ -3410,7 +3355,7 @@ index 782baa7..38b082b 100644
              .text_color(t.blocked)
              .child(
                this.spendingUpdatedAt || (this.apiSpending || []).length > 0
-@@ -3080,11 +4631,13 @@ export default class OrkestMod extends View {
+@@ -3080,11 +4649,13 @@ export default class OrkestMod extends View {
          ),
        )
        .when(usage.length === 0, (el) =>
@@ -3426,7 +3371,7 @@ index 782baa7..38b082b 100644
              [
                acc.source,
                formatRelativeAge(acc.fetchedAt),
-@@ -3096,40 +4649,115 @@ export default class OrkestMod extends View {
+@@ -3096,40 +4667,129 @@ export default class OrkestMod extends View {
            ]),
          ),
        );
@@ -3475,66 +3420,79 @@ index 782baa7..38b082b 100644
        .overflow_y_scrollbar()
        .child(
          h_flex()
++          .relative()
            .w_full()
            .flex_none()
++          .h(28)
            .px(GUTTER)
 -          .py(7)
-+          .py(6)
-+          .bg(t.canvas)
++          .gap(6)
 +          .border_b_1()
-+          .border_color(p.rowSubtleBorder)
++          .border_color(t.border)
            .items_center()
-           .justify_between()
+-          .justify_between()
++          .child(ampBrushedBg(p.barTop, p.barBot))
            .child(
--            div()
+             div()
 -              .text_size(TYPE.meta)
 -              .text_color(t.muted)
 -              .child(
 -                this.quotaUpdatedAt
 -                  ? "Last successful refresh · " + this.quotaUpdatedAt
 -                  : cacheLabel,
+-              ),
++              .size(5)
++              .flex_none()
++              .rounded_full()
++              .bg(this.quotaFailed ? t.blocked : p.lcdPhosphor),
++          )
++          .child(
 +            this.etched(
 +              div()
++                .flex_none()
 +                .text_size(10)
++                .font_semibold()
++                .text_color(p.sectionLabel)
++                .child("QUOTA MONITOR"),
++            ),
++          )
++          .child(ampGrooves(p, 6))
++          .child(
++            this.etched(
++              div()
++                .flex_none()
++                .text_size(9.5)
 +                .font_medium()
 +                .text_color(t.dim)
 +                .child(
 +                  this.quotaUpdatedAt
-+                    ? `REFRESHED · ${this.quotaUpdatedAt}`
++                    ? `REFRESHED ${this.quotaUpdatedAt}`
 +                    : cacheLabel,
 +                ),
 +            ),
-+          )
-+          .child(
-+            h_flex()
-+              .flex_none()
-+              .items_center()
-+              .gap(8)
-+              .when(this.isFetchingQuota || this.isFetchingSpending, (el) =>
-+                el.child(
-+                  this.etched(
-+                    div().text_size(10).font_semibold().text_color(p.lcdPhosphor).child("UPDATING…"),
-+                  ),
-+                ),
-+              )
-+              .when(this.isUsageDock, (el) =>
-+                el.child(
-+                  this.renderQuietButton(
-+                    "usage-dock-sync",
-+                    this.isFetchingQuota || this.isFetchingSpending ? "SYNCING" : "SYNC",
-+                    t,
-+                    (_ev, syncCx) =>
-+                      this.refreshSoon(syncCx, { forceQuota: true, forceSpending: true }),
-+                  )
-+                    .h(20)
-+                    .px(7)
-+                    .text_size(9)
-+                    .tooltip("Refresh quotas, balances & spending"),
-+                ),
-               ),
--          )
--          .when(this.isFetchingQuota || this.isFetchingSpending, (el) =>
+           )
+           .when(this.isFetchingQuota || this.isFetchingSpending, (el) =>
 -            el.child(div().text_size(TYPE.meta).text_color(t.working).child("Updating…")),
++            el.child(
++              this.etched(
++                div().text_size(9.5).font_semibold().text_color(p.lcdPhosphor).child("UPDATING…"),
++              ),
++            ),
++          )
++          .when(this.isUsageDock, (el) =>
++            el.child(
++              this.renderQuietButton(
++                "usage-dock-sync",
++                this.isFetchingQuota || this.isFetchingSpending ? "SYNCING" : "SYNC",
++                t,
++                (_ev, syncCx) =>
++                  this.refreshSoon(syncCx, { forceQuota: true, forceSpending: true }),
++              )
++                .h(20)
++                .px(7)
++                .text_size(9)
++                .tooltip("Refresh quotas, balances & spending"),
++            ),
            ),
        )
        .when(this.quotaFailed, (el) =>
@@ -3557,7 +3515,7 @@ index 782baa7..38b082b 100644
              .text_color(t.blocked)
              .child(
                this.quotaUpdatedAt || this.showingCache
-@@ -3138,27 +4766,511 @@ export default class OrkestMod extends View {
+@@ -3138,82 +4798,577 @@ export default class OrkestMod extends View {
              ),
          ),
        )
@@ -3584,9 +3542,9 @@ index 782baa7..38b082b 100644
 -          .child(spending),
 +          .child(quotaSection)
 +          .child(balancesAndSpending),
-+      );
-+  }
-+
+       );
+   }
+ 
 +  renderUsageDock(t, cx) {
 +    const p = ampPalette(t);
 +    const tk = ampTokens();
@@ -4042,7 +4000,7 @@ index 782baa7..38b082b 100644
 +          .border_b_1()
 +          .border_color(p.lcdInsetLight)
 +          .child(vfdBay),
-       );
++      );
 +
 +    const targetOpen = Boolean(shared("amp.usageDockOpen"));
 +    const showDrawer = targetOpen || this.dockAnimating || this.deckHeight > dockH + 8;
@@ -4083,12 +4041,14 @@ index 782baa7..38b082b 100644
 +        ),
 +      )
 +      .child(bottomRack);
-   }
- 
++  }
++
    renderQuotaLabel(acc, t) {
-@@ -3167,97 +5279,137 @@ export default class OrkestMod extends View {
+     const icon = harnessIconSpec(acc.provider);
+     return h_flex()
        .min_w(0)
-       .gap(7)
+-      .gap(7)
++      .gap(6)
        .items_center()
 -      .child(this.renderHarnessIcon(icon.icon, icon.tint, 14, t.muted))
        .child(
@@ -4101,22 +4061,22 @@ index 782baa7..38b082b 100644
 -          .tooltip(acc.label)
 -          .child(acc.label),
 +        h_flex()
-+          .w(16)
++          .w(14)
 +          .flex_none()
 +          .items_center()
 +          .justify_center()
-+          .child(this.renderHarnessIcon(icon.icon, icon.tint, 14, t.muted)),
++          .child(this.renderHarnessIcon(icon.icon, icon.tint, 13, t.muted)),
 +      )
 +      .child(
 +        this.etched(
 +          div()
 +            .min_w(0)
 +            .truncate()
-+            .text_size(11.5)
-+            .font_semibold()
++            .text_size(10.5)
++            .font_bold()
 +            .text_color(t.foreground)
 +            .tooltip(acc.label)
-+            .child(acc.label),
++            .child(String(acc.label || "").toUpperCase()),
 +        ),
        );
    }
@@ -4125,35 +4085,42 @@ index 782baa7..38b082b 100644
 +    const p = ampPalette(t);
      const canExpand = Boolean(acc.isCredits) && details.length > 0;
      const isExpanded = canExpand && this.expandedCredit === acc.id;
--    const row = canExpand
-+    const card = canExpand
+     const row = canExpand
        ? this.control(`credit-${acc.id}`, t)
++          .w_full()
            .items_start()
            .accessibility_label((isExpanded ? "Hide " : "Show ") + acc.label + " details")
            .flex()
            .flex_col()
-+          .hover((style) => style.bg(t.hover).border_color(p.rowHoverBorder))
++          .hover((style) => style.bg(t.hover))
            .on_click((_event, cx) => {
              this.expandedCredit = isExpanded ? null : acc.id;
              cx.notify();
            })
        : v_flex();
--    return row
-+    return v_flex()
++    const amountInk = acc.stale
++      ? p.lcdPeak
++      : color === t.blocked
++        ? t.blocked
++        : p.lcdInkFocus;
+     return row
        .w_full()
        .flex_none()
        .px(GUTTER)
 -      .pt(canExpand ? 2 : 7)
 -      .pb(7)
 -      .gap(4)
--      .border_b_1()
++      .py(7)
++      .gap(3)
+       .border_b_1()
 -      .border_color(t.border)
-+      .pb(6)
++      .border_color(p.rowSubtleBorder)
++      .when(isExpanded, (el) => el.bg(p.rowActiveBg))
        .child(
--        h_flex()
-+        card
+         h_flex()
            .w_full()
--          .items_center()
++          .h(20)
+           .items_center()
 -          .when(canExpand, (line) =>
 -            line
 -              .id("credit-hover-" + acc.id)
@@ -4161,61 +4128,61 @@ index 782baa7..38b082b 100644
 -              .rounded(6)
 -              .hover((style) => style.bg(t.hover)),
 -          )
--          .justify_between()
--          .gap(8)
-+          .px(10)
-+          .py(8)
-+          .gap(4)
-+          .rounded(2)
-+          .bg(p.cardBg)
-+          .border_1()
-+          .border_color(isExpanded ? p.rowHoverBorder : p.cardBorder)
+           .justify_between()
+           .gap(8)
            .child(
-             h_flex()
--              .flex_1()
--              .min_w(0)
-+              .w_full()
-+              .h(20)
+@@ -3221,42 +5376,90 @@ export default class OrkestMod extends View {
+               .flex_1()
+               .min_w(0)
                .items_center()
 -              .gap(4)
 -              .child(this.renderQuotaLabel(acc, t))
--              .when(canExpand, (el) =>
--                el.child(
++              .child(this.renderQuotaLabel(acc, t)),
++          )
++          .child(
++            h_flex()
++              .flex_none()
++              .items_center()
++              .gap(6)
++              .child(
++                div()
++                  .rounded(1.5)
++                  .border_r_1()
++                  .border_b_1()
++                  .border_color(p.vfdCellBorder)
++                  .child(
++                    div()
++                      .relative()
++                      .overflow_hidden()
++                      .px(6)
++                      .py(1.5)
++                      .rounded(1.5)
++                      .border_t_1()
++                      .border_l_1()
++                      .border_color(p.lcdInsetDark)
++                      .bg(p.lcdBg)
++                      .child(ampVfdGlassBg(p, { cell: true }))
++                      .child(
++                        div()
++                          .flex_none()
++                          .text_size(10.5)
++                          .font_bold()
++                          .text_color(amountInk)
++                          .when(Boolean(mono), (value) => value.font_family(mono))
++                          .child(amount),
++                      ),
++                  ),
++              )
+               .when(canExpand, (el) =>
+                 el.child(
 -                  div()
 -                    .text_color(t.muted)
 -                    .text_size(TYPE.meta)
 -                    .child(isExpanded ? "Hide ▴" : "Details ▾"),
--                ),
-+              .justify_between()
-+              .gap(8)
-+              .child(
-+                h_flex()
-+                  .flex_1()
-+                  .min_w(0)
-+                  .items_center()
-+                  .child(this.renderQuotaLabel(acc, t)),
-+              )
-+              .child(
-+                h_flex()
-+                  .flex_none()
-+                  .items_center()
-+                  .gap(6)
-+                  .child(
-+                    div()
-+                      .flex_none()
-+                      .text_size(11.5)
-+                      .font_bold()
-+                      .text_color(acc.stale ? t.accent : color)
-+                      .when(Boolean(mono), (value) => value.font_family(mono))
-+                      .child(amount),
-+                  )
-+                  .when(canExpand, (el) =>
-+                    el.child(
-+                      this.renderDisclosureChevron(`credit-chevron-${acc.id}`, isExpanded, t.dim, 12),
-+                    ),
-+                  ),
++                  this.renderDisclosureChevron(`credit-chevron-${acc.id}`, isExpanded, t.dim, 11),
+                 ),
                ),
-           )
+-          )
 -          .child(
 -            div()
 -              .flex_none()
@@ -4224,70 +4191,62 @@ index 782baa7..38b082b 100644
 -              .text_color(acc.stale ? t.accent : color)
 -              .when(Boolean(mono), (value) => value.font_family(mono))
 -              .child(amount),
-+          .when(acc.isCredits, (el) =>
-+            el.child(
-+              this.etched(
-+                div()
-+                  .pl(23)
-+                  .text_size(10)
-+                  .text_color(t.dim)
-+                  .child(
-+                    ("PROVIDER · " + (formatRelativeAge(acc.fetchedAt) || "AGE UNKNOWN")).toUpperCase(),
-+                  ),
-+              ),
-+            ),
-+          )
-+          .when(Boolean(acc.stale), (row) =>
-+            row.child(
-+              this.etched(
-+                div()
-+                  .pl(23)
-+                  .text_size(10)
-+                  .font_semibold()
-+                  .text_color(t.accent)
-+                  .child(acc.stale.toUpperCase()),
-+              ),
-+            ),
-+          )
-+          .when(!canExpand || isExpanded, (el) =>
-+            el.when(details.length > 0, (inner) =>
-+              inner.child(
-+                v_flex()
-+                  .w_full()
-+                  .pl(23)
-+                  .when(canExpand, (box) =>
-+                    box.mt(4).pt(6).border_t_1().border_color(p.rowSubtleBorder),
-+                  )
-+                  .gap(3)
-+                  .children(
-+                    details.map((line) =>
-+                      div().text_size(11).text_color(t.muted).child(line),
-+                    ),
-+                  ),
-+              ),
-+            ),
            ),
--      )
--      .when(acc.isCredits, (el) =>
--        el.child(
+       )
+       .when(acc.isCredits, (el) =>
+         el.child(
 -          div()
 -            .pl(21)
 -            .text_size(TYPE.meta)
 -            .text_color(t.dim)
 -            .child("Provider · " + (formatRelativeAge(acc.fetchedAt) || "age unknown")),
--        ),
--      )
++          this.etched(
++            div()
++              .pl(20)
++              .text_size(9)
++              .text_color(t.dim)
++              .child(
++                ("PROVIDER · " + (formatRelativeAge(acc.fetchedAt) || "AGE UNKNOWN")).toUpperCase(),
++              ),
++          ),
+         ),
+       )
 -      .when(Boolean(acc.stale), (row) =>
 -        row.child(div().text_size(TYPE.meta).text_color(t.accent).child(acc.stale)),
--      )
--      .when(!canExpand || isExpanded, (el) =>
++      .when(Boolean(acc.stale), (r) =>
++        r.child(
++          this.etched(
++            div()
++              .pl(20)
++              .text_size(9)
++              .font_semibold()
++              .text_color(t.accent)
++              .child(acc.stale.toUpperCase()),
++          ),
++        ),
+       )
+       .when(!canExpand || isExpanded, (el) =>
 -        el.children(
 -          details.map((line) => div().pl(21).text_size(TYPE.meta).text_color(t.muted).child(line)),
--        ),
++        el.when(details.length > 0, (inner) =>
++          inner.child(
++            v_flex()
++              .w_full()
++              .pl(20)
++              .when(canExpand, (box) =>
++                box.mt(3).pt(5).border_t_1().border_color(p.rowSubtleBorder),
++              )
++              .gap(2)
++              .children(
++                details.map((line) =>
++                  this.etched(div().text_size(9.5).text_color(t.muted).child(line)),
++                ),
++              ),
++          ),
+         ),
        );
    }
- 
-@@ -3273,6 +5425,13 @@ export default class OrkestMod extends View {
+@@ -3273,6 +5476,13 @@ export default class OrkestMod extends View {
        this.peekTerminal = "";
      }
      const t = theme();
@@ -4301,7 +4260,7 @@ index 782baa7..38b082b 100644
      const inbox = this.inbox();
      this.followFocus(inbox);
      const counts = summarizeCounts(inbox.rows);
-@@ -3285,6 +5444,7 @@ export default class OrkestMod extends View {
+@@ -3285,6 +5495,7 @@ export default class OrkestMod extends View {
          .min_h(0)
          .overflow_hidden()
          .bg(this.isBare ? t.chrome : t.surface)
@@ -4309,7 +4268,7 @@ index 782baa7..38b082b 100644
          .text_color(t.foreground)
          .text_size(TYPE.body)
          .track_focus(this.focusHandle)
-@@ -3358,24 +5518,27 @@ export default class OrkestMod extends View {
+@@ -3358,24 +5569,27 @@ export default class OrkestMod extends View {
                sizeCx.notify();
              })
              .child(v_flex().flex_1().min_h(0).overflow_hidden().child(this.renderInbox(t, inbox)))
