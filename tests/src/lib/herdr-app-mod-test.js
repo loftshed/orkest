@@ -45,6 +45,49 @@ describe("Orkest Herdr Desktop GPUI mod view-model", () => {
     ]);
   });
 
+  it("shares a session's native helpers under its terminal", () => {
+    const snapshot = buildTelemetrySnapshot({
+      standalone: [
+        {
+          session: "parent-1",
+          name: "zorp-fable-5.2-app-11",
+          hcTerminalId: "t7",
+          helpers: [
+            {
+              session: "subagent-a1",
+              kind: "Explore",
+              task: "Find the\nretry policy",
+              model: "claude-haiku-5-5",
+              status: "working",
+              startedAt: "2026-01-10T12:00:00Z",
+            },
+            { session: "subagent-a2", status: "exploded" },
+            { kind: "no session" },
+          ],
+        },
+        { session: "no-terminal", name: "blip-app-22", helpers: [{ session: "subagent-b1" }] },
+        { session: "no-helpers", name: "nub-app-33", hcTerminalId: "t8" },
+      ],
+    });
+
+    expect(snapshot.helpersByTerminal).toEqual({
+      t7: {
+        session: "parent-1",
+        helpers: [
+          expect.objectContaining({
+            session: "subagent-a1",
+            kind: "Explore",
+            task: "Find the retry policy",
+            status: "working",
+            startedAt: Date.parse("2026-01-10T12:00:00Z"),
+          }),
+          expect.objectContaining({ session: "subagent-a2", status: "unknown", startedAt: null }),
+        ],
+      },
+    });
+    expect(buildTelemetrySnapshot({}).helpersByTerminal).toEqual({});
+  });
+
   it("summarizes the lowest remaining window without counting cash or missing values", () => {
     const now = 1_000_000;
     const state = {

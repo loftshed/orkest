@@ -731,6 +731,15 @@ async function readResultSummary(resultPath) {
 }
 
 /** Show recent visible assistant messages, results, and tool actions from a pane-less or finished agent. */
+/**
+ * What a transcript shows was done, and the closing answer. Only for a path the caller worked
+ * out itself: a path taken from a record could name any file.
+ */
+export async function readTranscriptActivity(file, engine) {
+  const { eventsText, handback } = await readTranscript(file, engine);
+  return { events: eventsText, answer: handback };
+}
+
 export async function readAgentActivity(agent) {
   if (!agent || typeof agent !== "object") return "";
   const resultPromise = agent.resultPath

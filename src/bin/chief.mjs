@@ -8,6 +8,7 @@ import {
   bindChief,
   chiefClose,
   chiefDesk,
+  chiefHelper,
   chiefInbox,
   chiefReconcile,
   chiefSend,
@@ -30,6 +31,7 @@ ork chief inbox [--ack] [--json]   (open Chief items, grouped by room; --ack cle
 ork chief close <room-or-branch-or-session> [--force] [--json]   (stop tracking a finished mission)
 ork chief reconcile <roomId> [--event <absolute-path>] [--json]   (record a mission's exit once)
 ork chief desk [--ack] [--json]   (reports queued while no Chief was live)
+ork chief helper <helper-session> --of <session> [--json]   (one native subagent and its recent activity)
 ork chief view [--print|--json] [--width N]   (Chief View; same as ork horde --view --chief)
 
 Targets resolve in order: exact session ID, "chief" (the bound Chief), room ID, agent name,
@@ -44,6 +46,7 @@ const SUBCOMMANDS = new Set([
   "bind",
   "close",
   "desk",
+  "helper",
   "inbox",
   "reconcile",
   "send",
@@ -289,6 +292,15 @@ export async function chiefCommand(argv = [], context = {}) {
       return write(stdout, room, values.json, renderRoom(room, width).join("\n"));
     }
     return write(stdout, status, values.json, renderChiefStatus(status, { width }).join("\n"));
+  }
+  if (action === "helper") {
+    const { positionals, values } = parse(args, { of: { type: "string" } });
+    if (positionals.length !== 1 || !values.of)
+      throw new Error("Usage: ork chief helper <helper-session> --of <session>");
+    const helper = await chiefHelper({ root, parent: values.of, session: positionals[0] });
+    const heading = [helper.kind, helper.task, helper.model, helper.status].filter(Boolean);
+    const text = [heading.join(" · "), helper.activity, helper.answer].filter(Boolean).join("\n\n");
+    return write(stdout, helper, values.json, text);
   }
   if (action === "bind") {
     const { positionals, values } = parse(args, {

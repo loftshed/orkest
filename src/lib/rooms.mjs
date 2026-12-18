@@ -2710,7 +2710,7 @@ function endsInterrupted(tailText) {
   }
 }
 
-async function readClaudeSubagentFromDir(subagentsDir, agentId) {
+export async function readClaudeSubagentFromDir(subagentsDir, agentId) {
   const metaPath = path.join(subagentsDir, `agent-${agentId}.meta.json`);
   const jsonlPath = path.join(subagentsDir, `agent-${agentId}.jsonl`);
   const [meta, tail, head] = await Promise.all([
