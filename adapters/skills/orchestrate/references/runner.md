@@ -140,7 +140,7 @@ The coordinator enforces review and the per-member cap; see [coordinator.md](coo
   `billing_error`, `api_error_status: 429`; OpenCode `statusCode: 429`). Stdout content and tool output
   are never searched, so a task about quotas or rate limits cannot trip it. The same evidence decides
   `--retry-read-only` eligibility.
-- `--timeout` (default `15m`) bounds each executor attempt: the runner stops the executor 60 s after
+- `--timeout` (default `15m`, `30m` for codex) bounds each executor attempt: the runner stops the executor 60 s after
   it (`timed_out`, 12), and agy gets `--print-timeout` 90 s after it. `--deadline` only shortens that
   wait. [Auto-correct rounds](#auto-correct-rounds) share one `--timeout`. A coordinator dispatch
   passes `--timeout` only when given one; see [coordinator.md](coordinator.md#initialize-and-dispatch).

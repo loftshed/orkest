@@ -4937,6 +4937,16 @@ class ProcessAndResumeRegressionTests(unittest.TestCase):
         self.assertEqual(result["reported_outcome"], "complete")
         self.assertEqual(result["provider_terminal_status"], "error")
 
+    def test_default_timeout_follows_the_engine(self) -> None:
+        self.assertEqual(RUNNER.default_timeout("codex"), "30m")
+        self.assertEqual(RUNNER.default_timeout(None), "30m")
+        for engine in ("claude", "agy", "opencode", "kiro"):
+            self.assertEqual(RUNNER.default_timeout(engine), "15m")
+        chosen = RUNNER.apply_default_timeout(argparse.Namespace(engine="codex", timeout="5m"))
+        self.assertEqual(chosen.timeout, "5m")
+        routed = RUNNER.apply_default_timeout(argparse.Namespace(engine="codex", timeout=None))
+        self.assertEqual(routed.timeout, "30m")
+
     def test_agy_guardrail_and_extended_print_timeout(self) -> None:
         exit_code, result, out_dir, _summary, capture = self.run_main(engine="agy", extra_args=["--timeout", "10m"])
         self.assertEqual(exit_code, 0)
@@ -4945,6 +4955,9 @@ class ProcessAndResumeRegressionTests(unittest.TestCase):
         argv = capture["argv"]
         timeout_arg = argv[argv.index("--print-timeout") + 1]
         self.assertEqual(timeout_arg, "690s")
+        _exit, _result, _out_dir, _summary, capture = self.run_main(engine="agy")
+        argv = capture["argv"]
+        self.assertEqual(argv[argv.index("--print-timeout") + 1], "990s")
         steered_agy = RUNNER.steering_brief(
             "Continue synchronously.",
             steer_id=1,

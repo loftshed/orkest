@@ -103,6 +103,8 @@ OPENCODE_RUNTIME_CONFIG = {
     "autoupdate": False,
 }
 DEFAULT_TIMEOUT = "15m"
+# Codex runs that finish take a median of 14 minutes, so the shared limit stopped half of them mid-task.
+ENGINE_DEFAULT_TIMEOUTS = {"codex": "30m"}
 DEFAULT_VERIFY_TIMEOUT = "10m"
 DEFAULT_HEARTBEAT_SECONDS = 0.0
 DEFAULT_EVENT_WAIT_TIMEOUT = "30m"
@@ -323,8 +325,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--timeout",
-        default=DEFAULT_TIMEOUT,
-        help="Outer executor duration such as 15m or 1h",
+        help=f"Outer executor duration such as 15m or 1h (default {DEFAULT_TIMEOUT}; "
+        + ", ".join(f"{value} for {engine}" for engine, value in ENGINE_DEFAULT_TIMEOUTS.items())
+        + ")",
     )
     parser.add_argument("--deadline", help="Optional task-wide ISO-8601 deadline with timezone")
     parser.add_argument(
@@ -470,6 +473,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def utc_now() -> str:
     return dt.datetime.now(dt.UTC).isoformat()
+
+
+def default_timeout(engine: str | None) -> str:
+    return ENGINE_DEFAULT_TIMEOUTS.get(engine or DEFAULT_ENGINE, DEFAULT_TIMEOUT)
+
+
+def apply_default_timeout(args: argparse.Namespace) -> argparse.Namespace:
+    """The limit follows the engine, which a route may only settle after parsing."""
+    if args.timeout is None:
+        args.timeout = default_timeout(args.engine)
+    return args
 
 
 def parse_duration(value: str, *, option: str = "--timeout") -> float:
@@ -2933,7 +2947,7 @@ def main() -> int:
         return init_main(argv[1:])
     if argv and argv[0] == "doctor":
         return doctor_main(argv[1:])
-    args = resolve_route(parse_args(argv))
+    args = apply_default_timeout(resolve_route(parse_args(argv)))
     host = args.host or detect_host()
     transport = decide_transport(args, host)
     if transport == "native":
