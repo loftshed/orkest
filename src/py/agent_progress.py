@@ -275,6 +275,12 @@ def main() -> int:
         if not mailbox.valid_peer(peer) or mailbox.is_run_peer(peer):
             raise mailbox.MailboxError("register this interactive session with the peer mailbox first")
         refuse_another_agents_session(base, peer)
+        if peer.get("harness") == "gemini":
+            # Antigravity names its control endpoint only in the agent's own shell, which is where this
+            # runs. Without it no peer can wake the conversation while it is idle, and asking the agent
+            # to attach it by hand is easily skipped. It records nothing from another conversation's shell.
+            with contextlib.suppress(Exception):
+                mailbox.persist_agy_control(base, peer["session"], peer.get("pid"))
         result = report(base, peer, goal=args.goal, task=args.task, stage=args.stage, role=args.role)
         if peer.get("hcTerminalId"):
             # A missing Desktop or expired binding must not invalidate a saved report.
