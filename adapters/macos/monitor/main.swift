@@ -89,6 +89,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         return .compact
     }()
+    /// Hide the menu bar item whenever Herdr Desktop is the frontmost application (it has its own usage bar).
+    private var hideWhenHerdrActive: Bool = {
+        if UserDefaults.standard.object(forKey: "hideWhenHerdrActive") != nil {
+            return UserDefaults.standard.bool(forKey: "hideWhenHerdrActive")
+        }
+        return true
+    }()
     private var pendingMenuOpen: DispatchWorkItem?
     private var sections: [String: (row: DisclosureRow, item: NSMenuItem, label: NSAttributedString, summary: NSAttributedString, children: [NSMenuItem])] = [:]
 
@@ -114,13 +121,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.action = #selector(statusClicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         rebuildMenu()
+        updateStatusItemVisibility()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: refreshSeconds, repeats: true) { [weak self] _ in self?.refresh() }
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        ws.addObserver(self, selector: #selector(frontmostAppChanged(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        ws.addObserver(self, selector: #selector(frontmostAppChanged(_:)), name: NSWorkspace.didHideApplicationNotification, object: nil)
+        ws.addObserver(self, selector: #selector(frontmostAppChanged(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
     }
 
     @objc private func didWake() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.refresh() }
+    }
+
+    private static func isHerdr(_ app: NSRunningApplication?) -> Bool {
+        guard let app else { return false }
+        if app.bundleIdentifier == "dev.herdr.app" { return true }
+        return app.localizedName?.caseInsensitiveCompare("Herdr") == .orderedSame
+    }
+
+    private func updateStatusItemVisibility(frontmost: NSRunningApplication? = NSWorkspace.shared.frontmostApplication) {
+        let shouldHide = hideWhenHerdrActive && AppDelegate.isHerdr(frontmost)
+        let nextVisible = !shouldHide
+        if statusItem.isVisible != nextVisible {
+            if !nextVisible {
+                pendingMenuOpen?.cancel()
+                pendingMenuOpen = nil
+                menu.cancelTrackingWithoutAnimation()
+            }
+            statusItem.isVisible = nextVisible
+        }
+    }
+
+    @objc private func frontmostAppChanged(_ notification: Notification) {
+        let activated = notification.name == NSWorkspace.didActivateApplicationNotification
+            ? (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+            : nil
+        updateStatusItemVisibility(frontmost: activated ?? NSWorkspace.shared.frontmostApplication)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -874,6 +912,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let styleMenuRow = NSMenuItem(title: "Menu Bar Style", action: nil, keyEquivalent: "")
         styleMenuRow.submenu = styleSubmenu
         menu.addItem(styleMenuRow)
+        let hideHerdrItem = NSMenuItem(title: "Hide When Using Herdr", action: #selector(toggleHideWhenHerdrActive), keyEquivalent: "")
+        hideHerdrItem.target = self
+        hideHerdrItem.state = hideWhenHerdrActive ? .on : .off
+        menu.addItem(hideHerdrItem)
         menu.addItem(submenuItem("Display Help", children: [
             infoItem(text("Menu bar: 5-hour % · weekly % + time to rollover")),
             infoItem(text("🪙 Remaining ChatGPT credits after weekly quota")),
@@ -927,6 +969,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectBarStyle(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let style = BarStyle(rawValue: raw) else { return }
         applyBarStyle(style)
+    }
+
+    @objc private func toggleHideWhenHerdrActive() {
+        hideWhenHerdrActive.toggle()
+        UserDefaults.standard.set(hideWhenHerdrActive, forKey: "hideWhenHerdrActive")
+        updateStatusItemVisibility()
+        rebuildMenu()
     }
 
     @objc private func openWatch() {

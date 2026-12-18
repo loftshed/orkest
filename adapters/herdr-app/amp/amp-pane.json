@@ -6,6 +6,21 @@
       "title": "Amp: Toggle WindowShade",
       "command": "amp-pane.shade",
       "words": "winamp shade compact collapse agent bar"
+    },
+    {
+      "title": "Amp: Toggle Expanded Deck",
+      "command": "amp-pane.expand",
+      "words": "winamp expand status deck visualizer big"
+    },
+    {
+      "title": "Amp: Cycle Visualizer Mode",
+      "command": "amp-pane.vis",
+      "words": "winamp visualizer spectrum waveform oscilloscope vu meter tape"
+    },
+    {
+      "title": "Amp: Cycle Phosphor Color",
+      "command": "amp-pane.phosphor",
+      "words": "winamp phosphor color theme emerald amber cyan white vfd lcd"
     }
   ]
 }

@@ -68,7 +68,7 @@ export const AMP_TOKENS = {
     usageBarHeight: 34,
     usageDockHeight: 44,
     usageDockExpandedHeight: 300,
-    panelBarHeight: 40,
+    panelBarHeight: 35,
     grooveGap: 2.5,
   },
   control: {
@@ -84,6 +84,18 @@ export const AMP_TOKENS = {
     pxPanel: 12,
     railWidth: 3,
   },
+  agentRow: {
+    iconSlot: 16,
+    iconSize: 14,
+    iconGap: 7,
+    contentInset: 23,
+    nameSize: 11,
+    taskSize: 10.5,
+    taskLineHeight: "15px",
+    metaSize: 10,
+    badgeSize: 9.5,
+    actionHeight: 22,
+  },
   gap: {
     section: 6,
   },
@@ -97,8 +109,32 @@ export const AMP_TOKENS = {
     easing: "ease-out",
     easingInOut: "ease-in-out",
     dockFrames: 12,
+    shadeFrames: 8,
+  },
+  vis: {
+    width: 34,
+    height: 14,
+    bands: 7,
+    modes: ["spectrum", "wave", "vu", "spark", "off"],
+  },
+  phosphor: {
+    presets: ["default", "amber", "cyan", "ice"],
+    labels: { default: "GRN", amber: "GOLD", cyan: "CYAN", ice: "ICE" },
+    titles: {
+      default: "Classic Emerald",
+      amber: "Hi-Fi Amber",
+      cyan: "Pioneer Cyan",
+      ice: "Studio White",
+    },
   },
 };
+
+export const AMP_PHOSPHOR_PRESETS = Object.freeze({
+  default: null,
+  amber: { phosphor: "#f0a93a", peak: "#ff724c", done: "#f4c96b" },
+  cyan: { phosphor: "#3be0d6", peak: "#f0b938", done: "#78f0e6" },
+  ice: { phosphor: "#d6e4f0", peak: "#f0b938", done: "#b6d8e8" },
+});
 
 export function ampChevron(id, open, color, size = 11, isReducedMotion = false) {
   if (isReducedMotion) {
@@ -181,6 +217,71 @@ export function ampVfdGlassBg(p, { cell = false } = {}) {
     .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(p.vfdGlassWarmGlow));
 }
 
+// Directional 2-tone Winamp bevel overlays (top-left light source; inverts when pressed/inset).
+export function ampExtrudedBevel(p, { isPressed = false } = {}) {
+  const hi = isPressed ? p.rowBevelDark : p.rowBevelLight;
+  const lo = isPressed ? p.rowBevelLight : p.rowBevelDark;
+  return div()
+    .absolute()
+    .top(0)
+    .left(0)
+    .size_full()
+    .child(
+      div()
+        .absolute()
+        .top(0)
+        .left(0)
+        .right(0)
+        .h(1)
+        .bg(hi)
+        .opacity(isPressed ? 0.65 : 0.42),
+    )
+    .child(
+      div()
+        .absolute()
+        .top(0)
+        .bottom(0)
+        .left(0)
+        .w(1)
+        .bg(hi)
+        .opacity(isPressed ? 0.5 : 0.3),
+    )
+    .child(
+      div()
+        .absolute()
+        .bottom(0)
+        .left(0)
+        .right(0)
+        .h(1)
+        .bg(lo)
+        .opacity(isPressed ? 0.35 : 0.72),
+    )
+    .child(
+      div()
+        .absolute()
+        .top(0)
+        .bottom(0)
+        .right(0)
+        .w(1)
+        .bg(lo)
+        .opacity(isPressed ? 0.25 : 0.55),
+    );
+}
+
+export function ampRecessedFrame(
+  content,
+  p,
+  { isFocused = false, radius = AMP_TOKENS.radius.md } = {},
+) {
+  return div()
+    .w_full()
+    .rounded(radius)
+    .border_r_1()
+    .border_b_1()
+    .border_color(isFocused ? p.lcdInsetLight : p.switchBorder)
+    .child(content.rounded(radius).border_t_1().border_l_1().border_color(p.lcdInsetDark));
+}
+
 export function ampGrooves(p, mx = 8, minW = 10) {
   return v_flex()
     .flex_1()
@@ -225,6 +326,8 @@ export function ampSegmentedSwitch(id, options, value, p, t, mono, onSelect) {
         const isActive = opt.value === value;
         let btn = h_flex()
           .id(`${id}-${opt.value}`)
+          .relative()
+          .overflow_hidden()
           .flex_none()
           .h_full()
           .px(5)
@@ -240,6 +343,7 @@ export function ampSegmentedSwitch(id, options, value, p, t, mono, onSelect) {
             cx.stop_propagation();
             if (!isActive) onSelect(opt.value, cx);
           })
+          .when(isActive, (el) => el.child(ampExtrudedBevel(p)))
           .child(opt.label);
         if (mono) btn = btn.font_family(mono);
         return isActive
@@ -327,7 +431,7 @@ export function applyListRow(
   return styled;
 }
 
-export function ampThemeKey(t, cfg) {
+export function ampThemeKey(t, cfg, phosphor = "default") {
   return [
     t?.chrome,
     t?.surface,
@@ -343,10 +447,11 @@ export function ampThemeKey(t, cfg) {
     t?.foreground,
     t?.selected,
     ampMonoFont(cfg),
+    phosphor || "default",
   ].join("|");
 }
 
-export function ampPalette(t) {
+export function ampPalette(t, phosphorPreset = "default") {
   const chrome = t.chrome || "#1b2029";
   const surface = t.surface || "#202631";
   const raised = t.raised || "#272f3d";
@@ -358,14 +463,18 @@ export function ampPalette(t) {
   const done = t.done || "#6be86b";
   const blocked = t.blocked || "#ff5d6c";
   const isLight = luma(chrome) > 0.35;
+  const override = Object.hasOwn(AMP_PHOSPHOR_PRESETS, phosphorPreset)
+    ? AMP_PHOSPHOR_PRESETS[phosphorPreset]
+    : null;
 
   // Recessed VFD/LCD glass always stays deep dark (even on brushed silver receivers).
   const lcdBg = luma(input) < 0.08 ? input : "#080b0f";
   const lcdSlotBg = mix(lcdBg, "#000000", 0.45);
-  const lcdPhosphor = luma(working) < 0.24 ? mix(working, "#80ffe8", 0.46) : working;
-  const lcdPeak = luma(accent) < 0.24 ? "#f0b938" : accent;
+  const basePhosphor = luma(working) < 0.24 ? mix(working, "#80ffe8", 0.46) : working;
+  const lcdPhosphor = override?.phosphor ?? basePhosphor;
+  const lcdPeak = override?.peak ?? (luma(accent) < 0.24 ? "#f0b938" : accent);
   const lcdMid = mix(lcdPhosphor, lcdPeak, 0.52);
-  const lcdDone = luma(done) < 0.24 ? mix(done, "#8effa8", 0.42) : done;
+  const lcdDone = override?.done ?? (luma(done) < 0.24 ? mix(done, "#8effa8", 0.42) : done);
   const lcdInkFocus = mix("#eef5f2", lcdPhosphor, 0.16);
   const lcdUnitFocus = mix(lcdPhosphor, "#8ba0a8", 0.54);
   const lcdUnitIdle = mix(lcdUnitFocus, lcdBg, 0.32);
@@ -461,8 +570,8 @@ export function ampPalette(t) {
       done: mix(lcdBg, done, 0.1),
     },
     effortTiers: isLight
-      ? ["#006e50", "#1a56b0", "#a65900", "#c2274c"]
-      : ["#35d96c", "#66aeff", "#ebb336", "#ff6b7a"],
+      ? ["#5c697a", "#3d4a5c", "#1b2430", "#a65900"]
+      : ["#7e8ea3", "#9fb2c7", "#d8e4f0", lcdPeak],
     ledOff: isLight ? mix(border, "#000000", 0.18) : mix(border, chrome, 0.15),
     cardBg: isLight ? mix(raised, "#ffffff", 0.18) : surface,
     cardBorder: isLight ? border : mix(border, canvas, 0.25),
@@ -473,15 +582,30 @@ export function ampPalette(t) {
   };
 }
 
+const themeCache = new Map();
+const AMP_TOKENS_SIG = JSON.stringify(AMP_TOKENS);
+
 export function publishAmpTheme(t, cfg, readShared, writeShared) {
-  const palette = ampPalette(t);
-  const mono = ampMonoFont(cfg);
-  const themeKey = ampThemeKey(t, cfg);
-  const tokens = AMP_TOKENS;
-  const sig = `${themeKey}::${JSON.stringify(palette)}::${JSON.stringify(tokens)}`;
+  const phosphor =
+    typeof readShared("amp.phosphor") === "string" &&
+    Object.hasOwn(AMP_PHOSPHOR_PRESETS, readShared("amp.phosphor"))
+      ? readShared("amp.phosphor")
+      : "default";
+  const themeKey = ampThemeKey(t, cfg, phosphor);
   const current = readShared("amp.theme");
-  if (current?.sig !== sig) {
-    writeShared("amp.theme", { sig, themeKey, mono, palette, tokens });
+  const cached = themeCache.get(themeKey);
+  if (cached && current?.sig === cached.sig) {
+    return cached.result;
   }
-  return { palette, mono, tokens };
+  const palette = ampPalette(t, phosphor);
+  const mono = ampMonoFont(cfg);
+  const tokens = AMP_TOKENS;
+  const sig = `${themeKey}::${AMP_TOKENS_SIG}`;
+  if (current?.sig !== sig) {
+    writeShared("amp.theme", { sig, themeKey, mono, phosphor, palette, tokens });
+  }
+  const result = { palette, mono, phosphor, tokens };
+  themeCache.clear();
+  themeCache.set(themeKey, { sig, result });
+  return result;
 }

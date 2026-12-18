@@ -25,6 +25,14 @@ def layout():
         elif isinstance(node, dict):
             if node.get("mod") in MODS:
                 node["mod"] = MODS[node["mod"]]
+            if node.get("id") == "sidebar-footer":
+                node["size"] = {"px": 44}
+            if (
+                node.get("id") == "sidebar"
+                and isinstance(node.get("children"), list)
+                and not any(isinstance(c, dict) and c.get("id") == "sidebar-bottom" for c in node["children"])
+            ):
+                node["children"].append({"id": "sidebar-bottom", "type": "row", "children": [], "size": {"px": 8}})
             if node.get("id") == "panel":
                 node.pop("hidden", None)
             if node.get("id") == "main":
