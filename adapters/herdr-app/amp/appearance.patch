@@ -1,5 +1,5 @@
 diff --git a/amp-orkest/main.js b/amp-orkest/main.js
-index 782baa7..de99cb9 100644
+index 782baa7..20e473c 100644
 --- a/amp-orkest/main.js
 +++ b/amp-orkest/main.js
 @@ -3,7 +3,7 @@
@@ -1457,6 +1457,9 @@ index 782baa7..de99cb9 100644
 -          .font_semibold()
 -          .text_color(id === "waiting" ? t.blocked : t.foreground)
 -          .child(title),
+-      )
+-      .when(!open && items.some((item) => item.current), (el) =>
+-        el.child(this.agentLabel("Current", t.accent)),
 +        this.etched(
 +          div()
 +            .flex_none()
@@ -1466,9 +1469,6 @@ index 782baa7..de99cb9 100644
 +            .child(isSpaceGroup ? title : title.toUpperCase()),
 +        ),
        )
--      .when(!open && items.some((item) => item.current), (el) =>
--        el.child(this.agentLabel("Current", t.accent)),
--      )
 -      .child(div().text_size(TYPE.meta).text_color(t.muted).child(String(items.length)));
 +      .child(ampGrooves(p, 4))
 +      .when(!open && items.some(item => item.current), el =>
@@ -2619,7 +2619,7 @@ index 782baa7..de99cb9 100644
    }
  
    renderMission(t) {
-@@ -2718,136 +3897,522 @@ export default class OrkestMod extends View {
+@@ -2718,136 +3897,488 @@ export default class OrkestMod extends View {
    }
  
    renderQuotaCell(label, percent, reset, resetAt, acc, t) {
@@ -2654,85 +2654,68 @@ index 782baa7..de99cb9 100644
 +        ? 0
 +        : Math.max(value > 0 ? 1 : 0, Math.round((Math.min(100, value) / 100) * segCount));
 +
-+    return div()
++    return h_flex()
 +      .w_full()
-+      .rounded(2)
-+      .border_r_1()
-+      .border_b_1()
-+      .border_color(p.vfdCellBorder)
++      .h(18)
++      .items_center()
++      .tooltip(detail)
++      .accessibility_label(detail)
++      .child(
++        this.etched(
++          div()
++            .flex_none()
++            .when(isStandardWin, (el) => el.w(18))
++            .when(!isStandardWin, (el) => el.min_w(18).max_w(80).pr(6).truncate())
++            .text_size(9)
++            .font_semibold()
++            .text_color(p.lcdUnitIdle)
++            .child(winTag),
++        ),
++      )
 +      .child(
 +        h_flex()
-+          .relative()
-+          .overflow_hidden()
-+          .w_full()
-+          .h(22)
-+          .px(7)
++          .flex_1()
++          .min_w(48)
++          .h(6)
++          .gap(1.5)
 +          .items_center()
-+          .rounded(2)
-+          .border_t_1()
-+          .border_l_1()
-+          .border_color(p.lcdInsetDark)
-+          .bg(p.lcdBg)
-+          .tooltip(detail)
-+          .accessibility_label(detail)
-+          .child(ampVfdGlassBg(p, { cell: true }))
-+          .child(
-+            this.etched(
++          .children(
++            Array.from({ length: segCount }, (_, segIdx) =>
 +              div()
-+                .flex_none()
-+                .when(isStandardWin, (el) => el.w(20))
-+                .when(!isStandardWin, (el) => el.min_w(20).max_w(84).pr(6).truncate())
-+                .text_size(9)
-+                .font_semibold()
-+                .text_color(p.lcdUnitIdle)
-+                .child(winTag),
-+            ),
-+          )
-+          .child(
-+            h_flex()
-+              .flex_1()
-+              .min_w(48)
-+              .h(6)
-+              .gap(1.5)
-+              .items_center()
-+              .children(
-+                Array.from({ length: segCount }, (_, segIdx) =>
-+                  div()
-+                    .flex_1()
-+                    .h_full()
-+                    .rounded(0.5)
-+                    .bg(segIdx < litSegments ? barColor : p.vfdSegmentOff),
-+                ),
-+              ),
-+          )
-+          .child(
-+            this.etched(
-+              div()
-+                .flex_none()
-+                .w(36)
-+                .pl(6)
-+                .flex()
-+                .justify_end()
-+                .text_size(10.5)
-+                .font_bold()
-+                .text_color(value == null ? p.lcdUnitIdle : valueColor)
-+                .child(text),
-+            ),
-+          )
-+          .child(
-+            this.etched(
-+              div()
-+                .flex_none()
-+                .w(50)
-+                .pl(6)
-+                .flex()
-+                .justify_end()
-+                .text_size(9)
-+                .font_medium()
-+                .text_color(cell.countdown ? p.lcdUnitIdle : p.lcdOff)
-+                .child(countdown),
++                .flex_1()
++                .h_full()
++                .rounded(0.5)
++                .bg(segIdx < litSegments ? barColor : p.vfdSegmentOff),
 +            ),
 +          ),
++      )
++      .child(
++        this.etched(
++          div()
++            .flex_none()
++            .w(34)
++            .pl(6)
++            .flex()
++            .justify_end()
++            .text_size(10.5)
++            .font_bold()
++            .text_color(value == null ? p.lcdUnitIdle : valueColor)
++            .child(text),
++        ),
++      )
++      .child(
++        this.etched(
++          div()
++            .flex_none()
++            .w(48)
++            .pl(6)
++            .flex()
++            .justify_end()
++            .text_size(9)
++            .font_medium()
++            .text_color(cell.countdown ? p.lcdUnitIdle : p.lcdOff)
++            .child(countdown),
++        ),
 +      );
 +  }
 +
@@ -3034,13 +3017,13 @@ index 782baa7..de99cb9 100644
 -        el.child(div().text_size(TYPE.meta).text_color(t.muted).child("No data")),
 -      )
 -      .when(isStandard && !acc.unavailable, (el) =>
-+      .gap(3)
++      .gap(2)
 +      .when(Boolean(subLabel || showItemAge), (el) =>
          el.child(
            h_flex()
              .w_full()
 -            .items_start()
-+            .h(14)
++            .h(13)
              .gap(8)
 -            .when(hasFive, (line) =>
 -              line.child(
@@ -3053,9 +3036,9 @@ index 782baa7..de99cb9 100644
 +                  .flex_1()
 +                  .min_w(0)
 +                  .truncate()
-+                  .text_size(9.5)
-+                  .font_semibold()
-+                  .text_color(t.muted)
++                  .text_size(9)
++                  .font_medium()
++                  .text_color(p.lcdUnitFocus)
 +                  .child(String(subLabel || acc.label).toUpperCase()),
                ),
              )
@@ -3067,9 +3050,9 @@ index 782baa7..de99cb9 100644
 +                this.etched(
 +                  div()
 +                    .flex_none()
-+                    .text_size(9)
++                    .text_size(8.5)
 +                    .font_medium()
-+                    .text_color(status === "Stale" ? t.accent : t.dim)
++                    .text_color(status === "Stale" ? p.lcdPeak : p.lcdUnitIdle)
 +                    .tooltip("Monitor · " + age)
 +                    .child((status === "Stale" ? "STALE · " + age : age).toUpperCase()),
 +                ),
@@ -3079,31 +3062,29 @@ index 782baa7..de99cb9 100644
        )
 -      .children(
 -        other.map((item) =>
--          h_flex()
 +      .when(Boolean(status && status !== "Stale"), (el) =>
 +        el.child(
 +          this.etched(
 +            div()
-+              .text_size(9.5)
++              .text_size(9)
 +              .font_semibold()
-+              .text_color(t.accent)
++              .text_color(p.lcdPeak)
 +              .child(status.toUpperCase()),
 +          ),
 +        ),
 +      )
 +      .when(!isStandard && other.length === 0 && !acc.unavailable, (el) =>
 +        el.child(
-+          this.etched(div().text_size(9.5).text_color(t.dim).child("NO DATA")),
++          this.etched(div().text_size(9).text_color(p.lcdUnitIdle).child("NO DATA")),
 +        ),
 +      )
 +      .when(hasWeek && !acc.unavailable, (el) =>
 +        el.child(
-+          div()
+           h_flex()
              .w_full()
-+            .rounded(2)
-+            .border_r_1()
-+            .border_b_1()
-+            .border_color(p.vfdCellBorder)
++            .h(18)
++            .items_center()
++            .child(this.renderWeeklyGauge(acc, t))
              .child(
 -              this.renderQuotaCell(
 -                item.windowLabel,
@@ -3112,30 +3093,14 @@ index 782baa7..de99cb9 100644
 -                item.resetAt,
 -                acc,
 -                t,
-+              h_flex()
-+                .relative()
-+                .overflow_hidden()
-+                .w_full()
-+                .h(22)
-+                .px(7)
-+                .items_center()
-+                .rounded(2)
-+                .border_t_1()
-+                .border_l_1()
-+                .border_color(p.lcdInsetDark)
-+                .bg(p.lcdBg)
-+                .child(ampVfdGlassBg(p, { cell: true }))
-+                .child(this.renderWeeklyGauge(acc, t))
-+                .child(
-+                  div()
-+                    .w(1)
-+                    .h(12)
-+                    .mx(isNarrow ? 5 : 7)
-+                    .flex_none()
-+                    .bg(hasFive ? p.lcdDivider : "#00000000"),
-+                )
-+                .child(this.renderFiveHourGauge(acc, hasFive, t)),
-+            ),
++              div()
++                .w(1)
++                .h(11)
++                .mx(isNarrow ? 5 : 7)
++                .flex_none()
++                .bg(hasFive ? p.lcdDivider : "#00000000"),
++            )
++            .child(this.renderFiveHourGauge(acc, hasFive, t)),
 +        ),
 +      )
 +      .when(!hasWeek && hasFive && !acc.unavailable, (el) =>
@@ -3147,7 +3112,7 @@ index 782baa7..de99cb9 100644
 +        el.child(
 +          v_flex()
 +            .w_full()
-+            .gap(4)
++            .gap(3)
 +            .children(
 +              other.map((item) =>
 +                this.renderQuotaCell(
@@ -3177,44 +3142,44 @@ index 782baa7..de99cb9 100644
 +    return v_flex()
 +      .w_full()
 +      .flex_none()
-+      .px(GUTTER)
++      .px(10)
 +      .py(7)
-+      .gap(6)
++      .gap(5)
 +      .border_b_1()
-+      .border_color(p.rowSubtleBorder)
++      .border_color(p.lcdDivider)
 +      .child(
 +        h_flex()
 +          .w_full()
-+          .h(16)
++          .h(15)
 +          .gap(6)
 +          .items_center()
 +          .child(
 +            h_flex()
-+              .w(14)
++              .w(13)
 +              .flex_none()
 +              .items_center()
 +              .justify_center()
-+              .child(this.renderHarnessIcon(icon.icon, icon.tint, 13, t.muted)),
++              .child(this.renderHarnessIcon(icon.icon, icon.tint, 12.5, p.lcdUnitFocus)),
 +          )
 +          .child(
 +            this.etched(
 +              div()
 +                .flex_none()
-+                .text_size(10.5)
++                .text_size(10)
 +                .font_bold()
-+                .text_color(t.foreground)
++                .text_color(p.lcdInkFocus)
 +                .child(String(group.title).toUpperCase()),
 +            ),
 +          )
-+          .child(div().flex_1().h(1).bg(p.rowSubtleBorder).opacity(0.65))
++          .child(div().flex_1())
 +          .when(Boolean(groupAge), (el) =>
 +            el.child(
 +              this.etched(
 +                div()
 +                  .flex_none()
-+                  .text_size(9)
++                  .text_size(8.5)
 +                  .font_medium()
-+                  .text_color(anyStale ? t.accent : t.dim)
++                  .text_color(anyStale ? p.lcdPeak : p.lcdUnitIdle)
 +                  .tooltip("Monitor · " + groupAge)
 +                  .child((anyStale ? "STALE · " + groupAge : groupAge).toUpperCase()),
                ),
@@ -3227,7 +3192,7 @@ index 782baa7..de99cb9 100644
          ),
        );
    }
-@@ -2905,19 +4470,20 @@ export default class OrkestMod extends View {
+@@ -2905,19 +4436,20 @@ export default class OrkestMod extends View {
    }
  
    renderApiWallet(wallet, t) {
@@ -3237,36 +3202,38 @@ index 782baa7..de99cb9 100644
      const balance = walletBalance(reading, this.walletSpendingSource(wallet.label));
      const isEditing = this.editingWallet === key;
 -    const action = balance ? "Edit" : "Set balance";
-+    const action = balance ? "EDIT" : "SET BALANCE";
++    const action = balance ? "EDIT" : "SET";
      return v_flex()
        .w_full()
        .flex_none()
-       .px(GUTTER)
--      .py(6)
-+      .py(7)
-       .gap(4)
+-      .px(GUTTER)
++      .px(10)
+       .py(6)
+-      .gap(4)
++      .gap(3)
        .border_b_1()
 -      .border_color(t.border)
-+      .border_color(p.rowSubtleBorder)
++      .border_color(p.lcdDivider)
        .child(
          h_flex()
            .w_full()
-@@ -2928,36 +4494,56 @@ export default class OrkestMod extends View {
+@@ -2928,52 +4460,73 @@ export default class OrkestMod extends View {
              this.control(`billing-${wallet.id}`, t)
                .flex()
                .items_center()
 -              .h(CONTROL_HEIGHT)
-+              .h(20)
-+              .rounded(2)
++              .h(18)
++              .rounded(1.5)
                .accessibility_label("Open " + wallet.label + " billing dashboard")
 -              .text_size(TYPE.meta)
 -              .font_medium()
 -              .text_color(t.working)
-+              .text_size(10.5)
++              .text_size(10)
 +              .font_bold()
-+              .text_color(t.foreground)
++              .text_color(p.lcdInkFocus)
                .tooltip("Open billing dashboard")
-               .hover((el) => el.text_color(t.accent))
+-              .hover((el) => el.text_color(t.accent))
++              .hover((el) => el.text_color(p.lcdPeak))
                .on_click((_event, cx) => cx.open_url(wallet.url))
 -              .child(`${wallet.label} ↗`),
 +              .child(`${wallet.label.toUpperCase()} ↗`),
@@ -3285,8 +3252,8 @@ index 782baa7..de99cb9 100644
 -                    .child("Not set"),
 +                  this.etched(
 +                    div()
-+                      .text_size(9.5)
-+                      .text_color(t.dim)
++                      .text_size(9)
++                      .text_color(p.lcdUnitIdle)
 +                      .tooltip("API keys cannot read your balance. Open billing to check it.")
 +                      .child("NOT SET"),
 +                  ),
@@ -3295,40 +3262,44 @@ index 782baa7..de99cb9 100644
                .when(!isEditing && Boolean(balance), (el) =>
 -                el.child(div().text_size(TYPE.body).font_semibold().child(balance.amount)),
 +                el.child(
-+                  div()
-+                    .px(6)
-+                    .py(1.5)
-+                    .rounded(1.5)
-+                    .bg(p.lcdBg)
-+                    .border_1()
-+                    .border_color(p.vfdCellBorder)
-+                    .child(
-+                      this.etched(
-+                        div()
-+                          .text_size(10.5)
-+                          .font_bold()
-+                          .text_color(p.lcdInkFocus)
-+                          .child(balance.amount),
-+                      ),
-+                    ),
++                  this.etched(
++                    div()
++                      .text_size(10.5)
++                      .font_bold()
++                      .text_color(p.lcdInkFocus)
++                      .child(balance.amount),
++                  ),
 +                ),
                )
                .child(
-                 this.renderQuietButton(
-                   `edit-${wallet.id}`,
+-                this.renderQuietButton(
+-                  `edit-${wallet.id}`,
 -                  isEditing ? "Cancel" : action,
-+                  isEditing ? "CANCEL" : action,
-                   t,
-                   (_ev, cx) => {
+-                  t,
+-                  (_ev, cx) => {
++                this.control(`edit-${wallet.id}`, t)
++                  .h(18)
++                  .px(6)
++                  .flex()
++                  .items_center()
++                  .rounded(1.5)
++                  .border_1()
++                  .border_color(p.vfdCellBorder)
++                  .text_size(8.5)
++                  .font_semibold()
++                  .text_color(p.lcdUnitFocus)
++                  .hover((s) => s.border_color(p.vfdCellHoverBorder).text_color(p.lcdInkFocus))
++                  .on_click((_ev, cx) => {
                      this.editingWallet = isEditing ? null : key;
-@@ -2967,13 +4553,17 @@ export default class OrkestMod extends View {
+                     const editor = balanceEditor(reading);
+                     this.balanceCurrency = editor.currency;
+                     this.balanceInput.set_value(editor.amount);
                      if (!isEditing) this.balanceInput.focus();
                      cx.notify();
-                   },
+-                  },
 -                ),
-+                )
-+                  .h(20)
-+                  .text_size(9),
++                  })
++                  .child(this.etched(div().child(isEditing ? "CANCEL" : action))),
                ),
            ),
        )
@@ -3336,12 +3307,12 @@ index 782baa7..de99cb9 100644
          row.child(
 -          div().text_size(TYPE.meta).text_color(t.muted).child("Prepaid + eligible credits"),
 +          this.etched(
-+            div().text_size(9.5).text_color(t.dim).child("PREPAID + ELIGIBLE CREDITS"),
++            div().text_size(8.5).text_color(p.lcdUnitIdle).child("PREPAID + ELIGIBLE CREDITS"),
 +          ),
          ),
        )
        .when(isEditing, (row) =>
-@@ -2994,35 +4584,42 @@ export default class OrkestMod extends View {
+@@ -2994,35 +4547,42 @@ export default class OrkestMod extends View {
                      cx.notify();
                    },
                    { primary: this.balanceCurrency === currency },
@@ -3367,8 +3338,8 @@ index 782baa7..de99cb9 100644
 -              .child(`${balance.status} · ${balance.detail}`),
 +            this.etched(
 +              div()
-+                .text_size(9.5)
-+                .text_color(t.muted)
++                .text_size(9)
++                .text_color(p.lcdUnitFocus)
 +                .child(`${balance.status} · ${balance.detail}`.toUpperCase()),
 +            ),
            )
@@ -3380,8 +3351,8 @@ index 782baa7..de99cb9 100644
 -                .child(`Latest usage · ${balance.latest}`),
 +              this.etched(
 +                div()
-+                  .text_size(9)
-+                  .text_color(t.dim)
++                  .text_size(8.5)
++                  .text_color(p.lcdUnitIdle)
 +                  .child(`LATEST USAGE · ${balance.latest}`.toUpperCase()),
 +              ),
              ),
@@ -3394,7 +3365,7 @@ index 782baa7..de99cb9 100644
      const mono = this.monoFontFamily();
      const balances = this.quotaAccounts.filter((acc) => acc.isCredits);
      const credits = balances.filter((acc) => !acc.isApiWallet);
-@@ -3031,29 +4628,35 @@ export default class OrkestMod extends View {
+@@ -3031,24 +4591,48 @@ export default class OrkestMod extends View {
        this.renderAmount(
          acc,
          acc.creditsText,
@@ -3409,75 +3380,86 @@ index 782baa7..de99cb9 100644
 +    const cacheLabel = this.showingCache ? "CACHED QUOTAS" : "NO SUCCESSFUL REFRESH YET";
      const windows = this.quotaAccounts.filter((acc) => !acc.isCredits);
 -    const heading = (title) =>
--      h_flex()
--        .w_full()
--        .flex_none()
++    const vfdHeading = (title, count = null, countColor = p.lcdUnitFocus) =>
+       h_flex()
+         .w_full()
+         .flex_none()
 -        .px(GUTTER)
 -        .py(6)
 -        .bg(t.canvas)
--        .items_center()
++        .h(22)
++        .px(10)
++        .gap(6)
+         .items_center()
 -        .justify_between()
 -        .child(div().text_size(TYPE.body).font_semibold().text_color(t.foreground).child(title));
--    const isWide = this.deckWidth >= 640;
--    const column = () =>
--      v_flex()
--        .min_w(0)
--        .when(isWide, (el) => el.flex_1())
-+    const heading = (title, count = null, countColor = p.lcdUnitFocus) =>
-+      applySectionBand(h_flex(), p, { px: GUTTER, interactive: false })
++        .bg(p.lcdSlotBg)
++        .border_b_1()
++        .border_color(p.lcdDivider)
 +        .child(
 +          this.etched(
 +            div()
 +              .flex_none()
-+              .text_size(ampTokens().type.section)
++              .text_size(9)
 +              .font_semibold()
-+              .text_color(p.sectionLabel)
++              .text_color(p.lcdUnitFocus)
 +              .child(title.toUpperCase()),
 +          ),
 +        )
-+        .child(ampGrooves(p, 4))
++        .child(div().flex_1().h(1).bg(p.lcdDivider).opacity(0.65))
 +        .when(count != null, (el) =>
-+          el.child(ampCountBadge(count, countColor, p, this.monoFontFamily())),
++          el.child(
++            this.etched(
++              div()
++                .flex_none()
++                .text_size(9)
++                .font_bold()
++                .text_color(countColor)
++                .child(String(count)),
++            ),
++          ),
 +        );
-+    const isWide = this.deckWidth >= 640;
-+    const column = () =>
-+      v_flex()
-+        .min_w(0)
-+        .when(isWide, (el) => el.flex_1())
+     const isWide = this.deckWidth >= 640;
+     const column = () =>
+       v_flex()
+@@ -3056,7 +4640,7 @@ export default class OrkestMod extends View {
+         .when(isWide, (el) => el.flex_1())
          .when(!isWide, (el) => el.w_full().flex_none());
      const wallets = column()
-       .child(heading("API balances"))
-@@ -3064,13 +4667,19 @@ export default class OrkestMod extends View {
+-      .child(heading("API balances"))
++      .child(vfdHeading("API balances"))
+       .children(apiBalances.map(renderBalance))
+       .children(
+         API_WALLETS.filter((wallet) => balances.every((acc) => acc.accountId !== wallet.id)).map(
+@@ -3064,13 +4648,15 @@ export default class OrkestMod extends View {
          ),
        );
      const spending = column()
 -      .child(heading("API spending"))
-+      .child(heading("API spending", usage.length || null, p.lcdPhosphor))
++      .child(vfdHeading("API spending", usage.length || null, p.lcdPhosphor))
        .when(Boolean(this.spendingFailed), (el) =>
          el.child(
            div()
 -            .px(GUTTER)
 -            .pb(6)
 -            .text_size(TYPE.meta)
-+            .mx(GUTTER)
-+            .mb(6)
 +            .px(10)
 +            .py(6)
-+            .rounded(2)
-+            .bg(p.cardBg)
-+            .border_l_2()
-+            .border_color(t.blocked)
-+            .text_size(11.5)
++            .border_b_1()
++            .border_color(p.lcdDivider)
++            .text_size(10)
              .text_color(t.blocked)
              .child(
                this.spendingUpdatedAt || (this.apiSpending || []).length > 0
-@@ -3080,11 +4689,13 @@ export default class OrkestMod extends View {
+@@ -3080,11 +4666,15 @@ export default class OrkestMod extends View {
          ),
        )
        .when(usage.length === 0, (el) =>
 -        el.child(div().p(12).text_size(TYPE.body).text_color(t.muted).child("No spending reports")),
 +        el.child(
-+          div().px(GUTTER).pb(8).text_size(11.5).text_color(t.dim).child("No spending reports"),
++          this.etched(
++            div().px(10).py(7).text_size(9.5).text_color(p.lcdUnitIdle).child("NO SPENDING REPORTS"),
++          ),
 +        ),
        )
        .children(
@@ -3487,7 +3469,7 @@ index 782baa7..de99cb9 100644
              [
                acc.source,
                formatRelativeAge(acc.fetchedAt),
-@@ -3096,40 +4707,129 @@ export default class OrkestMod extends View {
+@@ -3096,124 +4686,741 @@ export default class OrkestMod extends View {
            ]),
          ),
        );
@@ -3496,15 +3478,17 @@ index 782baa7..de99cb9 100644
 +      .min_w(0)
 +      .when(isDockWide, (el) => el.flex_1())
 +      .when(!isDockWide, (el) => el.w_full().flex_none())
-+      .child(heading("Quota remaining", windows.length || null, p.lcdPhosphor))
++      .child(vfdHeading("Quota remaining", windows.length || null, p.lcdPhosphor))
 +      .when(windows.length === 0, (el) =>
 +        el.child(
-+          div()
-+            .px(GUTTER)
-+            .py(10)
-+            .text_size(11.5)
-+            .text_color(t.dim)
-+            .child(this.isFetchingQuota ? "Loading quotas…" : "No quota readings"),
++          this.etched(
++            div()
++              .px(10)
++              .py(10)
++              .text_size(9.5)
++              .text_color(p.lcdUnitIdle)
++              .child(this.isFetchingQuota ? "LOADING QUOTAS…" : "NO QUOTA READINGS"),
++          ),
 +        ),
 +      )
 +      .children(
@@ -3514,11 +3498,11 @@ index 782baa7..de99cb9 100644
 +      );
 +    const balancesAndSpending = v_flex()
 +      .min_w(0)
-+      .when(isDockWide, (el) => el.flex_1().border_l_1().border_color(p.rowSubtleBorder))
++      .when(isDockWide, (el) => el.flex_1().border_l_1().border_color(p.lcdDivider))
 +      .when(!isDockWide, (el) => el.w_full().flex_none())
 +      .when(credits.length > 0, (el) =>
 +        el
-+          .child(heading("Credit balances", credits.length, p.lcdPeak))
++          .child(vfdHeading("Credit balances", credits.length, p.lcdPeak))
 +          .children(credits.map(renderBalance)),
 +      )
 +      .child(
@@ -3532,14 +3516,14 @@ index 782baa7..de99cb9 100644
        .flex_1()
        .min_h(0)
        .w_full()
-+      .pb(8)
-       .overflow_y_scrollbar()
+-      .overflow_y_scrollbar()
++      .bg(t.chrome)
        .child(
          h_flex()
 +          .relative()
            .w_full()
            .flex_none()
-+          .h(28)
++          .h(26)
            .px(GUTTER)
 -          .py(7)
 +          .gap(6)
@@ -3604,60 +3588,79 @@ index 782baa7..de99cb9 100644
 +                (_ev, syncCx) =>
 +                  this.refreshSoon(syncCx, { forceQuota: true, forceSpending: true }),
 +              )
-+                .h(20)
++                .h(18)
 +                .px(7)
 +                .text_size(9)
 +                .tooltip("Refresh quotas, balances & spending"),
 +            ),
            ),
        )
-       .when(this.quotaFailed, (el) =>
-         el.child(
-           div()
+-      .when(this.quotaFailed, (el) =>
+-        el.child(
+-          div()
 -            .px(GUTTER)
 -            .pb(8)
 -            .text_size(TYPE.body)
 -            .font_semibold()
-+            .mx(GUTTER)
-+            .mt(6)
-+            .px(10)
-+            .py(6)
-+            .rounded(2)
-+            .bg(p.cardBg)
-+            .border_l_2()
-+            .border_color(t.blocked)
-+            .text_size(11.5)
-+            .font_medium()
-             .text_color(t.blocked)
-             .child(
-               this.quotaUpdatedAt || this.showingCache
-@@ -3138,82 +4838,577 @@ export default class OrkestMod extends View {
-             ),
-         ),
-       )
--      .child(heading("Quota remaining"))
--      .when(windows.length === 0, (el) =>
--        el.child(
--          div()
--            .p(12)
--            .text_size(TYPE.body)
--            .text_color(t.dim)
--            .child(this.isFetchingQuota ? "Loading quotas…" : "No quota readings"),
--        ),
--      )
--      .children(windows.map((acc) => this.renderQuotaPool(acc, t)))
--      .when(credits.length > 0, (el) =>
--        el.child(heading("Credit balances")).children(credits.map(renderBalance)),
--      )
-       .child(
--        (isWide ? h_flex().items_start().gap(12) : v_flex())
-+        (isDockWide ? h_flex().items_start() : v_flex())
-           .w_full()
-           .flex_none()
--          .child(wallets)
--          .child(spending),
-+          .child(quotaSection)
-+          .child(balancesAndSpending),
+-            .text_color(t.blocked)
++      // Single continuous recessed smoked-obsidian VFD glass display bay
++      .child(
++        div()
++          .flex_1()
++          .min_h(0)
++          .w_full()
++          .p(6)
++          .child(
++            div()
++              .size_full()
++              .rounded(2)
++              .border_r_1()
++              .border_b_1()
++              .border_color(p.lcdInsetLight)
++              .child(
++                v_flex()
++                  .relative()
++                  .size_full()
++                  .overflow_hidden()
++                  .rounded(2)
++                  .border_t_1()
++                  .border_l_1()
++                  .border_color(p.lcdInsetDark)
++                  .bg(p.lcdBg)
++                  .child(ampVfdGlassBg(p))
++                  .child(
++                    v_flex()
++                      .flex_1()
++                      .min_h(0)
++                      .w_full()
++                      .overflow_y_scrollbar()
++                      .when(this.quotaFailed, (el) =>
++                        el.child(
++                          div()
++                            .px(10)
++                            .py(6)
++                            .border_b_1()
++                            .border_color(p.lcdDivider)
++                            .text_size(10)
++                            .font_medium()
++                            .text_color(t.blocked)
++                            .child(
++                              this.quotaUpdatedAt || this.showingCache
++                                ? "Quota refresh failed · showing stale data"
++                                : "Quota refresh failed · try again",
++                            ),
++                        ),
++                      )
++                      .child(
++                        (isDockWide ? h_flex().items_start() : v_flex())
++                          .w_full()
++                          .flex_none()
++                          .child(quotaSection)
++                          .child(balancesAndSpending),
++                      ),
++                  ),
++              ),
++          ),
 +      );
 +  }
 +
@@ -3767,7 +3770,10 @@ index 782baa7..de99cb9 100644
 +            .justify_between()
 +            .gap(1)
 +            // Top micro-row: provider icon + pool name + 7D % + reset countdown
-+            .child(
+             .child(
+-              this.quotaUpdatedAt || this.showingCache
+-                ? "Quota refresh failed · showing stale data"
+-                : "Quota refresh failed · try again",
 +              h_flex()
 +                .w_full()
 +                .h(13)
@@ -3910,7 +3916,8 @@ index 782baa7..de99cb9 100644
 +                    ),
 +                  ),
 +                ),
-+            ),
+             ),
+-        ),
 +        );
 +    };
 +
@@ -3938,7 +3945,9 @@ index 782baa7..de99cb9 100644
 +      .border_1()
 +      .border_color(
 +        isToggleFocused ? t.accent : isExpanded ? p.vfdCellHoverBorder : p.vfdCellBorder,
-+      )
+       )
+-      .child(heading("Quota remaining"))
+-      .when(windows.length === 0, (el) =>
 +      .hover((s) => s.border_color(p.vfdCellHoverBorder))
 +      .on_change((next, toggleCx) => this.toggleUsageDock(next, toggleCx))
 +      .child(ampVfdGlassBg(p, { cell: true }))
@@ -4116,7 +4125,7 @@ index 782baa7..de99cb9 100644
 +          .border_b_1()
 +          .border_color(p.lcdInsetLight)
 +          .child(vfdBay),
-       );
++      );
 +
 +    const targetOpen = Boolean(shared("amp.usageDockOpen"));
 +    const showDrawer = targetOpen || this.dockAnimating || this.deckHeight > dockH + 8;
@@ -4139,7 +4148,12 @@ index 782baa7..de99cb9 100644
 +        sizeCx.notify();
 +      })
 +      .when(showDrawer, (el) =>
-+        el.child(
+         el.child(
+-          div()
+-            .p(12)
+-            .text_size(TYPE.body)
+-            .text_color(t.dim)
+-            .child(this.isFetchingQuota ? "Loading quotas…" : "No quota readings"),
 +          v_flex()
 +            .id("usage-dock-panel")
 +            .flex_1()
@@ -4154,12 +4168,24 @@ index 782baa7..de99cb9 100644
 +            )
 +            .child(div().w_full().h(1).flex_none().bg(p.sheenIdle))
 +            .child(this.renderQuota(t)),
-+        ),
-+      )
+         ),
+       )
+-      .children(windows.map((acc) => this.renderQuotaPool(acc, t)))
+-      .when(credits.length > 0, (el) =>
+-        el.child(heading("Credit balances")).children(credits.map(renderBalance)),
+-      )
+-      .child(
+-        (isWide ? h_flex().items_start().gap(12) : v_flex())
+-          .w_full()
+-          .flex_none()
+-          .child(wallets)
+-          .child(spending),
+-      );
 +      .child(bottomRack);
    }
  
    renderQuotaLabel(acc, t) {
++    const p = ampPalette(t);
      const icon = harnessIconSpec(acc.provider);
      return h_flex()
        .min_w(0)
@@ -4177,20 +4203,20 @@ index 782baa7..de99cb9 100644
 -          .tooltip(acc.label)
 -          .child(acc.label),
 +        h_flex()
-+          .w(14)
++          .w(13)
 +          .flex_none()
 +          .items_center()
 +          .justify_center()
-+          .child(this.renderHarnessIcon(icon.icon, icon.tint, 13, t.muted)),
++          .child(this.renderHarnessIcon(icon.icon, icon.tint, 12.5, p.lcdUnitFocus)),
 +      )
 +      .child(
 +        this.etched(
 +          div()
 +            .min_w(0)
 +            .truncate()
-+            .text_size(10.5)
++            .text_size(10)
 +            .font_bold()
-+            .text_color(t.foreground)
++            .text_color(p.lcdInkFocus)
 +            .tooltip(acc.label)
 +            .child(String(acc.label || "").toUpperCase()),
 +        ),
@@ -4208,7 +4234,7 @@ index 782baa7..de99cb9 100644
            .accessibility_label((isExpanded ? "Hide " : "Show ") + acc.label + " details")
            .flex()
            .flex_col()
-+          .hover((style) => style.bg(t.hover))
++          .hover((style) => style.bg(p.lcdSlotHover))
            .on_click((_event, cx) => {
              this.expandedCredit = isExpanded ? null : acc.id;
              cx.notify();
@@ -4222,20 +4248,21 @@ index 782baa7..de99cb9 100644
      return row
        .w_full()
        .flex_none()
-       .px(GUTTER)
+-      .px(GUTTER)
 -      .pt(canExpand ? 2 : 7)
 -      .pb(7)
 -      .gap(4)
-+      .py(7)
-+      .gap(3)
++      .px(10)
++      .py(6)
++      .gap(2)
        .border_b_1()
 -      .border_color(t.border)
-+      .border_color(p.rowSubtleBorder)
-+      .when(isExpanded, (el) => el.bg(p.rowActiveBg))
++      .border_color(p.lcdDivider)
++      .when(isExpanded, (el) => el.bg(p.lcdSlotHover))
        .child(
          h_flex()
            .w_full()
-+          .h(20)
++          .h(18)
            .items_center()
 -          .when(canExpand, (line) =>
 -            line
@@ -4247,7 +4274,7 @@ index 782baa7..de99cb9 100644
            .justify_between()
            .gap(8)
            .child(
-@@ -3221,42 +5416,90 @@ export default class OrkestMod extends View {
+@@ -3221,42 +5428,70 @@ export default class OrkestMod extends View {
                .flex_1()
                .min_w(0)
                .items_center()
@@ -4259,35 +4286,15 @@ index 782baa7..de99cb9 100644
 +            h_flex()
 +              .flex_none()
 +              .items_center()
-+              .gap(6)
++              .gap(5)
 +              .child(
 +                div()
-+                  .rounded(1.5)
-+                  .border_r_1()
-+                  .border_b_1()
-+                  .border_color(p.vfdCellBorder)
-+                  .child(
-+                    div()
-+                      .relative()
-+                      .overflow_hidden()
-+                      .px(6)
-+                      .py(1.5)
-+                      .rounded(1.5)
-+                      .border_t_1()
-+                      .border_l_1()
-+                      .border_color(p.lcdInsetDark)
-+                      .bg(p.lcdBg)
-+                      .child(ampVfdGlassBg(p, { cell: true }))
-+                      .child(
-+                        div()
-+                          .flex_none()
-+                          .text_size(10.5)
-+                          .font_bold()
-+                          .text_color(amountInk)
-+                          .when(Boolean(mono), (value) => value.font_family(mono))
-+                          .child(amount),
-+                      ),
-+                  ),
++                  .flex_none()
++                  .text_size(10.5)
++                  .font_bold()
++                  .text_color(amountInk)
++                  .when(Boolean(mono), (value) => value.font_family(mono))
++                  .child(amount),
 +              )
                .when(canExpand, (el) =>
                  el.child(
@@ -4295,7 +4302,7 @@ index 782baa7..de99cb9 100644
 -                    .text_color(t.muted)
 -                    .text_size(TYPE.meta)
 -                    .child(isExpanded ? "Hide ▴" : "Details ▾"),
-+                  this.renderDisclosureChevron(`credit-chevron-${acc.id}`, isExpanded, t.dim, 11),
++                  this.renderDisclosureChevron(`credit-chevron-${acc.id}`, isExpanded, p.lcdUnitIdle, 10),
                  ),
                ),
 -          )
@@ -4318,9 +4325,9 @@ index 782baa7..de99cb9 100644
 -            .child("Provider · " + (formatRelativeAge(acc.fetchedAt) || "age unknown")),
 +          this.etched(
 +            div()
-+              .pl(20)
-+              .text_size(9)
-+              .text_color(t.dim)
++              .pl(19)
++              .text_size(8.5)
++              .text_color(p.lcdUnitIdle)
 +              .child(
 +                ("PROVIDER · " + (formatRelativeAge(acc.fetchedAt) || "AGE UNKNOWN")).toUpperCase(),
 +              ),
@@ -4333,10 +4340,10 @@ index 782baa7..de99cb9 100644
 +        r.child(
 +          this.etched(
 +            div()
-+              .pl(20)
-+              .text_size(9)
++              .pl(19)
++              .text_size(8.5)
 +              .font_semibold()
-+              .text_color(t.accent)
++              .text_color(p.lcdPeak)
 +              .child(acc.stale.toUpperCase()),
 +          ),
 +        ),
@@ -4348,21 +4355,21 @@ index 782baa7..de99cb9 100644
 +          inner.child(
 +            v_flex()
 +              .w_full()
-+              .pl(20)
++              .pl(19)
 +              .when(canExpand, (box) =>
-+                box.mt(3).pt(5).border_t_1().border_color(p.rowSubtleBorder),
++                box.mt(3).pt(4).border_t_1().border_color(p.lcdDivider),
 +              )
 +              .gap(2)
 +              .children(
 +                details.map((line) =>
-+                  this.etched(div().text_size(9.5).text_color(t.muted).child(line)),
++                  this.etched(div().text_size(9).text_color(p.lcdUnitFocus).child(line)),
 +                ),
 +              ),
 +          ),
          ),
        );
    }
-@@ -3273,6 +5516,13 @@ export default class OrkestMod extends View {
+@@ -3273,6 +5508,13 @@ export default class OrkestMod extends View {
        this.peekTerminal = "";
      }
      const t = theme();
@@ -4376,7 +4383,7 @@ index 782baa7..de99cb9 100644
      const inbox = this.inbox();
      this.followFocus(inbox);
      const counts = summarizeCounts(inbox.rows);
-@@ -3285,6 +5535,7 @@ export default class OrkestMod extends View {
+@@ -3285,6 +5527,7 @@ export default class OrkestMod extends View {
          .min_h(0)
          .overflow_hidden()
          .bg(this.isBare ? t.chrome : t.surface)
@@ -4384,7 +4391,7 @@ index 782baa7..de99cb9 100644
          .text_color(t.foreground)
          .text_size(TYPE.body)
          .track_focus(this.focusHandle)
-@@ -3358,24 +5609,27 @@ export default class OrkestMod extends View {
+@@ -3358,24 +5601,27 @@ export default class OrkestMod extends View {
                sizeCx.notify();
              })
              .child(v_flex().flex_1().min_h(0).overflow_hidden().child(this.renderInbox(t, inbox)))
@@ -4427,10 +4434,10 @@ index 782baa7..de99cb9 100644
    }
  }
 diff --git a/amp-pane/main.js b/amp-pane/main.js
-index ef935c8..8de6aea 100644
+index ef935c8..5fec11b 100644
 --- a/amp-pane/main.js
 +++ b/amp-pane/main.js
-@@ -1,12 +1,471 @@
+@@ -1,12 +1,495 @@
 -// Low-key graphical GPUI Agent Bar (`orkest-pane`) for Herdr Desktop (`layouts/orkest.json`).
 -// Two rows keep the current task visible as pane width changes.
 +// Winamp-inspired GPUI Agent Bar (`amp-pane`) for Herdr Desktop (`layouts/orkest-amp.json`).
@@ -4528,14 +4535,6 @@ index ef935c8..8de6aea 100644
 +  .line_to("100%", "0%")
 +  .line_to("100%", "100%")
 +  .line_to("0%", "100%")
-+  .close()
-+  .build();
-+
-+// Classic Winamp geometric play triangle
-+const PLAY_TRI = PathBuilder.fill()
-+  .move_to("15%", "12%")
-+  .line_to("92%", "50%")
-+  .line_to("15%", "88%")
 +  .close()
 +  .build();
 +
@@ -4647,6 +4646,15 @@ index ef935c8..8de6aea 100644
 +  h: ["1000", "1000", "1110", "1001", "1001", "1001", "1001"],
 +  "-": ["0000", "0000", "0000", "1111", "0000", "0000", "0000"],
 +  ":": ["0", "0", "1", "0", "1", "0", "0"],
++  ".": ["0", "0", "0", "0", "0", "0", "1"],
++  "%": ["11001", "11010", "00010", "00100", "01000", "01011", "10011"],
++  "<": ["0001", "0010", "0100", "1000", "0100", "0010", "0001"],
++  ">": ["1000", "0100", "0010", "0001", "0010", "0100", "1000"],
++  "+": ["000", "010", "010", "111", "010", "010", "000"],
++  "!": ["0110", "0110", "0110", "0110", "0000", "0110", "0110"],
++  "▶": ["1000", "1100", "1110", "1111", "1110", "1100", "1000"],
++  "❚": ["1001", "1001", "1001", "1001", "1001", "1001", "1001"],
++  "■": ["0000", "1111", "1111", "1111", "1111", "1111", "0000"],
 +  " ": ["00", "00", "00", "00", "00", "00", "00"],
 +});
 +
@@ -4668,25 +4676,33 @@ index ef935c8..8de6aea 100644
 +  return (n * 53 % 97) / 97;
 +}
 +
-+function dotGlyph(ch, litColor, ghostColor, litOpacity, charIdx = 0, morph = null) {
++function dotGlyph(
++  ch,
++  litColor,
++  ghostColor,
++  litOpacity,
++  charIdx = 0,
++  morph = null,
++  { dotSize = 1.15, rowGap = 0.65, colGap = 0.45, ghostOpacity = 0.16 } = {},
++) {
 +  const rows = DOT_FONT[ch] ?? DOT_FONT["-"];
 +  return v_flex()
 +    .flex_none()
-+    .gap(0.65)
++    .gap(rowGap)
 +    .children(
 +      rows.map((row, rIdx) =>
 +        h_flex()
-+          .gap(0.45)
++          .gap(colGap)
 +          .children(
 +            Array.from(row, (bit, cIdx) => {
 +              let color = bit === "1" ? litColor : ghostColor;
-+              let opacity = bit === "1" ? litOpacity : 0.16;
++              let opacity = bit === "1" ? litOpacity : ghostOpacity;
 +              if (morph && bit === "1") {
 +                const h = dotHash(charIdx, rIdx, cIdx, morph.seed) * 0.76 + (rIdx / 7) * 0.24;
 +                if (morph.dir === "in") {
 +                  if (morph.progress < h) {
 +                    color = ghostColor;
-+                    opacity = 0.16;
++                    opacity = ghostOpacity;
 +                  } else if (morph.progress < h + 0.18) {
 +                    color = morph.sparkColor;
 +                    opacity = litOpacity;
@@ -4694,16 +4710,40 @@ index ef935c8..8de6aea 100644
 +                } else if (morph.dir === "out") {
 +                  if (morph.progress >= h + 0.16) {
 +                    color = ghostColor;
-+                    opacity = 0.16;
++                    opacity = ghostOpacity;
 +                  } else if (morph.progress >= h) {
 +                    color = morph.emberColor;
 +                    opacity = litOpacity * 0.42;
 +                  }
 +                }
 +              }
-+              return div().size(1.15).rounded_full().bg(color).opacity(opacity);
++              return div().size(dotSize).rounded_full().bg(color).opacity(opacity);
 +            }),
 +          ),
++      ),
++    );
++}
++
++function dotText(
++  text,
++  litColor,
++  ghostColor,
++  litOpacity,
++  { dotSize = 1.15, rowGap = 0.65, colGap = 0.45, charGap = 1.8, ghostOpacity = 0.16 } = {},
++) {
++  const chars = Array.from(String(text || "").toUpperCase());
++  return h_flex()
++    .flex_none()
++    .items_center()
++    .gap(charGap)
++    .children(
++      chars.map((ch, idx) =>
++        dotGlyph(ch, litColor, ghostColor, litOpacity, idx, null, {
++          dotSize,
++          rowGap,
++          colGap,
++          ghostOpacity,
++        }),
 +      ),
 +    );
 +}
@@ -4713,59 +4753,50 @@ index ef935c8..8de6aea 100644
 +  return typeof mode === "string" && VIS_MODES.includes(mode) ? mode : "spectrum";
 +}
 +
-+// Classic Winamp geometric transport indicator inside the VFD glass.
++// Dot-matrix VFD transport indicator matching the 7-dot height of the radio clock.
++// Working = phosphor play, Idle/Paused = warm amber/orange pause, Done = done square, Blocked = pulsing alert.
 +function lcdTransport(paneId, status, focused, p, t) {
 +  if (status === "working") {
-+    return div()
-+      .relative()
-+      .w(7)
-+      .h(9)
-+      .flex_none()
-+      .tooltip("Working")
-+      .child(
-+        globalThis.window
-+          .paint_path(PLAY_TRI, Background.solid(focused ? p.lcdPhosphor : p.lcdPhosphorDim))
-+          .absolute()
-+          .top(0)
-+          .left(0)
-+          .size_full(),
-+      );
-+  }
-+  if (status === "blocked") {
-+    return v_flex()
-+      .id(`amp-tr-blk-${paneId}`)
-+      .w(7)
-+      .h(10)
++    return h_flex()
++      .w(8)
++      .h(14)
 +      .flex_none()
 +      .items_center()
 +      .justify_center()
-+      .gap(1.5)
++      .tooltip("Working")
++      .child(dotGlyph("▶", focused ? p.lcdPhosphor : p.lcdPhosphorDim, p.lcdOff, focused ? 1 : 0.85));
++  }
++  if (status === "blocked") {
++    return h_flex()
++      .id(`amp-tr-blk-${paneId}`)
++      .w(8)
++      .h(14)
++      .flex_none()
++      .items_center()
++      .justify_center()
 +      .tooltip("Blocked · needs attention")
 +      .loop("opacity", { from: 0.35, to: 1, period: 850, easing: "ease-in-out" })
-+      .child(div().w(2).h(5).rounded(0.5).bg(t.blocked))
-+      .child(div().w(2).h(2).rounded_full().bg(t.blocked));
++      .child(dotGlyph("!", t.blocked, p.lcdOff, 1));
 +  }
 +  if (status === "done") {
 +    return h_flex()
-+      .w(7)
-+      .h(9)
++      .w(8)
++      .h(14)
 +      .flex_none()
 +      .items_center()
 +      .justify_center()
 +      .tooltip("Done")
-+      .child(div().size(5.5).rounded(0.5).bg(focused ? p.lcdDone : p.lcdPhosphorDim));
++      .child(dotGlyph("■", focused ? p.lcdDone : p.lcdPhosphorDim, p.lcdOff, focused ? 0.95 : 0.78));
 +  }
-+  // Idle: twin recessed pause bars (classic pause glyph)
++  // Idle / Paused: classic warm orange/amber dot-matrix pause glyph
 +  return h_flex()
-+    .w(7)
-+    .h(9)
++    .w(8)
++    .h(14)
 +    .flex_none()
 +    .items_center()
 +    .justify_center()
-+    .gap(1.5)
-+    .tooltip("Idle")
-+    .child(div().w(1.5).h(6).rounded(0.5).bg(p.lcdOff).opacity(focused ? 0.8 : 0.55))
-+    .child(div().w(1.5).h(6).rounded(0.5).bg(p.lcdOff).opacity(focused ? 0.8 : 0.55));
++    .tooltip("Idle / Paused")
++    .child(dotGlyph("❚", p.lcdPeak, p.lcdOff, focused ? 0.95 : 0.65));
 +}
 +
 +function tickerSlice(text, offset, capacity) {
@@ -4907,7 +4938,7 @@ index ef935c8..8de6aea 100644
  export function taskLinks(task, goal) {
    const links = [];
    for (const match of [task, goal]
-@@ -23,17 +482,15 @@ export function taskLinks(task, goal) {
+@@ -23,17 +506,15 @@ export function taskLinks(task, goal) {
    return links;
  }
  
@@ -4927,7 +4958,7 @@ index ef935c8..8de6aea 100644
  export function terminalUsage(
    telemetry,
    address,
-@@ -87,8 +544,6 @@ export function terminalUsage(
+@@ -87,8 +568,6 @@ export function terminalUsage(
    return paneUsage(telemetry.fuelStrip, harness, model, now);
  }
  
@@ -4936,7 +4967,7 @@ index ef935c8..8de6aea 100644
  export function paneUsage(rows, harness, model, now = Date.now()) {
    if (!Array.isArray(rows)) return null;
    const key = harness.toLowerCase();
-@@ -138,6 +593,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
+@@ -138,6 +617,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
    };
  }
  
@@ -4965,7 +4996,7 @@ index ef935c8..8de6aea 100644
  const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
  
  const EFFORT_LEVELS = Object.freeze({
-@@ -293,7 +770,7 @@ function channels(background) {
+@@ -293,7 +794,7 @@ function channels(background) {
  function programInk(baseTheme, background) {
    const rgb = channels(background);
    const ink = contrastInk(rgb);
@@ -4974,7 +5005,7 @@ index ef935c8..8de6aea 100644
      "#" +
      rgb
        .map((channel) =>
-@@ -302,13 +779,13 @@ function programInk(baseTheme, background) {
+@@ -302,13 +803,13 @@ function programInk(baseTheme, background) {
            .padStart(2, "0"),
        )
        .join("");
@@ -4991,7 +5022,7 @@ index ef935c8..8de6aea 100644
      accent: foreground,
      working: foreground,
      blocked: foreground,
-@@ -316,24 +793,818 @@ function programInk(baseTheme, background) {
+@@ -316,24 +817,818 @@ function programInk(baseTheme, background) {
    };
  }
  
@@ -5813,7 +5844,7 @@ index ef935c8..8de6aea 100644
        .text_color(t.dim)
        .tooltip(label)
        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-@@ -342,103 +1613,157 @@ export default class OrkestPane extends View {
+@@ -342,103 +1637,162 @@ export default class OrkestPane extends View {
          cx.stop_propagation();
          run(command, args);
        })
@@ -5874,43 +5905,48 @@ index ef935c8..8de6aea 100644
 +    if (chips) {
 +      return btn.children(
 +        chips.map((chip, idx) => {
-+          // Keep usage secondary: calm muted phosphor at healthy levels; highlight only when low/warning.
++          // Dot-matrix VFD quota readout matching the timer & transport display language.
 +          const valColor = chip.warn
 +            ? t.blocked
 +            : chip.mid
-+              ? p.lcdQuotaWarnText
++              ? p.lcdPeak
 +              : focused
-+                ? p.lcdQuotaOkText
-+                : p.lcdUnitIdle;
-+          let valEl = div()
++                ? p.lcdPhosphor
++                : p.lcdPhosphorDim;
++          const unitColor = focused ? p.lcdUnitFocus : p.lcdUnitDim;
++          const valEl = h_flex()
 +            .flex_none()
-+            .w(26)
-+            .flex()
++            .min_w(24)
 +            .justify_end()
-+            .text_size(10)
-+            .font_medium()
-+            .text_color(valColor)
-+            .child(chip.val);
-+          let unitEl = chip.unit
-+            ? div()
++            .items_center()
++            .child(
++              dotText(chip.val, valColor, p.lcdOff, focused ? 0.96 : 0.8, {
++                dotSize: 1.05,
++                rowGap: 0.55,
++                colGap: 0.38,
++                charGap: 1.5,
++                ghostOpacity: 0.14,
++              }),
++            );
++          const unitEl = chip.unit
++            ? h_flex()
 +                .flex_none()
-+                .min_w(34)
-+                .flex()
-+                .justify_end()
-+                .text_size(9)
-+                .font_medium()
-+                .text_color(focused ? p.lcdUnitIdle : p.lcdUnitDim)
-+                .child(chip.unit.toUpperCase())
++                .items_center()
++                .child(
++                  dotText(chip.unit.replace(/\s+/gu, " "), unitColor, p.lcdOff, focused ? 0.82 : 0.62, {
++                    dotSize: 0.85,
++                    rowGap: 0.45,
++                    colGap: 0.3,
++                    charGap: 1.25,
++                    ghostOpacity: 0.1,
++                  }),
++                )
 +            : null;
-+          if (monoFont) {
-+            valEl = valEl.font_family(monoFont);
-+            if (unitEl) unitEl = unitEl.font_family(monoFont);
-+          }
 +          return h_flex()
 +            .flex_none()
 +            .items_center()
-+            .gap(3.5)
-+            .when(idx > 0, (el) => el.pl(5).border_l_1().border_color(p.lcdDivider))
++            .gap(4.5)
++            .when(idx > 0, (el) => el.pl(6).border_l_1().border_color(p.lcdDivider))
 +            .child(valEl)
 +            .when(Boolean(unitEl), (el) => el.child(unitEl));
 +        }),
@@ -6024,7 +6060,7 @@ index ef935c8..8de6aea 100644
      );
    }
  
-@@ -447,7 +1772,7 @@ export default class OrkestPane extends View {
+@@ -447,7 +1801,7 @@ export default class OrkestPane extends View {
        h_flex()
          .flex_none()
          .items_center()
@@ -6033,7 +6069,7 @@ index ef935c8..8de6aea 100644
          .child(
            this.renderActionButton(t, `ph-r-${paneId}`, "split-right", "Split right", "pane.split", {
              direction: "right",
-@@ -478,7 +1803,7 @@ export default class OrkestPane extends View {
+@@ -478,7 +1832,7 @@ export default class OrkestPane extends View {
      );
    }
  
@@ -6042,7 +6078,7 @@ index ef935c8..8de6aea 100644
      const fallbackTitle =
        paneInfo.title && paneInfo.title !== paneInfo.terminal && !/^t\d+$/u.test(paneInfo.title)
          ? paneInfo.title
-@@ -494,14 +1819,35 @@ export default class OrkestPane extends View {
+@@ -494,14 +1848,35 @@ export default class OrkestPane extends View {
        ? `${formatFolder(paneInfo.cwd)} · ${paneInfo.branch}`
        : formatFolder(paneInfo.cwd);
  
@@ -6081,7 +6117,7 @@ index ef935c8..8de6aea 100644
        .on_hover((isHovered, cx) => {
          this.isHovered = isHovered;
          cx.notify();
-@@ -529,7 +1875,286 @@ export default class OrkestPane extends View {
+@@ -529,7 +1904,286 @@ export default class OrkestPane extends View {
        .when(this.isHovered, (el) => this.appendHoverControls(el, paneId, paneInfo, t));
    }
  
@@ -6369,7 +6405,7 @@ index ef935c8..8de6aea 100644
      const paneId = props()?.pane;
      const allPanes = panes();
      const source = allPanes.find((item) => item.pane === paneId);
-@@ -541,6 +2166,7 @@ export default class OrkestPane extends View {
+@@ -541,6 +2195,7 @@ export default class OrkestPane extends View {
      const base = theme();
      const background = paneInfo.program_background;
      const t = base;
@@ -6377,7 +6413,7 @@ index ef935c8..8de6aea 100644
  
      const labels = liveTerm?.labels && typeof liveTerm.labels === "object" ? liveTerm.labels : {};
  
-@@ -556,6 +2182,7 @@ export default class OrkestPane extends View {
+@@ -556,6 +2211,7 @@ export default class OrkestPane extends View {
          paneInfo,
          allPanes,
          background ? programInk(base, background) : base,
@@ -6385,7 +6421,7 @@ index ef935c8..8de6aea 100644
          background,
        );
      }
-@@ -611,14 +2238,13 @@ export default class OrkestPane extends View {
+@@ -611,14 +2267,13 @@ export default class OrkestPane extends View {
      const task = rawTask || cleanPaneTitle || goal || repo;
      const width = this.barWidth / (Number(settings().zoom) || 1);
      const available =
@@ -6403,7 +6439,7 @@ index ef935c8..8de6aea 100644
      const details = [
        fullAgentName,
        state,
-@@ -631,6 +2257,7 @@ export default class OrkestPane extends View {
+@@ -631,6 +2286,7 @@ export default class OrkestPane extends View {
      ]
        .filter(Boolean)
        .join("\n");
@@ -6411,7 +6447,7 @@ index ef935c8..8de6aea 100644
      const harness = field("harness") || paneInfo.program?.key || sharedAgent?.harness || "";
      const reading = terminalUsage(
        telemetry,
-@@ -640,142 +2267,431 @@ export default class OrkestPane extends View {
+@@ -640,142 +2296,431 @@ export default class OrkestPane extends View {
        model,
        planner && executor,
      );
@@ -6952,7 +6988,7 @@ index ef935c8..8de6aea 100644
                  ),
              ),
            )
-@@ -786,98 +2702,210 @@ export default class OrkestPane extends View {
+@@ -786,98 +2731,210 @@ export default class OrkestPane extends View {
              el.child(
                h_flex()
                  .flex_none()
