@@ -1,5 +1,5 @@
 diff --git a/amp-orkest/main.js b/amp-orkest/main.js
-index 782baa7..20e473c 100644
+index 782baa7..5aa9ef0 100644
 --- a/amp-orkest/main.js
 +++ b/amp-orkest/main.js
 @@ -3,7 +3,7 @@
@@ -19,7 +19,7 @@ index 782baa7..20e473c 100644
    spaces,
    terminalRows,
    terminals,
-@@ -66,7 +67,7 @@ import {
+@@ -66,9 +67,23 @@ import {
  const TYPE = { title: 14, body: 13, meta: 12 };
  const GUTTER = 10;
  const CONTROL_HEIGHT = 28;
@@ -27,8 +27,24 @@ index 782baa7..20e473c 100644
 +const BAR_HEIGHT = 35;
  const DRAWER_MS = 145;
  
++const DECK_TRI_UP = PathBuilder.fill()
++  .move_to("50%", "10%")
++  .line_to("94%", "92%")
++  .line_to("6%", "92%")
++  .close()
++  .build();
++
++const DECK_TRI_DOWN = PathBuilder.fill()
++  .move_to("6%", "8%")
++  .line_to("94%", "8%")
++  .line_to("50%", "90%")
++  .close()
++  .build();
++
  const API_WALLETS = [
-@@ -155,11 +156,239 @@ function repoBasename(dir) {
+   {
+     id: "openai",
+@@ -155,11 +170,239 @@ function repoBasename(dir) {
    return parts.at(-1) || trimmed;
  }
  
@@ -269,7 +285,7 @@ index 782baa7..20e473c 100644
      this.reduceMotion = settings().reduce_motion === true;
      this.inspectorHeight = 0;
      this.allSpaces = Boolean(
-@@ -174,7 +403,7 @@ export default class OrkestMod extends View {
+@@ -174,7 +417,7 @@ export default class OrkestMod extends View {
      this.menu = "";
      this.launchId = this.showMission && !this.allSpaces ? this.activeSpace()?.id : "";
      this.composing = false;
@@ -278,7 +294,7 @@ index 782baa7..20e473c 100644
      this.agentSearch.on("change", (_event, eventCx) => eventCx.notify());
      this.screenRequest = 0;
      this.inboxInput = InputState.new({ placeholder: "Message…" });
-@@ -188,6 +417,8 @@ export default class OrkestMod extends View {
+@@ -188,6 +431,8 @@ export default class OrkestMod extends View {
  
      this.focusHandle = cx.focus_handle();
      this.drawerFocus = cx.focus_handle();
@@ -287,7 +303,7 @@ index 782baa7..20e473c 100644
      this.agentScroll = ScrollHandle.new();
      this.deckHeight = 0;
      this.deckWidth = 0;
-@@ -264,6 +495,9 @@ export default class OrkestMod extends View {
+@@ -264,6 +509,9 @@ export default class OrkestMod extends View {
      this.inboxInput.on("change", (_ev, eventCx) => eventCx.notify());
      // `herdr-app check` executes `init()` for real: skip background processes and watches during check.
      if (checking()) return;
@@ -297,7 +313,7 @@ index 782baa7..20e473c 100644
  
      // Desktop currently has no typed motion preference. Read the local Mac
      // setting once per mount, never on a space's machine or during mod checks.
-@@ -317,7 +551,18 @@ export default class OrkestMod extends View {
+@@ -317,7 +565,18 @@ export default class OrkestMod extends View {
  
    close() {
      this.isDisposed = true;
@@ -316,7 +332,7 @@ index 782baa7..20e473c 100644
      this.pollTimer?.cancel?.();
      this.pollTimer = null;
  
-@@ -328,10 +573,25 @@ export default class OrkestMod extends View {
+@@ -328,10 +587,25 @@ export default class OrkestMod extends View {
      this.balanceInput?.release?.();
      this.focusHandle?.release?.();
      this.drawerFocus?.release?.();
@@ -342,7 +358,7 @@ index 782baa7..20e473c 100644
      switch (command) {
        case "focus": {
          this.focusHandle?.focus?.();
-@@ -341,9 +601,21 @@ export default class OrkestMod extends View {
+@@ -341,9 +615,21 @@ export default class OrkestMod extends View {
        case "inbox":
        case "swarm":
        case "chief":
@@ -365,7 +381,7 @@ index 782baa7..20e473c 100644
          this.navigate(command);
          this.focusHandle?.focus?.();
          asyncCx.notify();
-@@ -425,17 +697,107 @@ export default class OrkestMod extends View {
+@@ -425,17 +711,107 @@ export default class OrkestMod extends View {
      }
    }
  
@@ -480,7 +496,7 @@ index 782baa7..20e473c 100644
    }
  
    usageStamp(ms) {
-@@ -755,42 +1117,51 @@ export default class OrkestMod extends View {
+@@ -755,42 +1131,51 @@ export default class OrkestMod extends View {
      }
      cx.notify();
      try {
@@ -555,7 +571,7 @@ index 782baa7..20e473c 100644
        }
  
        if (!checking()) {
-@@ -813,6 +1184,11 @@ export default class OrkestMod extends View {
+@@ -813,6 +1198,11 @@ export default class OrkestMod extends View {
          }
        }
  
@@ -567,7 +583,7 @@ index 782baa7..20e473c 100644
        const { rows } = this.directory(true);
        const activityKey = JSON.stringify(
          rows.map((row) => [
-@@ -982,9 +1358,9 @@ export default class OrkestMod extends View {
+@@ -982,9 +1372,9 @@ export default class OrkestMod extends View {
  
    openFloatingDesk() {
      openOverlay({
@@ -579,7 +595,7 @@ index 782baa7..20e473c 100644
        keep: true,
        width: 480,
        height: 640,
-@@ -1154,15 +1530,19 @@ export default class OrkestMod extends View {
+@@ -1154,15 +1544,19 @@ export default class OrkestMod extends View {
      });
    }
  
@@ -602,7 +618,7 @@ index 782baa7..20e473c 100644
        );
    }
  
-@@ -1369,8 +1749,163 @@ export default class OrkestMod extends View {
+@@ -1369,8 +1763,163 @@ export default class OrkestMod extends View {
    }
  
    monoFontFamily() {
@@ -768,7 +784,7 @@ index 782baa7..20e473c 100644
    }
  
    control(id, t) {
-@@ -1383,10 +1918,13 @@ export default class OrkestMod extends View {
+@@ -1383,10 +1932,13 @@ export default class OrkestMod extends View {
    }
  
    renderQuietButton(id, childContent, t, onClick, { primary = false, disabled = false } = {}) {
@@ -782,7 +798,7 @@ index 782baa7..20e473c 100644
        .flex()
        .items_center()
        .justify_center()
-@@ -1394,20 +1932,22 @@ export default class OrkestMod extends View {
+@@ -1394,20 +1946,22 @@ export default class OrkestMod extends View {
        .px(7)
        .h(CONTROL_HEIGHT)
        .flex_none()
@@ -812,7 +828,7 @@ index 782baa7..20e473c 100644
        .child(childContent);
    }
  
-@@ -1418,51 +1958,64 @@ export default class OrkestMod extends View {
+@@ -1418,51 +1972,64 @@ export default class OrkestMod extends View {
        .flex()
        .items_center()
        .justify_center()
@@ -897,7 +913,7 @@ index 782baa7..20e473c 100644
        .child(
          this.iconButton(
            "ork-refresh",
-@@ -1484,67 +2037,327 @@ export default class OrkestMod extends View {
+@@ -1484,67 +2051,327 @@ export default class OrkestMod extends View {
        );
    }
  
@@ -1275,7 +1291,7 @@ index 782baa7..20e473c 100644
    }
  
    inbox() {
-@@ -1567,31 +2380,86 @@ export default class OrkestMod extends View {
+@@ -1567,31 +2394,86 @@ export default class OrkestMod extends View {
        item.key = item.id;
      }
      const rooms = query || this.statusFilter ? [] : directory.rooms;
@@ -1384,7 +1400,7 @@ index 782baa7..20e473c 100644
    }
  
    followFocus(inbox) {
-@@ -1618,6 +2486,19 @@ export default class OrkestMod extends View {
+@@ -1618,6 +2500,19 @@ export default class OrkestMod extends View {
    }
  
    toggleGroup(section, cx) {
@@ -1404,7 +1420,7 @@ index 782baa7..20e473c 100644
      this.openGroups[section.id] = !section.open;
      if (section.open && section.items.some((item) => item.key === this.inboxKey))
        this.selectAgent(null);
-@@ -1625,42 +2506,43 @@ export default class OrkestMod extends View {
+@@ -1625,43 +2520,44 @@ export default class OrkestMod extends View {
      cx.notify();
    }
  
@@ -1460,6 +1476,9 @@ index 782baa7..20e473c 100644
 -      )
 -      .when(!open && items.some((item) => item.current), (el) =>
 -        el.child(this.agentLabel("Current", t.accent)),
+-      )
+-      .child(div().text_size(TYPE.meta).text_color(t.muted).child(String(items.length)));
+-  }
 +        this.etched(
 +          div()
 +            .flex_none()
@@ -1468,16 +1487,16 @@ index 782baa7..20e473c 100644
 +            .text_color(id === "waiting" ? t.blocked : p.sectionLabel)
 +            .child(isSpaceGroup ? title : title.toUpperCase()),
 +        ),
-       )
--      .child(div().text_size(TYPE.meta).text_color(t.muted).child(String(items.length)));
++      )
 +      .child(ampGrooves(p, 4))
 +      .when(!open && items.some(item => item.current), el =>
 +        el.child(this.etched(div().text_size(ampTokens().type.section).text_color(t.accent).child("CURRENT"))))
 +      .child(ampCountBadge(items.length, id === "waiting" ? t.blocked : p.lcdUnitFocus, p, this.monoFontFamily()));
-   }
++  }
  
    chooseScope(id, cx) {
-@@ -1695,135 +2577,321 @@ export default class OrkestMod extends View {
+     this.scopeId = id === "all" ? "" : id;
+@@ -1695,135 +2591,321 @@ export default class OrkestMod extends View {
        );
    }
  
@@ -1891,7 +1910,7 @@ index 782baa7..20e473c 100644
          ),
        );
    }
-@@ -1981,6 +3049,7 @@ export default class OrkestMod extends View {
+@@ -1981,6 +3063,7 @@ export default class OrkestMod extends View {
  
    renderInbox(t, inbox) {
      const selected = this.inboxSelection(inbox);
@@ -1899,7 +1918,7 @@ index 782baa7..20e473c 100644
      return v_flex()
        .flex_1()
        .min_h(0)
-@@ -1991,71 +3060,112 @@ export default class OrkestMod extends View {
+@@ -1991,71 +3074,112 @@ export default class OrkestMod extends View {
            .min_h(0)
            .overflow_y_scrollbar()
            .track_scroll(this.agentScroll)
@@ -2062,7 +2081,7 @@ index 782baa7..20e473c 100644
    }
  
    renderMetadata(t, location, model, context, tight) {
-@@ -2064,27 +3174,27 @@ export default class OrkestMod extends View {
+@@ -2064,27 +3188,27 @@ export default class OrkestMod extends View {
        .min_w(0)
        .gap(2)
        .tooltip(context)
@@ -2110,7 +2129,7 @@ index 782baa7..20e473c 100644
        );
    }
  
-@@ -2102,7 +3212,9 @@ export default class OrkestMod extends View {
+@@ -2102,7 +3226,9 @@ export default class OrkestMod extends View {
          .filter(Boolean)
          .join(" · ");
      }
@@ -2121,7 +2140,7 @@ index 782baa7..20e473c 100644
      const model = item.modelShort || item.model || item.harness;
      const details = isSelected ? agentDetails(item, this.chiefFailed) : [];
      const branch = isSelected && item.branch;
-@@ -2119,24 +3231,30 @@ export default class OrkestMod extends View {
+@@ -2119,24 +3245,30 @@ export default class OrkestMod extends View {
      const isCompact = item.status === "idle" && !isSelected && !item.current;
      const isShowFooter = Boolean(context || (!isCompact && (age || isEvent)));
      const surface = isEvent ? t.surface : t.canvas;
@@ -2168,7 +2187,7 @@ index 782baa7..20e473c 100644
        .id(`inbox-${item.id}`)
        .when(!isSnoozed, (card) =>
          card
-@@ -2150,25 +3268,31 @@ export default class OrkestMod extends View {
+@@ -2150,25 +3282,31 @@ export default class OrkestMod extends View {
        )
        .child(
          h_flex()
@@ -2210,7 +2229,7 @@ index 782baa7..20e473c 100644
                .on_click((_ev, cx) => {
                  cx.stop_propagation();
                  if (item.terminal) this.focusSession(item.terminal);
-@@ -2178,56 +3302,53 @@ export default class OrkestMod extends View {
+@@ -2178,56 +3316,53 @@ export default class OrkestMod extends View {
                  }
                })
                .child(
@@ -2290,7 +2309,7 @@ index 782baa7..20e473c 100644
                  .hover((style) => style.bg(t.selected))
                  .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
                  .on_click((_ev, cx) => {
-@@ -2236,96 +3357,138 @@ export default class OrkestMod extends View {
+@@ -2236,96 +3371,138 @@ export default class OrkestMod extends View {
                    cx.notify();
                  })
                  .child(
@@ -2492,7 +2511,7 @@ index 782baa7..20e473c 100644
          isSelected,
          (el) =>
            el.child(
-@@ -2343,6 +3506,8 @@ export default class OrkestMod extends View {
+@@ -2343,6 +3520,8 @@ export default class OrkestMod extends View {
            ),
        ),
      );
@@ -2501,7 +2520,7 @@ index 782baa7..20e473c 100644
    }
  
    snoozeButton(item, restore, t) {
-@@ -2393,6 +3558,7 @@ export default class OrkestMod extends View {
+@@ -2393,6 +3572,7 @@ export default class OrkestMod extends View {
    }
  
    renderAgentInspector(t, row) {
@@ -2509,7 +2528,7 @@ index 782baa7..20e473c 100644
      const isPending = this.peekTerminal === row.terminal && Boolean(row.terminal);
      const mailbox = this.mailOnly || !row.terminal;
      const sendLabel = mailbox ? "Mail" : "Send";
-@@ -2401,38 +3567,47 @@ export default class OrkestMod extends View {
+@@ -2401,38 +3581,47 @@ export default class OrkestMod extends View {
        : "Only sends when the terminal is idle.";
      return v_flex()
        .w_full()
@@ -2569,7 +2588,7 @@ index 782baa7..20e473c 100644
              .child(
                this.iconButton(
                  "more-actions",
-@@ -2443,18 +3618,20 @@ export default class OrkestMod extends View {
+@@ -2443,18 +3632,20 @@ export default class OrkestMod extends View {
                    this.moreActions = !this.moreActions;
                    cx.notify();
                  },
@@ -2593,7 +2612,7 @@ index 782baa7..20e473c 100644
          ),
        )
        .when(this.moreActions && Boolean(row.terminal), (el) =>
-@@ -2607,18 +3784,20 @@ export default class OrkestMod extends View {
+@@ -2607,18 +3798,20 @@ export default class OrkestMod extends View {
    }
  
    renderInput(input, t) {
@@ -2619,7 +2638,7 @@ index 782baa7..20e473c 100644
    }
  
    renderMission(t) {
-@@ -2718,136 +3897,488 @@ export default class OrkestMod extends View {
+@@ -2718,136 +3911,488 @@ export default class OrkestMod extends View {
    }
  
    renderQuotaCell(label, percent, reset, resetAt, acc, t) {
@@ -3192,7 +3211,7 @@ index 782baa7..20e473c 100644
          ),
        );
    }
-@@ -2905,19 +4436,20 @@ export default class OrkestMod extends View {
+@@ -2905,19 +4450,20 @@ export default class OrkestMod extends View {
    }
  
    renderApiWallet(wallet, t) {
@@ -3217,7 +3236,7 @@ index 782baa7..20e473c 100644
        .child(
          h_flex()
            .w_full()
-@@ -2928,52 +4460,73 @@ export default class OrkestMod extends View {
+@@ -2928,52 +4474,73 @@ export default class OrkestMod extends View {
              this.control(`billing-${wallet.id}`, t)
                .flex()
                .items_center()
@@ -3312,7 +3331,7 @@ index 782baa7..20e473c 100644
          ),
        )
        .when(isEditing, (row) =>
-@@ -2994,35 +4547,42 @@ export default class OrkestMod extends View {
+@@ -2994,35 +4561,42 @@ export default class OrkestMod extends View {
                      cx.notify();
                    },
                    { primary: this.balanceCurrency === currency },
@@ -3365,7 +3384,7 @@ index 782baa7..20e473c 100644
      const mono = this.monoFontFamily();
      const balances = this.quotaAccounts.filter((acc) => acc.isCredits);
      const credits = balances.filter((acc) => !acc.isApiWallet);
-@@ -3031,24 +4591,48 @@ export default class OrkestMod extends View {
+@@ -3031,46 +4605,72 @@ export default class OrkestMod extends View {
        this.renderAmount(
          acc,
          acc.creditsText,
@@ -3393,6 +3412,17 @@ index 782baa7..20e473c 100644
          .items_center()
 -        .justify_between()
 -        .child(div().text_size(TYPE.body).font_semibold().text_color(t.foreground).child(title));
+-    const isWide = this.deckWidth >= 640;
+-    const column = () =>
+-      v_flex()
+-        .min_w(0)
+-        .when(isWide, (el) => el.flex_1())
+-        .when(!isWide, (el) => el.w_full().flex_none());
+-    const wallets = column()
+-      .child(heading("API balances"))
+-      .children(apiBalances.map(renderBalance))
+-      .children(
+-        API_WALLETS.filter((wallet) => balances.every((acc) => acc.accountId !== wallet.id)).map(
 +        .bg(p.lcdSlotBg)
 +        .border_b_1()
 +        .border_color(p.lcdDivider)
@@ -3419,19 +3449,18 @@ index 782baa7..20e473c 100644
 +            ),
 +          ),
 +        );
-     const isWide = this.deckWidth >= 640;
-     const column = () =>
-       v_flex()
-@@ -3056,7 +4640,7 @@ export default class OrkestMod extends View {
-         .when(isWide, (el) => el.flex_1())
-         .when(!isWide, (el) => el.w_full().flex_none());
-     const wallets = column()
--      .child(heading("API balances"))
++    const isWide = this.deckWidth >= 640;
++    const column = () =>
++      v_flex()
++        .min_w(0)
++        .when(isWide, (el) => el.flex_1())
++        .when(!isWide, (el) => el.w_full().flex_none());
++    const wallets = column()
 +      .child(vfdHeading("API balances"))
-       .children(apiBalances.map(renderBalance))
-       .children(
-         API_WALLETS.filter((wallet) => balances.every((acc) => acc.accountId !== wallet.id)).map(
-@@ -3064,13 +4648,15 @@ export default class OrkestMod extends View {
++      .children(apiBalances.map(renderBalance))
++      .children(
++        API_WALLETS.filter((wallet) => balances.every((acc) => acc.accountId !== wallet.id)).map(
+           (wallet) => this.renderApiWallet(wallet, t),
          ),
        );
      const spending = column()
@@ -3451,7 +3480,7 @@ index 782baa7..20e473c 100644
              .text_color(t.blocked)
              .child(
                this.spendingUpdatedAt || (this.apiSpending || []).length > 0
-@@ -3080,11 +4666,15 @@ export default class OrkestMod extends View {
+@@ -3080,11 +4680,15 @@ export default class OrkestMod extends View {
          ),
        )
        .when(usage.length === 0, (el) =>
@@ -3469,7 +3498,7 @@ index 782baa7..20e473c 100644
              [
                acc.source,
                formatRelativeAge(acc.fetchedAt),
-@@ -3096,124 +4686,741 @@ export default class OrkestMod extends View {
+@@ -3096,124 +4700,764 @@ export default class OrkestMod extends View {
            ]),
          ),
        );
@@ -3770,10 +3799,7 @@ index 782baa7..20e473c 100644
 +            .justify_between()
 +            .gap(1)
 +            // Top micro-row: provider icon + pool name + 7D % + reset countdown
-             .child(
--              this.quotaUpdatedAt || this.showingCache
--                ? "Quota refresh failed · showing stale data"
--                : "Quota refresh failed · try again",
++            .child(
 +              h_flex()
 +                .w_full()
 +                .h(13)
@@ -3824,7 +3850,10 @@ index 782baa7..20e473c 100644
 +                ),
 +            )
 +            // Bottom micro-row: 12-segment Hi-Fi VFD level bar w/ white pace tick + inline 5H burst pips or credits
-+            .child(
+             .child(
+-              this.quotaUpdatedAt || this.showingCache
+-                ? "Quota refresh failed · showing stale data"
+-                : "Quota refresh failed · try again",
 +              h_flex()
 +                .w_full()
 +                .h(10)
@@ -3921,11 +3950,56 @@ index 782baa7..20e473c 100644
 +        );
 +    };
 +
-+    const toggleHint = isExpanded ? "Collapse usage details" : "Expand balances, spending & details";
++    const toggleHint = isExpanded ? "Close quota monitor" : "Open quota monitor";
 +    const isToggleFocused = Boolean(this.drawerFocus?.is_focused?.());
++    const reduceMotion = settings().reduce_motion === true;
++    const keyMotion = { duration: tk.motion?.fast ?? 140, easing: tk.motion?.easingInOut ?? "ease-in-out" };
++    const triColor = isExpanded ? p.lcdPeak : p.lcdInkFocus;
 +
-+    // Matching full-height (30px) VFD deck toggle cell seated directly inside the VFD display bay.
-+    const deckToggleCell = Toggle.new("usage-dock-toggle")
++    // Tactile machined chassis eject/lift key seated on the brushed faceplate beside the VFD glass bay.
++    const deckGlyph = reduceMotion
++      ? globalThis.window
++          .paint_path(isExpanded ? DECK_TRI_DOWN : DECK_TRI_UP, Background.solid(triColor))
++          .w(8)
++          .h(4.5)
++          .flex_none()
++      : div()
++          .relative()
++          .w(8)
++          .h(4.5)
++          .flex_none()
++          .child(
++            div()
++              .id("usage-dock-tri-up")
++              .absolute()
++              .top(0)
++              .left(0)
++              .size_full()
++              .opacity(isExpanded ? 0 : 0.88)
++              .transition("opacity", keyMotion)
++              .child(
++                globalThis.window
++                  .paint_path(DECK_TRI_UP, Background.solid(p.lcdInkFocus))
++                  .size_full(),
++              ),
++          )
++          .child(
++            div()
++              .id("usage-dock-tri-down")
++              .absolute()
++              .top(0)
++              .left(0)
++              .size_full()
++              .opacity(isExpanded ? 1 : 0)
++              .transition("opacity", keyMotion)
++              .child(
++                globalThis.window
++                  .paint_path(DECK_TRI_DOWN, Background.solid(p.lcdPeak))
++                  .size_full(),
++              ),
++          );
++
++    const deckToggleKey = Toggle.new("usage-dock-toggle")
 +      .pressed(isExpanded)
 +      .track_focus(this.drawerFocus)
 +      .tab_stop(true)
@@ -3938,57 +4012,35 @@ index 782baa7..20e473c 100644
 +      .flex()
 +      .items_center()
 +      .justify_center()
-+      .h(30)
-+      .px(isTight ? 7 : 9)
++      .w(28)
++      .h(34)
 +      .rounded(tk.radius.md)
-+      .bg(p.lcdSlotBg)
++      .bg(isExpanded ? p.barBot : p.switchBg)
 +      .border_1()
 +      .border_color(
-+        isToggleFocused ? t.accent : isExpanded ? p.vfdCellHoverBorder : p.vfdCellBorder,
++        isToggleFocused ? t.accent : isExpanded ? p.lcdPeak : p.switchBorder,
        )
 -      .child(heading("Quota remaining"))
 -      .when(windows.length === 0, (el) =>
-+      .hover((s) => s.border_color(p.vfdCellHoverBorder))
++      .hover((s) => s.border_color(isExpanded ? p.lcdPeak : p.sheenFocus))
 +      .on_change((next, toggleCx) => this.toggleUsageDock(next, toggleCx))
-+      .child(ampVfdGlassBg(p, { cell: true }))
++      .child(ampBrushedBg(isExpanded ? p.barBot : p.switchBg, p.barBot))
 +      .child(ampExtrudedBevel(p, { isPressed: isExpanded }))
 +      .child(
 +        v_flex()
 +          .size_full()
-+          .justify_between()
 +          .items_center()
-+          .py(2.5)
++          .justify_center()
++          .gap(4.5)
++          .child(deckGlyph)
 +          .child(
-+            h_flex()
-+              .h(13)
-+              .items_center()
-+              .gap(4)
-+              .child(div().size(4.5).flex_none().rounded_full().bg(statusLedColor))
-+              .when(!isTight, (el) =>
-+                el.child(
-+                  this.etched(
-+                    div()
-+                      .flex_none()
-+                      .text_size(8.5)
-+                      .font_semibold()
-+                      .text_color(isExpanded ? p.lcdPeak : p.lcdInkFocus)
-+                      .child(isExpanded ? "LESS" : "MORE"),
-+                  ),
-+                ),
-+              ),
-+          )
-+          .child(
-+            h_flex()
-+              .h(10)
-+              .items_center()
-+              .justify_center()
-+              .gap(3)
-+              .child(
-+                svg("mods/workspace-chrome/panel-bottom.svg")
-+                  .size(10.5)
-+                  .flex_none()
-+                  .text_color(isExpanded ? p.lcdPeak : p.lcdUnitFocus),
-+              ),
++            div()
++              .w(10)
++              .h(2)
++              .flex_none()
++              .rounded_full()
++              .bg(isExpanded ? p.lcdPeak : statusLedColor)
++              .opacity(isExpanded ? 1 : 0.72),
 +          ),
 +      );
 +
@@ -4034,7 +4086,6 @@ index 782baa7..20e473c 100644
 +                  ),
 +                ),
 +            )
-+            .child(deckToggleCell)
 +        : h_flex()
 +            .relative()
 +            .overflow_hidden()
@@ -4101,8 +4152,7 @@ index 782baa7..20e473c 100644
 +                      ),
 +                  ),
 +              ),
-+            )
-+            .child(deckToggleCell);
++            );
 +
 +    const bottomRack = h_flex()
 +      .relative()
@@ -4110,12 +4160,13 @@ index 782baa7..20e473c 100644
 +      .w_full()
 +      .h(dockH)
 +      .px(6)
++      .gap(5)
 +      .items_center()
 +      .border_t_1()
 +      .border_color(t.border)
 +      .child(ampBrushedBg(p.barTop, p.barBot))
 +      .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.sheenIdle))
-+      // Single continuous full-width recessed VFD display bay (all meters + matching-height deck toggle)
++      // Pure smoked-glass VFD meter bay alongside the physical chassis deck-lift pushbutton
 +      .child(
 +        div()
 +          .flex_1()
@@ -4125,7 +4176,8 @@ index 782baa7..20e473c 100644
 +          .border_b_1()
 +          .border_color(p.lcdInsetLight)
 +          .child(vfdBay),
-+      );
++      )
++      .child(deckToggleKey);
 +
 +    const targetOpen = Boolean(shared("amp.usageDockOpen"));
 +    const showDrawer = targetOpen || this.dockAnimating || this.deckHeight > dockH + 8;
@@ -4274,7 +4326,7 @@ index 782baa7..20e473c 100644
            .justify_between()
            .gap(8)
            .child(
-@@ -3221,42 +5428,70 @@ export default class OrkestMod extends View {
+@@ -3221,42 +5465,70 @@ export default class OrkestMod extends View {
                .flex_1()
                .min_w(0)
                .items_center()
@@ -4369,7 +4421,7 @@ index 782baa7..20e473c 100644
          ),
        );
    }
-@@ -3273,6 +5508,13 @@ export default class OrkestMod extends View {
+@@ -3273,6 +5545,13 @@ export default class OrkestMod extends View {
        this.peekTerminal = "";
      }
      const t = theme();
@@ -4383,7 +4435,7 @@ index 782baa7..20e473c 100644
      const inbox = this.inbox();
      this.followFocus(inbox);
      const counts = summarizeCounts(inbox.rows);
-@@ -3285,6 +5527,7 @@ export default class OrkestMod extends View {
+@@ -3285,6 +5564,7 @@ export default class OrkestMod extends View {
          .min_h(0)
          .overflow_hidden()
          .bg(this.isBare ? t.chrome : t.surface)
@@ -4391,7 +4443,7 @@ index 782baa7..20e473c 100644
          .text_color(t.foreground)
          .text_size(TYPE.body)
          .track_focus(this.focusHandle)
-@@ -3358,24 +5601,27 @@ export default class OrkestMod extends View {
+@@ -3358,24 +5638,27 @@ export default class OrkestMod extends View {
                sizeCx.notify();
              })
              .child(v_flex().flex_1().min_h(0).overflow_hidden().child(this.renderInbox(t, inbox)))
@@ -4434,10 +4486,10 @@ index 782baa7..20e473c 100644
    }
  }
 diff --git a/amp-pane/main.js b/amp-pane/main.js
-index ef935c8..1608143 100644
+index ef935c8..4b6b992 100644
 --- a/amp-pane/main.js
 +++ b/amp-pane/main.js
-@@ -1,12 +1,540 @@
+@@ -1,12 +1,582 @@
 -// Low-key graphical GPUI Agent Bar (`orkest-pane`) for Herdr Desktop (`layouts/orkest.json`).
 -// Two rows keep the current task visible as pane width changes.
 +// Winamp-inspired GPUI Agent Bar (`amp-pane`) for Herdr Desktop (`layouts/orkest-amp.json`).
@@ -4739,6 +4791,48 @@ index ef935c8..1608143 100644
 +  setShared("amp.visModes", next);
 +}
 +
++// Compact 2x5 square-pitch VFD dot-matrix fuel gauge matching Bay 1's 1.4px dot grid.
++function vfdFuelMatrix(pct, litColor, ghostColor, focused) {
++  const rows = 5;
++  const litRows = pct == null ? 0 : pct <= 0 ? 0 : Math.max(1, Math.round((Math.min(100, pct) / 100) * rows));
++  return v_flex()
++    .flex_none()
++    .gap(0.6)
++    .children(
++      Array.from({ length: rows }, (_, idx) => {
++        const fromBottom = rows - 1 - idx;
++        const isLit = fromBottom < litRows;
++        return h_flex()
++          .gap(0.6)
++          .children([0, 1].map(() =>
++            div()
++              .size(1.4)
++              .rounded_full()
++              .bg(isLit ? litColor : ghostColor)
++              .opacity(isLit ? (focused ? 0.96 : 0.72) : 0.24),
++          ));
++      }),
++    );
++}
++
++// Vertical 5-dot VFD matrix separator echoing Bay 1's circular dot pitch.
++function vfdDotDivider(color, focused) {
++  return v_flex()
++    .flex_none()
++    .items_center()
++    .justify_center()
++    .gap(1.25)
++    .children(
++      Array.from({ length: 5 }, () =>
++        div()
++          .size(1.35)
++          .rounded_full()
++          .bg(color)
++          .opacity(focused ? 0.62 : 0.42),
++      ),
++    );
++}
++
 +// Dot-matrix VFD transport indicator matching the 13.1px square-pitch height of the radio clock.
 +// Working = phosphor play, Idle/Paused = warm amber/orange pause, Done = done square, Blocked = pulsing alert.
 +function lcdTransport(paneId, status, focused, p, t) {
@@ -4983,7 +5077,7 @@ index ef935c8..1608143 100644
  export function taskLinks(task, goal) {
    const links = [];
    for (const match of [task, goal]
-@@ -23,17 +551,15 @@ export function taskLinks(task, goal) {
+@@ -23,17 +593,15 @@ export function taskLinks(task, goal) {
    return links;
  }
  
@@ -5003,7 +5097,7 @@ index ef935c8..1608143 100644
  export function terminalUsage(
    telemetry,
    address,
-@@ -87,8 +613,6 @@ export function terminalUsage(
+@@ -87,8 +655,6 @@ export function terminalUsage(
    return paneUsage(telemetry.fuelStrip, harness, model, now);
  }
  
@@ -5012,7 +5106,7 @@ index ef935c8..1608143 100644
  export function paneUsage(rows, harness, model, now = Date.now()) {
    if (!Array.isArray(rows)) return null;
    const key = harness.toLowerCase();
-@@ -138,6 +662,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
+@@ -138,6 +704,29 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
    };
  }
  
@@ -5031,6 +5125,7 @@ index ef935c8..1608143 100644
 +    chips.push({
 +      val,
 +      unit,
++      pct: Number.isFinite(num) ? num : null,
 +      warn: Boolean(reading?.warning) || (Number.isFinite(num) && num <= 20),
 +      mid: Number.isFinite(num) && num > 20 && num <= 45,
 +    });
@@ -5041,7 +5136,7 @@ index ef935c8..1608143 100644
  const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
  
  const EFFORT_LEVELS = Object.freeze({
-@@ -293,7 +839,7 @@ function channels(background) {
+@@ -293,7 +882,7 @@ function channels(background) {
  function programInk(baseTheme, background) {
    const rgb = channels(background);
    const ink = contrastInk(rgb);
@@ -5050,7 +5145,7 @@ index ef935c8..1608143 100644
      "#" +
      rgb
        .map((channel) =>
-@@ -302,13 +848,13 @@ function programInk(baseTheme, background) {
+@@ -302,13 +891,13 @@ function programInk(baseTheme, background) {
            .padStart(2, "0"),
        )
        .join("");
@@ -5067,7 +5162,7 @@ index ef935c8..1608143 100644
      accent: foreground,
      working: foreground,
      blocked: foreground,
-@@ -316,24 +862,817 @@ function programInk(baseTheme, background) {
+@@ -316,24 +905,813 @@ function programInk(baseTheme, background) {
    };
  }
  
@@ -5448,11 +5543,9 @@ index ef935c8..1608143 100644
      this.isHovered = false;
 +    this.isTickerHovered = false;
      this.isCopied = false;
-+    this.isStatusCopied = false;
      this.barWidth = 720;
 +    this.barHeight = FULL_HEIGHT;
      this.copyTimer = null;
-+    this.statusCopyTimer = null;
 +    this.flashTimer = null;
 +    this.flashLabel = "";
 +    this.flashFrame = 0;
@@ -5492,8 +5585,6 @@ index ef935c8..1608143 100644
 +    this.isDisposed = true;
      this.copyTimer?.cancel?.();
      this.copyTimer = null;
-+    this.statusCopyTimer?.cancel?.();
-+    this.statusCopyTimer = null;
 +    this.flashTimer?.cancel?.();
 +    this.flashTimer = null;
 +    this.visMorphTimer?.cancel?.();
@@ -5888,7 +5979,7 @@ index ef935c8..1608143 100644
        .text_color(t.dim)
        .tooltip(label)
        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-@@ -342,103 +1681,154 @@ export default class OrkestPane extends View {
+@@ -342,103 +1720,173 @@ export default class OrkestPane extends View {
          cx.stop_propagation();
          run(command, args);
        })
@@ -5947,7 +6038,8 @@ index ef935c8..1608143 100644
 +    const populated = chips
 +      ? inner.children(
 +          chips.map((chip, idx) => {
-+            // High-clarity tabular VFD numbers so remaining quota is unmistakable at a glance.
++            // High-clarity tabular VFD numbers paired with a 2x5 square-pitch dot-matrix fuel column
++            // and vertical dotted separator so Bay 3 shares Bay 1's VFD dot language without losing legibility.
 +            const valColor = chip.warn
 +              ? t.blocked
 +              : chip.mid
@@ -5955,6 +6047,13 @@ index ef935c8..1608143 100644
 +                : focused
 +                  ? p.lcdInkFocus
 +                  : p.lcdUnitFocus;
++            const dotColor = chip.warn
++              ? t.blocked
++              : chip.mid
++                ? p.lcdPeak
++                : focused
++                  ? p.lcdPhosphor
++                  : p.lcdPhosphorDim;
 +            const unitColor = focused ? p.lcdUnitFocus : p.lcdUnitIdle;
 +            let valEl = div()
 +              .flex_none()
@@ -5977,10 +6076,21 @@ index ef935c8..1608143 100644
 +            return h_flex()
 +              .flex_none()
 +              .items_center()
-+              .gap(4)
-+              .when(!stackTwo && idx > 0, (el) => el.pl(7).border_l_1().border_color(p.lcdDivider))
-+              .child(valEl)
-+              .when(Boolean(unitEl), (el) => el.child(unitEl));
++              .gap(5)
++              .when(!stackTwo && idx > 0, (el) =>
++                el.child(div().pr(2).child(vfdDotDivider(p.lcdPhosphorDim, focused))),
++              )
++              .child(
++                h_flex()
++                  .flex_none()
++                  .items_center()
++                  .gap(4.5)
++                  .when(chip.pct != null, (row) =>
++                    row.child(vfdFuelMatrix(chip.pct, dotColor, p.lcdOff, focused)),
++                  )
++                  .child(valEl)
++                  .when(Boolean(unitEl), (row) => row.child(unitEl)),
++              );
 +          }),
 +        )
 +      : (() => {
@@ -6098,7 +6208,7 @@ index ef935c8..1608143 100644
      );
    }
  
-@@ -447,7 +1837,7 @@ export default class OrkestPane extends View {
+@@ -447,7 +1895,7 @@ export default class OrkestPane extends View {
        h_flex()
          .flex_none()
          .items_center()
@@ -6107,7 +6217,7 @@ index ef935c8..1608143 100644
          .child(
            this.renderActionButton(t, `ph-r-${paneId}`, "split-right", "Split right", "pane.split", {
              direction: "right",
-@@ -478,7 +1868,7 @@ export default class OrkestPane extends View {
+@@ -478,7 +1926,7 @@ export default class OrkestPane extends View {
      );
    }
  
@@ -6116,7 +6226,7 @@ index ef935c8..1608143 100644
      const fallbackTitle =
        paneInfo.title && paneInfo.title !== paneInfo.terminal && !/^t\d+$/u.test(paneInfo.title)
          ? paneInfo.title
-@@ -494,14 +1884,35 @@ export default class OrkestPane extends View {
+@@ -494,14 +1942,35 @@ export default class OrkestPane extends View {
        ? `${formatFolder(paneInfo.cwd)} · ${paneInfo.branch}`
        : formatFolder(paneInfo.cwd);
  
@@ -6155,7 +6265,7 @@ index ef935c8..1608143 100644
        .on_hover((isHovered, cx) => {
          this.isHovered = isHovered;
          cx.notify();
-@@ -529,7 +1940,10 @@ export default class OrkestPane extends View {
+@@ -529,7 +1998,10 @@ export default class OrkestPane extends View {
        .when(this.isHovered, (el) => this.appendHoverControls(el, paneId, paneInfo, t));
    }
  
@@ -6167,7 +6277,7 @@ index ef935c8..1608143 100644
      const paneId = props()?.pane;
      const allPanes = panes();
      const source = allPanes.find((item) => item.pane === paneId);
-@@ -541,6 +1955,7 @@ export default class OrkestPane extends View {
+@@ -541,6 +2013,7 @@ export default class OrkestPane extends View {
      const base = theme();
      const background = paneInfo.program_background;
      const t = base;
@@ -6175,7 +6285,7 @@ index ef935c8..1608143 100644
  
      const labels = liveTerm?.labels && typeof liveTerm.labels === "object" ? liveTerm.labels : {};
  
-@@ -556,6 +1971,7 @@ export default class OrkestPane extends View {
+@@ -556,6 +2029,7 @@ export default class OrkestPane extends View {
          paneInfo,
          allPanes,
          background ? programInk(base, background) : base,
@@ -6183,7 +6293,7 @@ index ef935c8..1608143 100644
          background,
        );
      }
-@@ -611,14 +2027,13 @@ export default class OrkestPane extends View {
+@@ -611,14 +2085,13 @@ export default class OrkestPane extends View {
      const task = rawTask || cleanPaneTitle || goal || repo;
      const width = this.barWidth / (Number(settings().zoom) || 1);
      const available =
@@ -6201,7 +6311,7 @@ index ef935c8..1608143 100644
      const details = [
        fullAgentName,
        state,
-@@ -631,6 +2046,7 @@ export default class OrkestPane extends View {
+@@ -631,6 +2104,7 @@ export default class OrkestPane extends View {
      ]
        .filter(Boolean)
        .join("\n");
@@ -6209,7 +6319,7 @@ index ef935c8..1608143 100644
      const harness = field("harness") || paneInfo.program?.key || sharedAgent?.harness || "";
      const reading = terminalUsage(
        telemetry,
-@@ -640,142 +2056,423 @@ export default class OrkestPane extends View {
+@@ -640,142 +2114,420 @@ export default class OrkestPane extends View {
        model,
        planner && executor,
      );
@@ -6276,9 +6386,6 @@ index ef935c8..1608143 100644
 +      settings().reduce_motion !== true
 +        ? tickerSlice(captionText, this.tickerOffset, taskCharsCap)
 +        : captionText;
-+    const copyStatusText = [goal && goal !== captionText ? goal : "", captionText]
-+      .filter(Boolean)
-+      .join("\n");
 +    const toggleStatusBay = (_e, clickCx) => {
 +      clickCx.stop_propagation();
 +      this.tickerOffset = 0;
@@ -6742,7 +6849,7 @@ index ef935c8..1608143 100644
                  ),
              ),
            )
-@@ -786,98 +2483,294 @@ export default class OrkestPane extends View {
+@@ -786,98 +2538,266 @@ export default class OrkestPane extends View {
              el.child(
                h_flex()
                  .flex_none()
@@ -7002,68 +7109,40 @@ index ef935c8..1608143 100644
 +                      ),
 +                  )
 +                  .when(expanded, (el) =>
-+                    el
-+                      .child(
-+                        v_flex()
-+                          .flex_1()
-+                          .min_w(0)
-+                          .h_full()
-+                          .overflow_y_scrollbar()
-+                          .gap(2.5)
-+                          .when(Boolean(goal && goal !== captionText), (col) =>
-+                            col.child(
-+                              etched(
-+                                div()
-+                                  .w_full()
-+                                  .whitespace_normal()
-+                                  .line_height("13px")
-+                                  .text_size(9.5)
-+                                  .font_semibold()
-+                                  .text_color(p.lcdUnitFocus)
-+                                  .child(goal),
-+                              ),
-+                            ),
-+                          )
-+                          .child(
++                    el.child(
++                      v_flex()
++                        .flex_1()
++                        .min_w(0)
++                        .h_full()
++                        .overflow_y_scrollbar()
++                        .gap(2.5)
++                        .when(Boolean(goal && goal !== captionText), (col) =>
++                          col.child(
 +                            etched(
 +                              div()
 +                                .w_full()
 +                                .whitespace_normal()
-+                                .line_height("15px")
-+                                .text_size(11)
-+                                .font_medium()
-+                                .text_color(lcdInk)
-+                                .child(captionText),
++                                .line_height("13px")
++                                .text_size(9.5)
++                                .font_semibold()
++                                .text_color(p.lcdUnitFocus)
++                                .child(goal),
 +                            ),
 +                          ),
-+                      )
-+                      .child(
-+                        div()
-+                          .id(`amp-status-copy-${paneId}`)
-+                          .flex_none()
-+                          .px(5)
-+                          .py(1.5)
-+                          .rounded(1.5)
-+                          .border_1()
-+                          .border_color(p.lcdDivider)
-+                          .text_size(8.5)
-+                          .font_semibold()
-+                          .text_color(this.isStatusCopied ? p.lcdPhosphor : p.lcdUnitIdle)
-+                          .hover((s) => s.border_color(p.lcdSlotBorder).text_color(p.lcdInkFocus))
-+                          .on_mouse_down("left", (_ev, copyCx) => copyCx.stop_propagation())
-+                          .on_click((_ev, copyCx) => {
-+                            copyCx.stop_propagation();
-+                            copyCx.write_to_clipboard(copyStatusText);
-+                            this.isStatusCopied = true;
-+                            this.statusCopyTimer?.cancel?.();
-+                            this.statusCopyTimer = copyCx.timer.after(1200, (timerCx) => {
-+                              this.isStatusCopied = false;
-+                              timerCx.notify();
-+                            });
-+                            copyCx.notify();
-+                          })
-+                          .child(etched(div().child(this.isStatusCopied ? "COPIED" : "COPY"))),
-+                      ),
++                        )
++                        .child(
++                          etched(
++                            div()
++                              .w_full()
++                              .whitespace_normal()
++                              .line_height("15px")
++                              .text_size(11)
++                              .font_medium()
++                              .text_color(lcdInk)
++                              .child(captionText),
++                          ),
++                        ),
++                    ),
 +                  )
 +                  .children(
 +                    links.map(({ url, label }) =>
