@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.113.1
+
+- fix: stabilize mailbox startup, reduce idle work and correct wake and verification reporting (#313)
+
 ## 0.113.0
 
 - feat(herdr): refine AMP layout with bottom usage dock, centralized theme and smooth transitions (#312)
