@@ -56,6 +56,21 @@ class MailboxFeedbackTests(unittest.TestCase):
         }
         return FEEDBACK.submit(self.base, self.peer, **(arguments | changes))
 
+    def test_the_writer_lock_never_lands_in_the_working_directory(self):
+        workdir = self.directory / "checkout"
+        workdir.mkdir()
+        previous = Path.cwd()
+        os.chdir(workdir)
+        self.addCleanup(os.chdir, previous)
+
+        # What Python answers when no temporary directory is writable, as in a sandboxed agent.
+        with mock.patch.object(FEEDBACK.tempfile, "gettempdir", return_value=str(workdir)):
+            FEEDBACK.observe(self.base, self.peer, category="delivery", code="invalid_request", operation="send")
+
+        self.assertEqual(list(workdir.iterdir()), [])
+        self.assertEqual(len(list(self.collector.glob(".agent-executor-feedback-*.lock"))), 1)
+        self.assertEqual(len(list(self.collector.glob("feedback-*.json"))), 1)
+
     def test_rejected_route_setup_is_distinct_from_delivery_and_other_bad_requests(self):
         for operation in ("attach-wake-route", "send"):
             FEEDBACK.observe(self.base, self.peer, category="delivery", code="invalid_request", operation=operation)

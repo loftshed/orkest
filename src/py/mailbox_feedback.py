@@ -166,6 +166,17 @@ def read(path: Path) -> dict[str, Any] | None:
     return value
 
 
+def lock_directory(destination: Path) -> Path:
+    """Where the writer lock lives. With no writable temporary directory, as in a sandboxed agent, Python
+    answers with the working directory: a lock there is a stray untracked file in the caller's checkout,
+    and that alone stops `ork update`. The reports directory is written to anyway, so it stands in."""
+    candidate = Path(tempfile.gettempdir())
+    with contextlib.suppress(OSError):
+        if candidate.resolve() != Path.cwd().resolve():
+            return candidate
+    return destination
+
+
 def record(base: Path, payload: dict[str, Any], *, repeat: bool = True) -> dict[str, Any]:
     destination = directory(base)
     if destination is None:
@@ -174,7 +185,7 @@ def record(base: Path, payload: dict[str, Any], *, repeat: bool = True) -> dict[
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = destination / f"{identifier}.json"
     lock_key = hashlib.sha256(f"{os.getuid()}:{destination.resolve()}".encode()).hexdigest()[:24]
-    lock_path = Path(tempfile.gettempdir()) / f".agent-executor-feedback-{lock_key}.lock"
+    lock_path = lock_directory(destination) / f".agent-executor-feedback-{lock_key}.lock"
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         # Diagnostics must not hold up a wake behind a busy feedback writer.
