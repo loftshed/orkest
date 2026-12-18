@@ -2413,6 +2413,16 @@ def annotate(base: Path, session: str, **fields: Any) -> dict[str, Any]:
     with locked(path):
         peer = load(path)
         if valid_peer(peer):
+            # A repeated scalar annotation is not a heartbeat. Avoid a bridge
+            # process and a SQLite write, keeping absent/null and bool/int distinct.
+            if all(
+                key in peer
+                and type(value) in (str, bool, int, type(None))
+                and type(peer[key]) is type(value)
+                and peer[key] == value
+                for key, value in fields.items()
+            ):
+                return peer
             peer.update(fields)
             write(path, peer)
         return peer or {}

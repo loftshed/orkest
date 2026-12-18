@@ -1591,6 +1591,7 @@ export function pruneDaemonRuntimes(
 ) {
   const daemonDir = path.join(cacheHome, "mailbox-daemon-v1");
   const runtimesDir = path.join(daemonDir, "runtimes");
+  const loginLink = path.join(daemonDir, "login-runtime");
   const pruned = [];
   const kept = [];
   let bytesReclaimed = 0;
@@ -1630,6 +1631,19 @@ export function pruneDaemonRuntimes(
     if ((activeRevision && entry.name === activeRevision) || ageMs < graceMs) {
       kept.push(rtPath);
       continue;
+    }
+    // Setup can stage the next login while the previous daemon still serves clients.
+    // Recheck the atomic link for each deletion and retain bundles on read errors.
+    try {
+      if (path.basename(fs.readlinkSync(loginLink)) === entry.name) {
+        kept.push(rtPath);
+        continue;
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        kept.push(rtPath);
+        continue;
+      }
     }
     const bytes = treeSizeBytes(rtPath);
     bytesReclaimed += bytes;

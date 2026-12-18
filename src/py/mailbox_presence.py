@@ -139,8 +139,12 @@ def deliver(base: Path) -> None:
 
 
 def reconcile(base: Path) -> None:
-    for path in mailbox.peer_files(base):
-        mailbox.drop_if_dead(path, mailbox.now())
+    moment = mailbox.now()
+    for path, peer in mailbox.peer_entries(base):
+        # Only possible removals need the second read under the registration lock.
+        if mailbox.is_run_record(peer) or (mailbox.valid_peer(peer) and mailbox.is_live(peer, moment)):
+            continue
+        mailbox.drop_if_dead(path, moment)
     deliver(base)
 
 

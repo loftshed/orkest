@@ -51,6 +51,25 @@ class PresenceTests(unittest.TestCase):
         [notice] = mailbox.incoming(self.base, session)
         return notice
 
+    def test_live_snapshot_avoids_locks_and_stale_snapshot_is_rechecked(self):
+        with patch.object(mailbox, "drop_if_dead", wraps=mailbox.drop_if_dead) as drop:
+            presence.reconcile(self.base)
+            drop.assert_not_called()
+            path = mailbox.peer_path(self.base, "author")
+            with patch.object(mailbox, "peer_entries", return_value=[(path, None)]):
+                presence.reconcile(self.base)
+            drop.assert_called_once()
+            self.assertEqual(mailbox.load(path)["session"], "author")
+
+    def test_only_identical_scalar_annotations_skip_storage(self):
+        with patch.object(mailbox, "write", wraps=mailbox.write) as write:
+            mailbox.annotate(self.base, "author", custom=None)
+            mailbox.annotate(self.base, "author", custom=1)
+            mailbox.annotate(self.base, "author", custom=True)
+            self.assertEqual(write.call_count, 3)
+            self.assertIs(mailbox.annotate(self.base, "author", custom=True)["custom"], True)
+            self.assertEqual(write.call_count, 3)
+
     def test_killed_process_notifies_once_and_keeps_the_checkpoint(self):
         self.stop_child()
         presence.reconcile(self.base)

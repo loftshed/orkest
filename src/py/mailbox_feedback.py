@@ -319,10 +319,14 @@ def summary(base: Path, *, limit: int = 20, peer: dict[str, Any] | None = None) 
         count = report["occurrences"]
         categories[report["category"]] = categories.get(report["category"], 0) + count
         signals[report["code"]] = signals.get(report["code"], 0) + count
-        if report["code"].startswith("wake_"):
+        code = report["code"]
+        if code == "invalid_request" and report.get("operation") == "attach-wake-route":
+            # Include older setup diagnostics without counting them as failed sends.
+            code = "wake_route_setup_rejected"
+        if code.startswith("wake_"):
             harness = report["reporter"].get("harness")
             bucket = wakes.setdefault(harness if isinstance(harness, str) else "unknown", {})
-            bucket[report["code"]] = bucket.get(report["code"], 0) + count
+            bucket[code] = bucket.get(code, 0) + count
     agent_reports = [report for report in reports if report["kind"] == "agent-report"]
     needs = sorted(agent_reports, key=lambda report: report["lastSeenAt"], reverse=True)[:limit]
     return {

@@ -58,6 +58,29 @@ class TestMailboxDaemon(unittest.TestCase):
         self.state = daemon.ensure_running(self.base)
         return self.state
 
+    def test_hook_start_only_advances_existing_login_link_to_confirmed_revision(self):
+        directory = daemon.daemon_base(self.base.resolve())
+        link = directory / "login-runtime"
+        script = directory / "runtimes/new/scripts/mailbox_daemon.py"
+        script.parent.mkdir(parents=True)
+        script.touch()
+
+        def launch(revision):
+            with (
+                mock.patch.object(daemon, "owned_state", side_effect=[None, {"runtimeRevision": revision}]),
+                mock.patch.object(daemon, "runtime_revision_for", return_value="new"),
+                mock.patch.object(daemon, "start_daemon_process"),
+            ):
+                daemon.ensure_running(self.base)
+
+        launch("new")
+        self.assertFalse(link.is_symlink())
+        link.symlink_to(directory / "runtimes/old")
+        launch("other")
+        self.assertEqual(link.readlink().name, "old")
+        launch("new")
+        self.assertEqual(link.resolve(), script.parents[1])
+
     def test_runtime_bundle_contains_a_working_node_room_bridge_and_hashes_bin_and_lib(self):
         entry = daemon.runtime_bundle(self.base)
         stage = entry.parent.parent

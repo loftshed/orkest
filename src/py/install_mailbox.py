@@ -138,10 +138,12 @@ def prune_daemon_runtimes(
         runtimes_dir = daemon_dir / "runtimes"
         if not runtimes_dir.is_dir():
             continue
+        login = daemon_dir / "login-runtime"
+        login_rev = Path(os.readlink(login)).name if login.is_symlink() else ""
         for entry in sorted(runtimes_dir.iterdir()):
             if not entry.is_dir() and not entry.is_symlink():
                 continue
-            if entry.name and entry.name in {active_rev, current_rev}:
+            if entry.name and entry.name in {active_rev, current_rev, login_rev}:
                 continue
             try:
                 mtime = entry.stat().st_mtime
@@ -2735,11 +2737,17 @@ def install_login_startup(home: Path, base: Path, script: Path, *, stdio: bool, 
             backup(path)
             path.unlink()
         return
+    # launchd caches ProgramArguments until the next login. Switch the immutable
+    # bundle atomically without unloading a service that may have active clients.
+    directory = mailbox_daemon.daemon_base(base)
+    link = directory / "login-runtime"
+    if not dry_run:
+        mailbox_daemon.pin_login_runtime(base, mailbox_daemon.runtime_bundle(base))
     data = {
         "Label": "dev.loftshed.agent-mailbox",
         "ProgramArguments": [
             sys.executable,
-            str(script if dry_run else mailbox_daemon.runtime_bundle(base)),
+            str(link / "scripts/mailbox_daemon.py"),
             "serve",
             "--root",
             str(base),

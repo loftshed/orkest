@@ -112,6 +112,7 @@ function writeFixture() {
     effort: "low",
     engine: "codex",
     executor_attempts: [{}, {}],
+    verification: "PASS",
     finished_at: "2026-12-10T11:00:00Z",
     model: "new-beta",
     review: { status: "ACCEPTED" },
@@ -121,6 +122,7 @@ function writeFixture() {
   });
   writeJson(path.join(runsDir, "r3", "result.json"), {
     dry_run: true,
+    verification: true,
     effort: "high",
     engine: "claude",
     model: "old-alpha",
@@ -134,6 +136,7 @@ function writeFixture() {
     engine: "codex",
     finished_at: "2026-12-10T12:00:00Z",
     model: "gpt-6.4-astra",
+    verification: { status: "failed" },
     status: "completed",
     task_archetype: "arch",
     task_id: "t1",
@@ -253,6 +256,27 @@ describe("ork evidence routeEvidenceCommand", () => {
     );
   });
 
+  it("counts verification timeouts as failures without treating executor timeouts as checks", async () => {
+    const root = makeTempDir();
+    const model = "old-alpha";
+    writeJson(path.join(root, "check", "result.json"), {
+      model,
+      status: "verification_failed",
+      verification: { status: "timed_out" },
+    });
+    writeJson(path.join(root, "executor", "result.json"), {
+      model,
+      status: "timed_out",
+      verification: { status: "skipped" },
+    });
+    const { data } = await routeEvidenceCommand(["--runs-dir", root, "--json"], {
+      stdout: captureStdout().stream,
+    });
+    const counts = { verification_failed_runs: 1, verification_unknown_runs: 1 };
+    expect(data.local_evidence).toMatchObject(counts);
+    expect(data.shortlist.find((row) => row.model === model).local).toMatchObject(counts);
+  });
+
   it("separates quality, completion, explicit acceptance, cost and coverage in local runs", async () => {
     const { priorsPath, root, runsDir } = writeFixture();
     const captured = captureStdout();
@@ -265,6 +289,9 @@ describe("ork evidence routeEvidenceCommand", () => {
     expect(local.runs_dir_available).toBe(true);
     expect(local.parsed_results).toBe(7);
     expect(local.quality_runs).toBe(6);
+    expect(local.verification_passed_runs).toBe(2);
+    expect(local.verification_failed_runs).toBe(1);
+    expect(local.verification_unknown_runs).toBe(3);
     expect(local.non_quality_runs).toBe(1);
     expect(local.completed_runs).toBe(5);
     expect(local.accepted_runs).toBe(2);
@@ -279,6 +306,8 @@ describe("ork evidence routeEvidenceCommand", () => {
 
     const oldAlpha = report.shortlist.find((row) => row.model === "old-alpha");
     expect(oldAlpha.local).toMatchObject({
+      verification_passed_runs: 1,
+      verification_unknown_runs: 0,
       accepted_runs: 0,
       completed_runs: 1,
       cost_complete: false,
