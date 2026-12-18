@@ -97,6 +97,13 @@ export const AMP_TOKENS = {
     easing: "ease-out",
     easingInOut: "ease-in-out",
     dockFrames: 12,
+    shadeFrames: 8,
+  },
+  vis: {
+    width: 32,
+    height: 14,
+    bands: 7,
+    modes: ["spectrum", "wave", "vu", "spark", "off"],
   },
 };
 

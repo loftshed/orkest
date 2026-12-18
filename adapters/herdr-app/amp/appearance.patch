@@ -4316,10 +4316,10 @@ index 782baa7..b6dca31 100644
    }
  }
 diff --git a/amp-pane/main.js b/amp-pane/main.js
-index ef935c8..3319255 100644
+index ef935c8..c4024c0 100644
 --- a/amp-pane/main.js
 +++ b/amp-pane/main.js
-@@ -1,12 +1,242 @@
+@@ -1,12 +1,332 @@
 -// Low-key graphical GPUI Agent Bar (`orkest-pane`) for Herdr Desktop (`layouts/orkest.json`).
 -// Two rows keep the current task visible as pane width changes.
 +// Winamp-inspired GPUI Agent Bar (`amp-pane`) for Herdr Desktop (`layouts/orkest-amp.json`).
@@ -4381,6 +4381,7 @@ index ef935c8..3319255 100644
 +    barTop: bg, barBot: bg, faceFocusTop: surf, faceFocusBot: bg, shadeFocusTop: surf,
 +    faceIdleTop: bg, faceIdleBot: bg, lcdBg: lcd, lcdSlotBg: lcd,
 +    vfdGlassTop: lcd, vfdGlassBot: lcd, vfdGlassSheen: bdr, vfdGlassWarmGlow: bdr,
++    vfdSegmentOff: bdr,
 +    lcdPhosphor: ph, lcdPeak: pk,
 +    lcdDone: t.done || ph, lcdBlocked: t.blocked || pk, lcdInkFocus: t.foreground || "#eef3f7",
 +    lcdInkIdle: t.muted || "#b4c0d0", lcdUnitFocus: t.muted || "#b4c0d0", lcdUnitIdle: t.dim || "#7c8ba0",
@@ -4389,7 +4390,23 @@ index ef935c8..3319255 100644
 +    stateTintBg: { idle: surf, unknown: surf, working: lcd, blocked: lcd, done: lcd },
 +    effortTiers: [ph, t.accent || pk, pk, t.blocked || pk],
 +  };
-+  return new Proxy(base, { get: (obj, prop) => (prop in obj ? obj[prop] : bdr) });
++  return new Proxy(base, { get: (obj, prop) => (Object.hasOwn(obj, prop) ? obj[prop] : bdr) });
++}
++
++function ampTokens() {
++  const live = shared("amp.theme")?.tokens;
++  return {
++    motion: {
++      fast: live?.motion?.fast ?? 140,
++      shadeFrames: live?.motion?.shadeFrames ?? 8,
++    },
++    vis: {
++      width: live?.vis?.width ?? 32,
++      height: live?.vis?.height ?? 14,
++      bands: live?.vis?.bands ?? 7,
++      modes: live?.vis?.modes ?? ["spectrum", "wave", "vu", "spark", "off"],
++    },
++  };
 +}
 +
 +const FULL_RECT = PathBuilder.fill()
@@ -4400,8 +4417,26 @@ index ef935c8..3319255 100644
 +  .close()
 +  .build();
 +
-+const EQ_BANDS = 5;
++const EQ_BANDS = 7;
 +const EQ_MAX_H = 14;
++const VIS_W = 32;
++const VU_SEGMENTS = 10;
++const SPARK_COLS = 10;
++const VIS_MODES = ["spectrum", "wave", "vu", "spark", "off"];
++const VIS_LABELS = {
++  spectrum: "SPEC",
++  wave: "WAVE",
++  vu: "VU",
++  spark: "TAPE",
++  off: "OFF",
++};
++const VIS_TITLES = {
++  spectrum: "Spectrum Analyzer",
++  wave: "Oscilloscope",
++  vu: "Stereo VU Meter",
++  spark: "Activity Tape",
++  off: "Off",
++};
 +const SAMPLE_ROWS = 20;
 +const SAMPLE_MS = 160;
 +const STREAM_HOLD_MS = 2200;
@@ -4446,7 +4481,7 @@ index ef935c8..3319255 100644
 +  return p.lcdPhosphorDim;
 +}
 +
-+// Tall condensed 4x7 VFD / hi-fi car-radio dot-matrix font (1:2 slender aspect ratio).
++// Tall condensed 4x7 / 5x7 VFD / hi-fi car-radio dot-matrix font (1:2 slender aspect ratio).
 +const DOT_FONT = Object.freeze({
 +  "0": ["0110", "1001", "1001", "1001", "1001", "1001", "0110"],
 +  "1": ["0010", "0110", "0010", "0010", "0010", "0010", "0111"],
@@ -4458,9 +4493,36 @@ index ef935c8..3319255 100644
 +  "7": ["1111", "0001", "0010", "0010", "0100", "0100", "0100"],
 +  "8": ["0110", "1001", "1001", "0110", "1001", "1001", "0110"],
 +  "9": ["0110", "1001", "1001", "0111", "0001", "0001", "0110"],
++  A: ["0110", "1001", "1001", "1111", "1001", "1001", "1001"],
++  B: ["1110", "1001", "1001", "1110", "1001", "1001", "1110"],
++  C: ["0110", "1001", "1000", "1000", "1000", "1001", "0110"],
++  D: ["1110", "1001", "1001", "1001", "1001", "1001", "1110"],
++  E: ["1111", "1000", "1000", "1110", "1000", "1000", "1111"],
++  F: ["1111", "1000", "1000", "1110", "1000", "1000", "1000"],
++  G: ["0110", "1001", "1000", "1011", "1001", "1001", "0110"],
++  H: ["1001", "1001", "1001", "1111", "1001", "1001", "1001"],
++  I: ["111", "010", "010", "010", "010", "010", "111"],
++  J: ["0011", "0001", "0001", "0001", "1001", "1001", "0110"],
++  K: ["1001", "1001", "1010", "1100", "1010", "1001", "1001"],
++  L: ["1000", "1000", "1000", "1000", "1000", "1000", "1111"],
++  M: ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
++  N: ["1001", "1101", "1101", "1011", "1011", "1001", "1001"],
++  O: ["0110", "1001", "1001", "1001", "1001", "1001", "0110"],
++  P: ["1110", "1001", "1001", "1110", "1000", "1000", "1000"],
++  Q: ["0110", "1001", "1001", "1001", "1011", "1001", "0111"],
++  R: ["1110", "1001", "1001", "1110", "1010", "1001", "1001"],
++  S: ["0111", "1000", "1000", "0110", "0001", "0001", "1110"],
++  T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
++  U: ["1001", "1001", "1001", "1001", "1001", "1001", "0110"],
++  V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
++  W: ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
++  X: ["1001", "1001", "0110", "0110", "0110", "1001", "1001"],
++  Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
++  Z: ["1111", "0001", "0010", "0100", "1000", "1000", "1111"],
 +  h: ["1000", "1000", "1110", "1001", "1001", "1001", "1001"],
 +  "-": ["0000", "0000", "0000", "1111", "0000", "0000", "0000"],
 +  ":": ["0", "0", "1", "0", "1", "0", "0"],
++  " ": ["00", "00", "00", "00", "00", "00", "00"],
 +});
 +
 +function formatClock(ms) {
@@ -4498,14 +4560,23 @@ index ef935c8..3319255 100644
 +    );
 +}
 +
-+// Fixed-width 4x7 slender radio VFD dot-matrix clock (zero horizontal shift).
-+function lcdClock(text, status, focused, p, t) {
++function getVisMode() {
++  const mode = shared("amp.visMode");
++  return typeof mode === "string" && VIS_MODES.includes(mode) ? mode : "spectrum";
++}
++
++// Fixed-width 4x7 / 5x7 slender radio VFD dot-matrix clock (zero horizontal shift).
++// Briefly displays a centered dot-matrix VFD mode readout (SPEC/WAVE/VU/TAPE/OFF)
++// when switching visualizer modes, just like a single-tube hi-fi deck display.
++function lcdClock(text, status, focused, p, t, flashLabel) {
 +  let litColor = focused ? p.lcdUnitFocus : p.lcdUnitIdle;
-+  if (status === "working") litColor = focused ? p.lcdPhosphor : p.lcdPhosphorDim;
++  if (flashLabel) litColor = p.lcdPeak;
++  else if (status === "working") litColor = focused ? p.lcdPhosphor : p.lcdPhosphorDim;
 +  else if (status === "blocked") litColor = t.blocked;
 +  else if (status === "done") litColor = focused ? p.lcdDone : p.lcdPhosphorDim;
 +  const litOpacity = focused ? 1 : 0.92;
-+  const chars = Array.from(text);
++  const display = flashLabel ? flashLabel.toUpperCase() : text;
++  const chars = Array.from(display);
 +
 +  return h_flex()
 +    .flex_none()
@@ -4552,22 +4623,41 @@ index ef935c8..3319255 100644
 +  return typeof h === "number" && h <= SHADE_HEIGHT + 6;
 +}
 +
-+function toggleWindowShade(dedupe = false) {
++function toggleWindowShade(cx = null, dedupe = false) {
 +  const now = Date.now();
 +  if (dedupe) {
 +    const last = Number(shared("amp.shadeAt")) || 0;
 +    if (now - last < 200) return;
 +  }
 +  setShared("amp.shadeAt", now);
-+  const next = !isShadedLayout();
-+  setLayoutPaneHeight(next ? SHADE_HEIGHT : FULL_HEIGHT);
++  const target = isShadedLayout() ? FULL_HEIGHT : SHADE_HEIGHT;
++  const from = target === SHADE_HEIGHT ? FULL_HEIGHT : SHADE_HEIGHT;
++  if (!cx || settings().reduce_motion === true) {
++    setLayoutPaneHeight(target);
++    return;
++  }
++  const { fast, shadeFrames } = ampTokens().motion;
++  const steps = Math.max(4, shadeFrames);
++  const stepMs = Math.max(12, Math.round(fast / steps));
++  let frame = 0;
++  const step = (timerCx) => {
++    frame += 1;
++    const u = Math.min(1, frame / steps);
++    const eased = 1 - (1 - u) ** 3;
++    const h = Math.round(from + (target - from) * eased);
++    setLayoutPaneHeight(h);
++    if (frame < steps) {
++      timerCx.timer.after(stepMs, step);
++    }
++  };
++  cx.timer.after(stepMs, step);
 +}
  
 -// Only existing HTTPS destinations from agent progress. Never infer a host from a ticket number.
  export function taskLinks(task, goal) {
    const links = [];
    for (const match of [task, goal]
-@@ -23,17 +253,15 @@ export function taskLinks(task, goal) {
+@@ -23,17 +343,15 @@ export function taskLinks(task, goal) {
    return links;
  }
  
@@ -4587,7 +4677,7 @@ index ef935c8..3319255 100644
  export function terminalUsage(
    telemetry,
    address,
-@@ -87,8 +315,6 @@ export function terminalUsage(
+@@ -87,8 +405,6 @@ export function terminalUsage(
    return paneUsage(telemetry.fuelStrip, harness, model, now);
  }
  
@@ -4596,7 +4686,7 @@ index ef935c8..3319255 100644
  export function paneUsage(rows, harness, model, now = Date.now()) {
    if (!Array.isArray(rows)) return null;
    const key = harness.toLowerCase();
-@@ -138,6 +364,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
+@@ -138,6 +454,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
    };
  }
  
@@ -4625,7 +4715,7 @@ index ef935c8..3319255 100644
  const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
  
  const EFFORT_LEVELS = Object.freeze({
-@@ -293,7 +541,7 @@ function channels(background) {
+@@ -293,7 +631,7 @@ function channels(background) {
  function programInk(baseTheme, background) {
    const rgb = channels(background);
    const ink = contrastInk(rgb);
@@ -4634,7 +4724,7 @@ index ef935c8..3319255 100644
      "#" +
      rgb
        .map((channel) =>
-@@ -302,13 +550,13 @@ function programInk(baseTheme, background) {
+@@ -302,13 +640,13 @@ function programInk(baseTheme, background) {
            .padStart(2, "0"),
        )
        .join("");
@@ -4651,7 +4741,7 @@ index ef935c8..3319255 100644
      accent: foreground,
      working: foreground,
      blocked: foreground,
-@@ -316,24 +564,398 @@ function programInk(baseTheme, background) {
+@@ -316,24 +654,655 @@ function programInk(baseTheme, background) {
    };
  }
  
@@ -4680,33 +4770,26 @@ index ef935c8..3319255 100644
 +    .on_mouse_down("left", (ev, cx) => {
 +      if (ev.click_count === 2) {
 +        cx.stop_propagation();
-+        toggleWindowShade();
++        toggleWindowShade(cx);
 +      }
 +    })
 +    .child(div().w_full().h(1).bg(hi))
 +    .child(div().w_full().h(1).bg(lo));
 +}
 +
-+function lcdEqualizer(paneId, status, focused, levels, peaks, p, t, onSolo) {
++function renderSpectrumVis(paneId, status, focused, levels, peaks, p, t) {
 +  return h_flex()
-+    .id(`amp-eq-trigger-${paneId}`)
-+    .items_end()
-+    .gap(2)
++    .w(VIS_W)
 +    .h(EQ_MAX_H)
-+    .flex_none()
-+    .cursor_pointer()
-+    .tooltip("Live terminal activity · click to drop the beat")
-+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-+    .on_click((_e, cx) => {
-+      cx.stop_propagation();
-+      onSolo(cx);
-+    })
++    .items_end()
++    .justify_center()
++    .gap(1.5)
 +    .children(
 +      Array.from({ length: EQ_BANDS }, (_, idx) => {
 +        if (status === "blocked") {
 +          return div()
 +            .id(`amp-pane-eq-blk-${paneId}-${idx}`)
-+            .w(2.5)
++            .w(3)
 +            .h(idx % 2 === 0 ? 11 : 7)
 +            .rounded(0.5)
 +            .bg(idx % 2 === 0 ? t.blocked : p.lcdPeak)
@@ -4728,14 +4811,14 @@ index ef935c8..3319255 100644
 +        const peakColor = peakY >= 12 ? p.lcdPeak : p.lcdInkFocus;
 +        return div()
 +          .relative()
-+          .w(2.5)
++          .w(3)
 +          .h(EQ_MAX_H)
 +          .flex()
 +          .items_end()
 +          .child(
 +            div()
 +              .id(`amp-pane-eq-${paneId}-${idx}`)
-+              .w(2.5)
++              .w(3)
 +              .h(barH)
 +              .rounded(0.5)
 +              .bg(color)
@@ -4749,7 +4832,7 @@ index ef935c8..3319255 100644
 +                .absolute()
 +                .left(0)
 +                .bottom(Math.min(EQ_MAX_H - 1, peakY))
-+                .w(2.5)
++                .w(3)
 +                .h(1)
 +                .bg(peakColor)
 +                .opacity(focused ? 0.92 : 0.58),
@@ -4759,6 +4842,217 @@ index ef935c8..3319255 100644
 +    );
 +}
 +
++function renderWaveVis(paneId, status, focused, levels, tick, p, t) {
++  const pts = 13;
++  const maxLvl = Math.max(...levels, 0);
++  const hasSignal = maxLvl > 0.04 || status === "blocked";
++  const phase = tick * 0.82;
++  const builder = PathBuilder.stroke(1.35);
++
++  for (let i = 0; i < pts; i++) {
++    const frac = i / (pts - 1);
++    const xPct = `${Math.round(frac * 100)}%`;
++    let yNorm = 0;
++    if (status === "blocked") {
++      yNorm = i % 2 === 0 ? 0.62 : -0.62;
++    } else if (hasSignal) {
++      const bandIdx = Math.min(EQ_BANDS - 1, Math.floor(frac * EQ_BANDS));
++      const nextBand = Math.min(EQ_BANDS - 1, bandIdx + 1);
++      const env = Math.sin(frac * Math.PI); // taper ends to center axis like real Winamp scope
++      const amp = ((levels[bandIdx] ?? 0) * 0.65 + (levels[nextBand] ?? 0) * 0.35) * (0.35 + 0.65 * env);
++      const harmonic =
++        Math.sin(phase + frac * Math.PI * 3.6) * 0.68 +
++        Math.sin(phase * 1.9 - frac * Math.PI * 6.2) * 0.32;
++      yNorm = Math.max(-0.92, Math.min(0.92, amp * harmonic * 1.15));
++    }
++    const yPct = `${Math.round(50 - yNorm * 42)}%`;
++    if (i === 0) builder.move_to(xPct, yPct);
++    else builder.line_to(xPct, yPct);
++  }
++
++  let strokeColor = p.lcdOff;
++  if (status === "blocked") strokeColor = t.blocked;
++  else if (maxLvl >= 0.78) strokeColor = p.lcdPeak;
++  else if (maxLvl >= 0.5) strokeColor = p.lcdMid;
++  else if (hasSignal) strokeColor = focused ? p.lcdPhosphor : p.lcdPhosphorDim;
++  else if (status === "done") strokeColor = focused ? p.lcdDone : p.lcdPhosphorDim;
++
++  let trace = globalThis.window
++    .paint_path(builder.build(), Background.solid(strokeColor))
++    .absolute()
++    .top(0)
++    .left(0)
++    .size_full()
++    .opacity(focused ? 0.96 : 0.7);
++
++  if (status === "blocked") {
++    trace = trace
++      .id(`amp-pane-wave-blk-${paneId}`)
++      .loop("opacity", { from: 0.35, to: 1, period: 850, easing: "ease-in-out" });
++  }
++
++  return div()
++    .relative()
++    .w(VIS_W)
++    .h(EQ_MAX_H)
++    .overflow_hidden()
++    // Subtle 0dB oscilloscope center graticule
++    .child(
++      div()
++        .absolute()
++        .left(0)
++        .right(0)
++        .top(Math.floor(EQ_MAX_H / 2))
++        .h(1)
++        .bg(p.lcdOff)
++        .opacity(0.4),
++    )
++    .child(trace);
++}
++
++function renderVuVis(paneId, status, focused, levels, peaks, p, t) {
++  // Stereo L (scroll/throughput) & R (edits/transients) horizontal 10-segment hi-fi LED VU bars
++  const leftVal = Math.max(levels[0] ?? 0, levels[1] ?? 0, (levels[2] ?? 0) * 0.9);
++  const rightVal = Math.max(levels[4] ?? 0, levels[5] ?? 0, levels[6] ?? 0);
++  const leftPeak = Math.max(peaks[0] ?? 0, peaks[1] ?? 0, peaks[2] ?? 0);
++  const rightPeak = Math.max(peaks[4] ?? 0, peaks[5] ?? 0, peaks[6] ?? 0);
++
++  const row = (chKey, val, pk) => {
++    const lit = status === "blocked" ? VU_SEGMENTS : val > 0.04 ? Math.max(1, Math.round(val * VU_SEGMENTS)) : 0;
++    const pkIdx = pk > 0.14 ? Math.min(VU_SEGMENTS - 1, Math.round(pk * (VU_SEGMENTS - 1))) : -1;
++    let strip = h_flex()
++      .w(VIS_W)
++      .h(5)
++      .items_center()
++      .justify_center()
++      .gap(1)
++      .children(
++        Array.from({ length: VU_SEGMENTS }, (_, segIdx) => {
++          const isLit = segIdx < lit;
++          const isPeak = !isLit && segIdx === pkIdx && status !== "blocked";
++          let segColor = p.vfdSegmentOff;
++          if (status === "blocked") {
++            segColor = segIdx >= 7 ? t.blocked : p.lcdPeak;
++          } else if (isLit || isPeak) {
++            if (segIdx >= 9) segColor = t.blocked;
++            else if (segIdx >= 8) segColor = p.lcdPeak;
++            else if (segIdx >= 6) segColor = p.lcdMid;
++            else segColor = focused ? p.lcdPhosphor : p.lcdPhosphorDim;
++          } else if (status === "done" && segIdx === 0) {
++            segColor = focused ? p.lcdDone : p.lcdPhosphorDim;
++          }
++          return div()
++            .w(2)
++            .h(isPeak ? 3 : 4)
++            .rounded(0.5)
++            .bg(segColor)
++            .opacity(isLit ? (focused ? 0.96 : 0.7) : isPeak ? 0.88 : 0.55);
++        }),
++      );
++    if (status === "blocked") {
++      strip = strip
++        .id(`amp-pane-vu-blk-${paneId}-${chKey}`)
++        .loop("opacity", { from: 0.35, to: 1, period: 850, easing: "ease-in-out" });
++    }
++    return strip;
++  };
++
++  return v_flex()
++    .w(VIS_W)
++    .h(EQ_MAX_H)
++    .justify_center()
++    .gap(2)
++    .child(row("l", leftVal, leftPeak))
++    .child(row("r", rightVal, rightPeak));
++}
++
++function renderSparkVis(paneId, status, focused, history, p, t) {
++  return h_flex()
++    .w(VIS_W)
++    .h(EQ_MAX_H)
++    .items_end()
++    .justify_center()
++    .gap(1)
++    .children(
++      Array.from({ length: SPARK_COLS }, (_, idx) => {
++        if (status === "blocked") {
++          return div()
++            .id(`amp-pane-spk-blk-${paneId}-${idx}`)
++            .w(2)
++            .h(4 + ((idx * 3) % 9))
++            .rounded(0.5)
++            .bg(idx % 2 === 0 ? t.blocked : p.lcdPeak)
++            .loop("opacity", { from: 0.35, to: 1, period: 850, easing: "ease-in-out" });
++        }
++        const val = history[idx] ?? 0;
++        const barH = Math.max(2, Math.round(2 + val * (EQ_MAX_H - 2)));
++        const hasSignal = val > 0.04;
++        const ageOpacity = 0.42 + (idx / Math.max(1, SPARK_COLS - 1)) * 0.56;
++        const color = hasSignal
++          ? eqBarColor(barH, p)
++          : status === "done" && idx === SPARK_COLS - 1
++            ? focused
++              ? p.lcdDone
++              : p.lcdPhosphorDim
++            : p.lcdOff;
++        return div()
++          .w(2)
++          .h(barH)
++          .rounded(0.5)
++          .bg(color)
++          .opacity((focused ? 1 : 0.7) * (hasSignal ? ageOpacity : 0.55));
++      }),
++    );
++}
++
++function renderOffVis(status, focused, p, t) {
++  return h_flex()
++    .w(VIS_W)
++    .h(EQ_MAX_H)
++    .items_center()
++    .justify_center()
++    .gap(2)
++    .children(
++      Array.from({ length: 6 }, (_, idx) =>
++        div()
++          .w(2.5)
++          .h(1.5)
++          .rounded(0.5)
++          .bg(status === "blocked" && idx % 2 === 0 ? t.blocked : p.lcdOff)
++          .opacity(status === "blocked" ? 0.85 : focused ? 0.55 : 0.35),
++      ),
++    );
++}
++
++function lcdVisualizer(paneId, mode, status, focused, levels, peaks, history, tick, p, t, onCycle) {
++  const nextMode = VIS_MODES[(VIS_MODES.indexOf(mode) + 1) % VIS_MODES.length];
++  const tip = `Visualizer: ${VIS_TITLES[mode] ?? mode} · click for ${VIS_TITLES[nextMode]}`;
++  let inner;
++  if (mode === "wave") inner = renderWaveVis(paneId, status, focused, levels, tick, p, t);
++  else if (mode === "vu") inner = renderVuVis(paneId, status, focused, levels, peaks, p, t);
++  else if (mode === "spark") inner = renderSparkVis(paneId, status, focused, history, p, t);
++  else if (mode === "off") inner = renderOffVis(status, focused, p, t);
++  else inner = renderSpectrumVis(paneId, status, focused, levels, peaks, p, t);
++
++  return h_flex()
++    .id(`amp-eq-trigger-${paneId}`)
++    .w(VIS_W)
++    .h(EQ_MAX_H)
++    .items_center()
++    .justify_center()
++    .flex_none()
++    .rounded(1.5)
++    .cursor_pointer()
++    .tooltip(tip)
++    .hover((s) => s.bg(p.lcdSlotHover))
++    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
++    .on_click((_e, cx) => {
++      cx.stop_propagation();
++      onCycle(cx);
++    })
++    .child(inner);
++}
++
 +export default class AmpPane extends View {
 +  init(_props, cx) {
      this.isHovered = false;
@@ -4766,14 +5060,17 @@ index ef935c8..3319255 100644
      this.barWidth = 720;
 +    this.barHeight = FULL_HEIGHT;
      this.copyTimer = null;
++    this.flashTimer = null;
++    this.flashLabel = "";
 +    this.isDisposed = false;
 +    this.sampler = null;
 +    this.lastTerm = null;
 +    this.prevTotal = null;
 +    this.prevLines = null;
-+    this.levels = [0, 0, 0, 0, 0];
-+    this.peaks = [0, 0, 0, 0, 0];
-+    this.peakHold = [0, 0, 0, 0, 0];
++    this.levels = Array.from({ length: EQ_BANDS }, () => 0);
++    this.peaks = Array.from({ length: EQ_BANDS }, () => 0);
++    this.peakHold = Array.from({ length: EQ_BANDS }, () => 0);
++    this.history = Array.from({ length: SPARK_COLS }, () => 0);
 +    this.tick = 0;
 +    this.lastMeterKey = "";
 +    this.lastStatus = null;
@@ -4794,9 +5091,46 @@ index ef935c8..3319255 100644
 +    this.isDisposed = true;
      this.copyTimer?.cancel?.();
      this.copyTimer = null;
++    this.flashTimer?.cancel?.();
++    this.flashTimer = null;
 +    this.stopSampler();
 +    if (this.publishedStreaming) {
 +      this.publishStreaming(false);
++    }
++  }
++
++  flashVfdLabel(label, cx, ms = 950) {
++    this.flashLabel = label;
++    this.flashTimer?.cancel?.();
++    this.flashTimer = cx.timer.after(ms, (timerCx) => {
++      if (this.isDisposed) return;
++      this.flashLabel = "";
++      timerCx.notify();
++    });
++  }
++
++  cycleVisualizer(cx, dedupe = false) {
++    const now = Date.now();
++    if (dedupe) {
++      const last = Number(shared("amp.visAt")) || 0;
++      if (now - last < 200) {
++        this.flashVfdLabel(VIS_LABELS[getVisMode()] ?? "", cx, 950);
++        if (getVisMode() !== "off") this.triggerVisBurst(cx, 1650);
++        else cx.notify();
++        return;
++      }
++    }
++    setShared("amp.visAt", now);
++    const cur = getVisMode();
++    const next = VIS_MODES[(VIS_MODES.indexOf(cur) + 1) % VIS_MODES.length];
++    setShared("amp.visMode", next);
++    this.flashVfdLabel(VIS_LABELS[next] ?? next.toUpperCase(), cx, 950);
++    if (next !== "off") {
++      this.triggerVisBurst(cx, 1650);
++    } else {
++      this.soloUntil = 0;
++      this.lastMeterKey = "";
++      cx.notify();
 +    }
 +  }
 +
@@ -4806,8 +5140,10 @@ index ef935c8..3319255 100644
 +        const command = await nextCommand();
 +        if (this.isDisposed) return;
 +        if (command === "shade") {
-+          toggleWindowShade(true);
++          toggleWindowShade(asyncCx, true);
 +          asyncCx.notify();
++        } else if (command === "vis") {
++          this.cycleVisualizer(asyncCx, true);
 +        }
 +      }
 +    });
@@ -4830,18 +5166,20 @@ index ef935c8..3319255 100644
 +    this.sampler = null;
 +  }
 +
-+  triggerEqSolo(cx) {
++  triggerVisBurst(cx, durationMs = 2200) {
 +    const now = Date.now();
-+    this.soloUntil = now + 2600;
++    this.soloUntil = now + durationMs;
 +    this.soloStep = 0;
 +    this.soloSeed = (this.soloSeed + 1) % 3;
-+    // Instant bass drop punch on click
-+    const burst = [0.96, 1.0, 0.88, 0.95, 0.78];
++    // Instant bass drop punch so every mode switch comes alive immediately
++    const burst = [0.94, 1.0, 0.84, 0.92, 0.78, 0.88, 0.72];
 +    for (let i = 0; i < EQ_BANDS; i++) {
 +      this.levels[i] = burst[(i + this.soloSeed) % EQ_BANDS];
 +      this.peaks[i] = Math.max(this.peaks[i], this.levels[i]);
 +      this.peakHold[i] = 4;
 +    }
++    this.history.push(0.92);
++    if (this.history.length > SPARK_COLS) this.history.shift();
 +    this.lastMeterKey = "";
 +    this.startSampler(cx);
 +    cx.notify();
@@ -4877,6 +5215,7 @@ index ef935c8..3319255 100644
 +      this.levels.fill(0);
 +      this.peaks.fill(0);
 +      this.peakHold.fill(0);
++      this.history.fill(0);
 +      this.prevTotal = null;
 +      this.prevLines = null;
 +    }
@@ -4887,14 +5226,14 @@ index ef935c8..3319255 100644
 +    const snap = total > 0 ? terminalRows(termId, start, Math.min(SAMPLE_ROWS, total)) : null;
 +    const lines = snap?.rows ? snap.rows.map(rowText) : [];
 +
-+    const targets = [0, 0, 0, 0, 0];
++    const targets = Array.from({ length: EQ_BANDS }, () => 0);
 +    let hasChurn = false;
 +    const now = Date.now();
 +
 +    if (this.prevLines !== null && this.prevTotal !== null) {
 +      const scrollDelta = Math.max(0, total - this.prevTotal);
 +      const count = lines.length;
-+      const bandChurn = [0, 0, 0, 0];
++      const bandChurn = [0, 0, 0, 0, 0];
 +      let peakRow = 0;
 +      let totalDiff = 0;
 +
@@ -4905,7 +5244,7 @@ index ef935c8..3319255 100644
 +        if (diff > 0) {
 +          totalDiff += diff;
 +          if (diff > peakRow) peakRow = diff;
-+          const bucket = Math.min(3, Math.floor((i * 4) / Math.max(1, count)));
++          const bucket = Math.min(4, Math.floor((i * 5) / Math.max(1, count)));
 +          bandChurn[bucket] += diff;
 +        }
 +      }
@@ -4916,17 +5255,13 @@ index ef935c8..3319255 100644
 +          this.lastChurnAt = now;
 +        }
 +        const norm = (val, scale) => (val <= 0 ? 0 : Math.min(1, Math.log1p(val) / Math.log1p(scale)));
-+        const stream = norm(scrollDelta * 18 + totalDiff * 0.6, 140);
-+        const upper = norm(bandChurn[0] + bandChurn[1] * 0.5 + scrollDelta * 10, 95);
-+        const mid = norm(bandChurn[1] + bandChurn[2] + scrollDelta * 12, 110);
-+        const lower = norm(bandChurn[2] * 0.6 + bandChurn[3] * 1.15, 85);
-+        const transient = norm(peakRow * 1.4 + bandChurn[3] * 0.5, 65);
-+
-+        targets[0] = stream;
-+        targets[1] = upper;
-+        targets[2] = mid;
-+        targets[3] = lower;
-+        targets[4] = transient;
++        targets[0] = norm(scrollDelta * 18 + totalDiff * 0.55, 135);
++        targets[1] = norm(bandChurn[0] + bandChurn[1] * 0.45 + scrollDelta * 10, 90);
++        targets[2] = norm(bandChurn[1] + bandChurn[2] * 0.6 + scrollDelta * 11, 100);
++        targets[3] = norm(bandChurn[2] + bandChurn[3] * 0.55 + scrollDelta * 9, 100);
++        targets[4] = norm(bandChurn[3] + bandChurn[4] * 0.5 + scrollDelta * 6, 90);
++        targets[5] = norm(bandChurn[3] * 0.5 + bandChurn[4] * 1.2, 80);
++        targets[6] = norm(peakRow * 1.45 + bandChurn[4] * 0.45, 62);
 +      }
 +    }
 +
@@ -4939,17 +5274,17 @@ index ef935c8..3319255 100644
 +      this.publishStreaming(shouldStream);
 +    }
 +
-+    // Easter egg: clicking the EQ launches a choreographed 2.6s bass-drop spectrum solo!
++    // Preview burst on mode switch: brief choreographed pulse so the new visualizer dances immediately.
 +    if (now < this.soloUntil) {
-+      const remaining = (this.soloUntil - now) / 2600;
++      const remaining = (this.soloUntil - now) / 1650;
 +      const env = Math.min(1, remaining * 1.45);
 +      const step = this.soloStep;
 +      this.soloStep += 1;
 +      const kick = step % 4 === 0 ? 0.98 : step % 4 === 2 ? 0.62 : 0.25;
 +      const snare = step % 4 === 2 ? 0.96 : step % 4 === 3 ? 0.55 : 0.22;
 +      const sweep = (idx) => {
-+        const wave = 0.5 + 0.5 * Math.sin(step * 1.05 + idx * 1.25 + this.soloSeed * 2.1);
-+        const accent = idx <= 1 ? kick : idx >= 3 ? snare : (kick + snare) * 0.55;
++        const wave = 0.5 + 0.5 * Math.sin(step * 1.05 + idx * 0.95 + this.soloSeed * 2.1);
++        const accent = idx <= 2 ? kick : idx >= 4 ? snare : (kick + snare) * 0.55;
 +        return Math.min(1, (0.28 + 0.52 * wave + 0.42 * accent) * env);
 +      };
 +      for (let i = 0; i < EQ_BANDS; i++) {
@@ -4961,18 +5296,20 @@ index ef935c8..3319255 100644
 +    this.tick = (this.tick + 1) % 240;
 +    if (paneInfo.status === "working" && !hasChurn) {
 +      const phase = this.tick * 0.35;
-+      targets[0] = Math.max(targets[0], 0.12 + 0.08 * Math.sin(phase));
-+      targets[1] = Math.max(targets[1], 0.14 + 0.09 * Math.sin(phase + 1.1));
-+      targets[2] = Math.max(targets[2], 0.12 + 0.08 * Math.sin(phase + 2.3));
-+      targets[3] = Math.max(targets[3], 0.08 + 0.06 * Math.sin(phase + 3.4));
-+      targets[4] = Math.max(targets[4], 0.05 + 0.05 * Math.sin(phase + 4.5));
++      for (let i = 0; i < EQ_BANDS; i++) {
++        const base = i < 4 ? 0.13 : 0.08;
++        const amp = i < 4 ? 0.085 : 0.06;
++        targets[i] = Math.max(targets[i], base + amp * Math.sin(phase + i * 0.85));
++      }
 +    }
 +
++    let maxEnergy = 0;
 +    for (let i = 0; i < EQ_BANDS; i++) {
 +      const cur = this.levels[i];
 +      const tgt = targets[i];
 +      const next = tgt > cur ? cur + (tgt - cur) * 0.8 : cur * 0.66;
 +      this.levels[i] = next < 0.025 ? 0 : next;
++      if (this.levels[i] > maxEnergy) maxEnergy = this.levels[i];
 +
 +      if (this.levels[i] >= this.peaks[i]) {
 +        this.peaks[i] = this.levels[i];
@@ -4983,6 +5320,9 @@ index ef935c8..3319255 100644
 +        this.peaks[i] = Math.max(0, this.peaks[i] - 0.09);
 +      }
 +    }
++
++    this.history.push(maxEnergy);
++    if (this.history.length > SPARK_COLS) this.history.shift();
 +
 +    if (paneInfo.status !== this.lastStatus) {
 +      this.lastStatus = paneInfo.status;
@@ -5000,12 +5340,19 @@ index ef935c8..3319255 100644
 +    const quantMs = isActiveClock ? elapsedMs : Math.floor(elapsedMs / 60_000) * 60_000;
 +    this.clockText = formatClock(quantMs);
 +
++    const visMode = getVisMode();
++    const waveTickKey = visMode === "wave" && maxEnergy > 0.04 ? `|w${this.tick}` : "";
++    const historyKey = visMode === "spark" ? `|h${this.history.map((v) => Math.round(v * 10)).join(",")}` : "";
 +    const meterKey =
++      visMode +
++      "|" +
 +      this.levels.map((v) => Math.round(v * (EQ_MAX_H - 2))).join(",") +
 +      "|" +
 +      this.peaks.map((v) => Math.round(v * (EQ_MAX_H - 2))).join(",") +
 +      "|" +
-+      this.clockText;
++      this.clockText +
++      waveTickKey +
++      historyKey;
 +    if (meterKey !== this.lastMeterKey) {
 +      this.lastMeterKey = meterKey;
 +      cx.notify();
@@ -5031,7 +5378,7 @@ index ef935c8..3319255 100644
 +      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
 +      .on_click((_e, cx) => {
 +        cx.stop_propagation();
-+        toggleWindowShade();
++        toggleWindowShade(cx);
 +      })
 +      .child(
 +        // Tiny Winamp WindowShade icon: single horizontal bar when full, two stacked bars when shaded
@@ -5053,7 +5400,7 @@ index ef935c8..3319255 100644
        .text_color(t.dim)
        .tooltip(label)
        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-@@ -342,103 +964,157 @@ export default class OrkestPane extends View {
+@@ -342,103 +1311,157 @@ export default class OrkestPane extends View {
          cx.stop_propagation();
          run(command, args);
        })
@@ -5264,7 +5611,7 @@ index ef935c8..3319255 100644
      );
    }
  
-@@ -447,7 +1123,7 @@ export default class OrkestPane extends View {
+@@ -447,7 +1470,7 @@ export default class OrkestPane extends View {
        h_flex()
          .flex_none()
          .items_center()
@@ -5273,7 +5620,7 @@ index ef935c8..3319255 100644
          .child(
            this.renderActionButton(t, `ph-r-${paneId}`, "split-right", "Split right", "pane.split", {
              direction: "right",
-@@ -478,7 +1154,7 @@ export default class OrkestPane extends View {
+@@ -478,7 +1501,7 @@ export default class OrkestPane extends View {
      );
    }
  
@@ -5282,7 +5629,7 @@ index ef935c8..3319255 100644
      const fallbackTitle =
        paneInfo.title && paneInfo.title !== paneInfo.terminal && !/^t\d+$/u.test(paneInfo.title)
          ? paneInfo.title
-@@ -494,14 +1170,35 @@ export default class OrkestPane extends View {
+@@ -494,14 +1517,35 @@ export default class OrkestPane extends View {
        ? `${formatFolder(paneInfo.cwd)} · ${paneInfo.branch}`
        : formatFolder(paneInfo.cwd);
  
@@ -5321,7 +5668,7 @@ index ef935c8..3319255 100644
        .on_hover((isHovered, cx) => {
          this.isHovered = isHovered;
          cx.notify();
-@@ -529,7 +1226,10 @@ export default class OrkestPane extends View {
+@@ -529,7 +1573,10 @@ export default class OrkestPane extends View {
        .when(this.isHovered, (el) => this.appendHoverControls(el, paneId, paneInfo, t));
    }
  
@@ -5333,7 +5680,7 @@ index ef935c8..3319255 100644
      const paneId = props()?.pane;
      const allPanes = panes();
      const source = allPanes.find((item) => item.pane === paneId);
-@@ -541,6 +1241,7 @@ export default class OrkestPane extends View {
+@@ -541,6 +1588,7 @@ export default class OrkestPane extends View {
      const base = theme();
      const background = paneInfo.program_background;
      const t = base;
@@ -5341,7 +5688,7 @@ index ef935c8..3319255 100644
  
      const labels = liveTerm?.labels && typeof liveTerm.labels === "object" ? liveTerm.labels : {};
  
-@@ -556,6 +1257,7 @@ export default class OrkestPane extends View {
+@@ -556,6 +1604,7 @@ export default class OrkestPane extends View {
          paneInfo,
          allPanes,
          background ? programInk(base, background) : base,
@@ -5349,7 +5696,7 @@ index ef935c8..3319255 100644
          background,
        );
      }
-@@ -611,14 +1313,13 @@ export default class OrkestPane extends View {
+@@ -611,14 +1660,13 @@ export default class OrkestPane extends View {
      const task = rawTask || cleanPaneTitle || goal || repo;
      const width = this.barWidth / (Number(settings().zoom) || 1);
      const available =
@@ -5367,7 +5714,7 @@ index ef935c8..3319255 100644
      const details = [
        fullAgentName,
        state,
-@@ -631,6 +1332,7 @@ export default class OrkestPane extends View {
+@@ -631,6 +1679,7 @@ export default class OrkestPane extends View {
      ]
        .filter(Boolean)
        .join("\n");
@@ -5375,7 +5722,7 @@ index ef935c8..3319255 100644
      const harness = field("harness") || paneInfo.program?.key || sharedAgent?.harness || "";
      const reading = terminalUsage(
        telemetry,
-@@ -640,144 +1342,341 @@ export default class OrkestPane extends View {
+@@ -640,144 +1689,352 @@ export default class OrkestPane extends View {
        model,
        planner && executor,
      );
@@ -5415,6 +5762,7 @@ index ef935c8..3319255 100644
 +        ? liveAgent.since
 +        : this.fallbackSince;
 +    const clockDisplay = formatClock(Math.max(0, Date.now() - since));
++    const visMode = getVisMode();
 +    const showClock = width >= 250;
 +    const shaded = isShadedLayout() || this.barHeight <= SHADE_HEIGHT + 8;
 +
@@ -5479,12 +5827,22 @@ index ef935c8..3319255 100644
 +                .gap(7)
 +                .tooltip(details)
 +                .child(
-+                  lcdEqualizer(paneId, st, paneInfo.focused, this.levels, this.peaks, p, t, (c) =>
-+                    this.triggerEqSolo(c),
++                  lcdVisualizer(
++                    paneId,
++                    visMode,
++                    st,
++                    paneInfo.focused,
++                    this.levels,
++                    this.peaks,
++                    this.history,
++                    this.tick,
++                    p,
++                    t,
++                    (c) => this.cycleVisualizer(c),
 +                  ),
 +                )
 +                .when(showClock, (el) =>
-+                  el.child(lcdClock(clockDisplay, st, paneInfo.focused, p, t)),
++                  el.child(lcdClock(clockDisplay, st, paneInfo.focused, p, t, this.flashLabel)),
 +                )
 +                .child(
 +                  etched(
@@ -5677,11 +6035,6 @@ index ef935c8..3319255 100644
 -                      .text_size(PRIMARY)
 -                      .text_color(t.dim)
 -                      .child(model),
--                  ),
--                )
--                .when(available >= 390 && Boolean(effort), (inner) =>
--                  inner.child(
--                    this.renderEffortBadge(identity.effortLevel, effort, headerBackground, t),
 +                      .h(19)
 +                      .px(2)
 +                      .gap(5)
@@ -5735,6 +6088,11 @@ index ef935c8..3319255 100644
 +                      ),
 +                    ),
                    ),
+-                )
+-                .when(available >= 390 && Boolean(effort), (inner) =>
+-                  inner.child(
+-                    this.renderEffortBadge(identity.effortLevel, effort, headerBackground, t),
+-                  ),
 -                ),
 -            ),
 -          )
@@ -5832,7 +6190,7 @@ index ef935c8..3319255 100644
            )
            .when(paneInfo.zoomed && width >= 350, (el) =>
              this.appendZoomPill(el, paneId, paneInfo, allPanes, t),
-@@ -786,98 +1685,154 @@ export default class OrkestPane extends View {
+@@ -786,98 +2043,164 @@ export default class OrkestPane extends View {
              el.child(
                h_flex()
                  .flex_none()
@@ -5972,12 +6330,22 @@ index ef935c8..3319255 100644
 +              .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.vfdGlassSheen))
 +              .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(p.vfdGlassWarmGlow))
 +              .child(
-+                lcdEqualizer(paneId, st, paneInfo.focused, this.levels, this.peaks, p, t, (c) =>
-+                  this.triggerEqSolo(c),
++                lcdVisualizer(
++                  paneId,
++                  visMode,
++                  st,
++                  paneInfo.focused,
++                  this.levels,
++                  this.peaks,
++                  this.history,
++                  this.tick,
++                  p,
++                  t,
++                  (c) => this.cycleVisualizer(c),
 +                ),
 +              )
 +              .when(showClock, (el) =>
-+                el.child(lcdClock(clockDisplay, st, paneInfo.focused, p, t)),
++                el.child(lcdClock(clockDisplay, st, paneInfo.focused, p, t, this.flashLabel)),
 +              )
 +              .when(Boolean(showStage), (el) =>
 +                el.child(
