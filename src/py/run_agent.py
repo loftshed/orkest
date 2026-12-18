@@ -1537,7 +1537,7 @@ def validated_run_options(
         if args.auto_correct and not args.verify_command:
             raise RunnerError("--auto-correct requires a --verify-command gate to correct against", 4)
     normalize_repo_paths(getattr(args, "protect_path", []), option="--protect-path")
-    timeout_seconds = parse_duration(args.timeout)
+    timeout_seconds = parse_duration(apply_default_timeout(args).timeout)
     deadline_remaining(args.deadline)
     verify_timeout_seconds = parse_duration(
         args.verify_timeout,
