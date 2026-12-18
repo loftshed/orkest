@@ -100,8 +100,8 @@ export const AMP_TOKENS = {
     shadeFrames: 8,
   },
   vis: {
-    width: 32,
-    height: 14,
+    width: 34,
+    height: 16,
     bands: 7,
     modes: ["spectrum", "wave", "vu", "spark", "off"],
   },
