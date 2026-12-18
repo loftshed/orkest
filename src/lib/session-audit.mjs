@@ -168,6 +168,14 @@ export function parseTmuxPanes(stdout, socket = "") {
   return panes;
 }
 
+function isServerGone(result) {
+  return (
+    !result?.error &&
+    Number.isSafeInteger(result?.status) &&
+    /^no server running on /mu.test(`${result.stderr || ""}\n${result.stdout || ""}`)
+  );
+}
+
 export function parsePsOutput(stdout) {
   const rows = [];
   const text = typeof stdout === "string" ? stdout : "";
@@ -216,23 +224,33 @@ export function collectSessionInventory(context = {}) {
       : path.join(env.TMUX_TMPDIR?.trim() || "/tmp", `tmux-${uid}`);
   const socketNames = discoverOrkestSockets({ directory: tmpRoot, uid, fsImpl });
   const sockets = [];
+  const staleSockets = [];
   for (const name of socketNames) {
     let result;
     try {
-      result = runSync("tmux", ["-N", "-L", name, "list-panes", "-a", "-F", TMUX_PANE_FORMAT], {
-        encoding: "utf8",
-        timeout: 5000,
-        env,
-      });
+      // -u: without a UTF-8 locale (a desktop app has none) tmux prints the tab separators as "_".
+      result = runSync(
+        "tmux",
+        ["-u", "-N", "-L", name, "list-panes", "-a", "-F", TMUX_PANE_FORMAT],
+        { encoding: "utf8", timeout: 5000, env },
+      );
     } catch {
       issues.push({ kind: "tmux_unavailable", socket: name });
       continue;
     }
     if (!result || result.error || result.status !== 0) {
+      // A server that exited leaves its socket file behind: nothing to review, nothing missed.
+      if (isServerGone(result)) staleSockets.push(name);
+      else issues.push({ kind: "tmux_unavailable", socket: name });
+      continue;
+    }
+    const panes = parseTmuxPanes(result.stdout || "", name);
+    if (panes.length === 0 && /\S/u.test(result.stdout || "")) {
+      // The server answered in a form this scan cannot read, so its sessions are not confirmed.
       issues.push({ kind: "tmux_unavailable", socket: name });
       continue;
     }
-    sockets.push({ name, panes: parseTmuxPanes(result.stdout || "", name) });
+    sockets.push({ name, panes });
   }
 
   let processes = [];
@@ -260,6 +278,7 @@ export function collectSessionInventory(context = {}) {
     generatedAtMs: nowMs,
     uid,
     sockets,
+    staleSockets,
     processes,
     processSnapshotAvailable: isProcessSnapshotAvailable,
     issues,
@@ -539,6 +558,7 @@ export function planSessionReview(inventory, { nowMs } = {}) {
       .filter(Boolean)
       .sort((a, b) => a.localeCompare(b)),
     socketCount: sockets.length,
+    staleSocketCount: Array.isArray(source.staleSockets) ? source.staleSockets.length : 0,
     sessionCount: sessions.length,
     processSnapshotAvailable: isProcessSnapshotAvailable,
     sessions,
@@ -585,7 +605,7 @@ export function formatSessionAuditReport(report) {
   const summary = report.summary;
   const lines = [
     "Orkest Session Cleanup Review (read-only)",
-    `  Sockets scanned: ${report.socketCount} · Sessions: ${report.sessionCount}`,
+    `  Sockets scanned: ${report.socketCount} · Sessions: ${report.sessionCount}${report.staleSocketCount > 0 ? ` · Socket files left by exited servers: ${report.staleSocketCount}` : ""}`,
     `  Attached: ${summary.byClassification.attached} · Detached <1h: ${summary.byClassification.detached} · Quiet 1–24h: ${summary.byClassification.dormant_1h} · Review ≥24h: ${summary.byClassification.review_24h} · Unknown: ${summary.byClassification.unknown}`,
     report.processSnapshotAvailable
       ? `  Agent roots: ${summary.agentRootCount} · Process tree RSS: ≈ ${formatApproxBytes(summary.treeRssBytes)}`
