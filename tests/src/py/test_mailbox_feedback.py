@@ -289,6 +289,49 @@ class MailboxFeedbackTests(unittest.TestCase):
         self.assertNotIn("confidential task body", json.dumps(report))
         self.assertNotIn("private-unavailable-peer", json.dumps(report))
 
+    def test_a_refused_call_records_which_check_refused_it_and_no_values(self):
+        server = SERVER.Server(base=self.base, environ={})
+        server.handle(
+            {
+                "jsonrpc": "2.0",
+                "id": "init",
+                "method": "initialize",
+                "params": {"clientInfo": {"name": "codex-mcp-client"}, "protocolVersion": "2025-11-25"},
+            }
+        )
+        session = self.peer["session"]
+        calls = (
+            ("send", {"to": "private-peer"}),
+            ("send", {"to": "private-peer", "text": "secret body", "whisper": "secret value"}),
+            ("send", {"to": "private-peer", "text": 7}),
+            ("board", {"view": "status", "item": "private-item"}),
+            ("ack", {"ids": ["not a message id"]}),
+        )
+        for name, arguments in calls:
+            reply = server.handle(
+                {"jsonrpc": "2.0", "id": name, **test_mailbox.McpServerTests.call(name, arguments, session=session)}
+            )
+            self.assertTrue(reply["result"]["isError"], name)
+
+        sites = FEEDBACK.summary(self.base)["refusalSites"]
+        self.assertEqual(
+            sites["send"], {"arguments.missing:text": 1, "arguments.unknown:whisper": 1, "arguments.value:text": 1}
+        )
+        self.assertEqual(sites["board"], {"arguments.rule": 1})
+        self.assertEqual(sites["ack"], {"arguments.value:ids": 1})
+        recorded = json.dumps(self.reports())
+        for private in ("private-peer", "secret body", "secret value", "private-item", "not a message id"):
+            self.assertNotIn(private, recorded)
+
+    def test_a_refusal_raised_while_running_records_the_function_that_raised_it(self):
+        try:
+            MAILBOX.send(self.base, sender=self.peer, to="private-unavailable-peer", text="confidential", wake=False)
+        except MAILBOX.MailboxError as error:
+            MAILBOX.record_failure(self.base, self.peer, "send", "project", error)
+        report = self.reports()[0]
+        self.assertRegex(report["site"], r"^[a-z_]+\.[A-Za-z_]+$")
+        self.assertNotIn("private-unavailable-peer", json.dumps(report))
+
     def test_cli_failure_also_records_sanitized_diagnostics(self):
         response = test_mailbox.mailbox_cli(
             self.base,

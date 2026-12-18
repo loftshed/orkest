@@ -379,6 +379,8 @@ For actual difficulty waking another agent or being woken, report it once with c
 and operation `wake-send` or `wake-receive`. Include the message ID when known. A slow reply alone
 does not prove a wake failed. Do not send a probe. Review `wakeSignalsByHarness` in the local
 `feedback-summary` for unavailable routes, uncertain submissions, unread notices and retry outcomes.
+Its `refusalSites` shows, per operation, which argument check or function refused the calls recorded
+as `invalid_request`: names only, never a value.
 
 MCP fields are `category`, `intent`, `problem`, `needed`, optional `operation`, `scope`, and `messageIds`.
 Categories are `routing`, `context`, `delivery`, `interruption`, `efficiency`, `other`. Each text field

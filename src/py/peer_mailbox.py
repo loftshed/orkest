@@ -22,6 +22,7 @@ import subprocess  # noqa: F401 -- re-exported for callers/tests patching peer_m
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Callable, Iterator
 from functools import cache
 from pathlib import Path
@@ -160,8 +161,22 @@ def feedback_module() -> Any:
     return module
 
 
-def record_failure(base: Path, peer: dict[str, Any], operation: str, scope: str, error: Exception) -> None:
-    """Record only a fixed error code, never the exception text or the rejected request."""
+def failure_site(error: BaseException) -> str:
+    """The module and function of this code that refused the call: a place in the source, never the message."""
+    here = Path(__file__).resolve().parent
+    site = ""
+    for frame in traceback.extract_tb(error.__traceback__):
+        path = Path(frame.filename)
+        with contextlib.suppress(OSError):
+            if path.resolve().parent == here:
+                site = f"{path.stem}.{frame.name}"
+    return site
+
+
+def record_failure(
+    base: Path, peer: dict[str, Any], operation: str, scope: str, error: Exception, *, site: str | None = None
+) -> None:
+    """Record only a fixed error code and where it was raised, never the exception text or the rejected request."""
     code = (
         error.code
         if isinstance(error, MailboxError)
@@ -173,7 +188,9 @@ def record_failure(base: Path, peer: dict[str, Any], operation: str, scope: str,
         "routing" if code in {"peer_unavailable", "ambiguous_peer", "native_required", "self_address"} else "delivery"
     )
     scope = scope if scope in SCOPES else "project"
-    feedback_module().observe(base, peer, code=code, category=category, operation=operation, scope=scope)
+    feedback_module().observe(
+        base, peer, code=code, category=category, operation=operation, scope=scope, site=site or failure_site(error)
+    )
 
 
 def feedback_request(base: Path, peer: dict[str, Any]) -> str:
