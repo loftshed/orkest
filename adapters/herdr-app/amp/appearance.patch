@@ -4434,10 +4434,10 @@ index 782baa7..20e473c 100644
    }
  }
 diff --git a/amp-pane/main.js b/amp-pane/main.js
-index ef935c8..5fec11b 100644
+index ef935c8..1ec6230 100644
 --- a/amp-pane/main.js
 +++ b/amp-pane/main.js
-@@ -1,12 +1,495 @@
+@@ -1,12 +1,506 @@
 -// Low-key graphical GPUI Agent Bar (`orkest-pane`) for Herdr Desktop (`layouts/orkest.json`).
 -// Two rows keep the current task visible as pane width changes.
 +// Winamp-inspired GPUI Agent Bar (`amp-pane`) for Herdr Desktop (`layouts/orkest-amp.json`).
@@ -4748,9 +4748,20 @@ index ef935c8..5fec11b 100644
 +    );
 +}
 +
-+function getVisMode() {
-+  const mode = shared("amp.visMode");
-+  return typeof mode === "string" && VIS_MODES.includes(mode) ? mode : "spectrum";
++function getVisMode(paneId) {
++  const map = shared("amp.visModes");
++  const mode =
++    paneId && map && typeof map === "object" && Object.hasOwn(map, paneId) ? map[paneId] : null;
++  if (typeof mode === "string" && VIS_MODES.includes(mode)) return mode;
++  return "spectrum";
++}
++
++function setPaneVisMode(paneId, mode) {
++  if (!paneId) return;
++  const raw = shared("amp.visModes");
++  const next = raw && typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {};
++  next[paneId] = mode;
++  setShared("amp.visModes", next);
 +}
 +
 +// Dot-matrix VFD transport indicator matching the 7-dot height of the radio clock.
@@ -4938,7 +4949,7 @@ index ef935c8..5fec11b 100644
  export function taskLinks(task, goal) {
    const links = [];
    for (const match of [task, goal]
-@@ -23,17 +506,15 @@ export function taskLinks(task, goal) {
+@@ -23,17 +517,15 @@ export function taskLinks(task, goal) {
    return links;
  }
  
@@ -4958,7 +4969,7 @@ index ef935c8..5fec11b 100644
  export function terminalUsage(
    telemetry,
    address,
-@@ -87,8 +568,6 @@ export function terminalUsage(
+@@ -87,8 +579,6 @@ export function terminalUsage(
    return paneUsage(telemetry.fuelStrip, harness, model, now);
  }
  
@@ -4967,7 +4978,7 @@ index ef935c8..5fec11b 100644
  export function paneUsage(rows, harness, model, now = Date.now()) {
    if (!Array.isArray(rows)) return null;
    const key = harness.toLowerCase();
-@@ -138,6 +617,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
+@@ -138,6 +628,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
    };
  }
  
@@ -4996,7 +5007,7 @@ index ef935c8..5fec11b 100644
  const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
  
  const EFFORT_LEVELS = Object.freeze({
-@@ -293,7 +794,7 @@ function channels(background) {
+@@ -293,7 +805,7 @@ function channels(background) {
  function programInk(baseTheme, background) {
    const rgb = channels(background);
    const ink = contrastInk(rgb);
@@ -5005,7 +5016,7 @@ index ef935c8..5fec11b 100644
      "#" +
      rgb
        .map((channel) =>
-@@ -302,13 +803,13 @@ function programInk(baseTheme, background) {
+@@ -302,13 +814,13 @@ function programInk(baseTheme, background) {
            .padStart(2, "0"),
        )
        .join("");
@@ -5022,7 +5033,7 @@ index ef935c8..5fec11b 100644
      accent: foreground,
      working: foreground,
      blocked: foreground,
-@@ -316,24 +817,818 @@ function programInk(baseTheme, background) {
+@@ -316,24 +828,810 @@ function programInk(baseTheme, background) {
    };
  }
  
@@ -5511,22 +5522,11 @@ index ef935c8..5fec11b 100644
 +    });
 +  }
 +
-+  cycleVisualizer(cx, dedupe = false) {
-+    const now = Date.now();
-+    if (dedupe) {
-+      const last = Number(shared("amp.visAt")) || 0;
-+      if (now - last < 200) {
-+        this.flashVfdLabel(VIS_LABELS[getVisMode()] ?? "", cx);
-+        this.triggerVisDissolve(cx);
-+        if (getVisMode() !== "off") this.triggerVisBurst(cx, 1650);
-+        else cx.notify();
-+        return;
-+      }
-+    }
-+    setShared("amp.visAt", now);
-+    const cur = getVisMode();
++  cycleVisualizer(cx, paneId = props()?.pane) {
++    if (!paneId) return;
++    const cur = getVisMode(paneId);
 +    const next = VIS_MODES[(VIS_MODES.indexOf(cur) + 1) % VIS_MODES.length];
-+    setShared("amp.visMode", next);
++    setPaneVisMode(paneId, next);
 +    this.flashVfdLabel(VIS_LABELS[next] ?? next.toUpperCase(), cx);
 +    this.triggerVisDissolve(cx);
 +    if (next !== "off") {
@@ -5568,7 +5568,10 @@ index ef935c8..5fec11b 100644
 +          toggleWindowShade(asyncCx, true);
 +          asyncCx.notify();
 +        } else if (command === "vis") {
-+          this.cycleVisualizer(asyncCx, true);
++          const myPane = props()?.pane;
++          if (myPane && focused()?.pane === myPane) {
++            this.cycleVisualizer(asyncCx, myPane);
++          }
 +        } else if (command === "phosphor") {
 +          this.cyclePhosphor(asyncCx, true);
 +        }
@@ -5767,7 +5770,7 @@ index ef935c8..5fec11b 100644
 +    const quantMs = isActiveClock ? elapsedMs : Math.floor(elapsedMs / 60_000) * 60_000;
 +    this.clockText = formatClock(quantMs);
 +
-+    const visMode = getVisMode();
++    const visMode = getVisMode(paneId);
 +    // Hover-only Winamp songticker on overflowing status (calm & static at rest, respects reduce_motion)
 +    const shouldTick =
 +      Boolean(this.isTickerHovered) &&
@@ -5844,7 +5847,7 @@ index ef935c8..5fec11b 100644
        .text_color(t.dim)
        .tooltip(label)
        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-@@ -342,103 +1637,162 @@ export default class OrkestPane extends View {
+@@ -342,103 +1640,162 @@ export default class OrkestPane extends View {
          cx.stop_propagation();
          run(command, args);
        })
@@ -6060,7 +6063,7 @@ index ef935c8..5fec11b 100644
      );
    }
  
-@@ -447,7 +1801,7 @@ export default class OrkestPane extends View {
+@@ -447,7 +1804,7 @@ export default class OrkestPane extends View {
        h_flex()
          .flex_none()
          .items_center()
@@ -6069,7 +6072,7 @@ index ef935c8..5fec11b 100644
          .child(
            this.renderActionButton(t, `ph-r-${paneId}`, "split-right", "Split right", "pane.split", {
              direction: "right",
-@@ -478,7 +1832,7 @@ export default class OrkestPane extends View {
+@@ -478,7 +1835,7 @@ export default class OrkestPane extends View {
      );
    }
  
@@ -6078,7 +6081,7 @@ index ef935c8..5fec11b 100644
      const fallbackTitle =
        paneInfo.title && paneInfo.title !== paneInfo.terminal && !/^t\d+$/u.test(paneInfo.title)
          ? paneInfo.title
-@@ -494,14 +1848,35 @@ export default class OrkestPane extends View {
+@@ -494,14 +1851,35 @@ export default class OrkestPane extends View {
        ? `${formatFolder(paneInfo.cwd)} · ${paneInfo.branch}`
        : formatFolder(paneInfo.cwd);
  
@@ -6117,7 +6120,7 @@ index ef935c8..5fec11b 100644
        .on_hover((isHovered, cx) => {
          this.isHovered = isHovered;
          cx.notify();
-@@ -529,7 +1904,286 @@ export default class OrkestPane extends View {
+@@ -529,7 +1907,286 @@ export default class OrkestPane extends View {
        .when(this.isHovered, (el) => this.appendHoverControls(el, paneId, paneInfo, t));
    }
  
@@ -6405,7 +6408,7 @@ index ef935c8..5fec11b 100644
      const paneId = props()?.pane;
      const allPanes = panes();
      const source = allPanes.find((item) => item.pane === paneId);
-@@ -541,6 +2195,7 @@ export default class OrkestPane extends View {
+@@ -541,6 +2198,7 @@ export default class OrkestPane extends View {
      const base = theme();
      const background = paneInfo.program_background;
      const t = base;
@@ -6413,7 +6416,7 @@ index ef935c8..5fec11b 100644
  
      const labels = liveTerm?.labels && typeof liveTerm.labels === "object" ? liveTerm.labels : {};
  
-@@ -556,6 +2211,7 @@ export default class OrkestPane extends View {
+@@ -556,6 +2214,7 @@ export default class OrkestPane extends View {
          paneInfo,
          allPanes,
          background ? programInk(base, background) : base,
@@ -6421,7 +6424,7 @@ index ef935c8..5fec11b 100644
          background,
        );
      }
-@@ -611,14 +2267,13 @@ export default class OrkestPane extends View {
+@@ -611,14 +2270,13 @@ export default class OrkestPane extends View {
      const task = rawTask || cleanPaneTitle || goal || repo;
      const width = this.barWidth / (Number(settings().zoom) || 1);
      const available =
@@ -6439,7 +6442,7 @@ index ef935c8..5fec11b 100644
      const details = [
        fullAgentName,
        state,
-@@ -631,6 +2286,7 @@ export default class OrkestPane extends View {
+@@ -631,6 +2289,7 @@ export default class OrkestPane extends View {
      ]
        .filter(Boolean)
        .join("\n");
@@ -6447,7 +6450,7 @@ index ef935c8..5fec11b 100644
      const harness = field("harness") || paneInfo.program?.key || sharedAgent?.harness || "";
      const reading = terminalUsage(
        telemetry,
-@@ -640,142 +2296,431 @@ export default class OrkestPane extends View {
+@@ -640,142 +2299,431 @@ export default class OrkestPane extends View {
        model,
        planner && executor,
      );
@@ -6487,7 +6490,7 @@ index ef935c8..5fec11b 100644
 +        ? liveAgent.since
 +        : this.fallbackSince;
 +    const clockDisplay = formatClock(Math.max(0, Date.now() - since));
-+    const visMode = getVisMode();
++    const visMode = getVisMode(paneId);
 +    const showClock = width >= 250;
 +    const shaded = isShadedLayout() || this.barHeight <= SHADE_HEIGHT + 8;
 +    const captionText = taskCaption(task, links);
@@ -6607,7 +6610,7 @@ index ef935c8..5fec11b 100644
 +                    this.tick,
 +                    p,
 +                    t,
-+                    (c) => this.cycleVisualizer(c),
++                    (c) => this.cycleVisualizer(c, paneId),
 +                    this.visMorphFrame,
 +                    this.visMorphSeed,
 +                  ),
@@ -6988,7 +6991,7 @@ index ef935c8..5fec11b 100644
                  ),
              ),
            )
-@@ -786,98 +2731,210 @@ export default class OrkestPane extends View {
+@@ -786,98 +2734,210 @@ export default class OrkestPane extends View {
              el.child(
                h_flex()
                  .flex_none()
@@ -7101,7 +7104,7 @@ index ef935c8..5fec11b 100644
 +                  this.tick,
 +                  p,
 +                  t,
-+                  (c) => this.cycleVisualizer(c),
++                  (c) => this.cycleVisualizer(c, paneId),
 +                  this.visMorphFrame,
 +                  this.visMorphSeed,
 +                ),
