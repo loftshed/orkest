@@ -4434,10 +4434,10 @@ index 782baa7..20e473c 100644
    }
  }
 diff --git a/amp-pane/main.js b/amp-pane/main.js
-index ef935c8..1ec6230 100644
+index ef935c8..63d1611 100644
 --- a/amp-pane/main.js
 +++ b/amp-pane/main.js
-@@ -1,12 +1,506 @@
+@@ -1,12 +1,515 @@
 -// Low-key graphical GPUI Agent Bar (`orkest-pane`) for Herdr Desktop (`layouts/orkest.json`).
 -// Two rows keep the current task visible as pane width changes.
 +// Winamp-inspired GPUI Agent Bar (`amp-pane`) for Herdr Desktop (`layouts/orkest-amp.json`).
@@ -4724,30 +4724,6 @@ index ef935c8..1ec6230 100644
 +    );
 +}
 +
-+function dotText(
-+  text,
-+  litColor,
-+  ghostColor,
-+  litOpacity,
-+  { dotSize = 1.15, rowGap = 0.65, colGap = 0.45, charGap = 1.8, ghostOpacity = 0.16 } = {},
-+) {
-+  const chars = Array.from(String(text || "").toUpperCase());
-+  return h_flex()
-+    .flex_none()
-+    .items_center()
-+    .gap(charGap)
-+    .children(
-+      chars.map((ch, idx) =>
-+        dotGlyph(ch, litColor, ghostColor, litOpacity, idx, null, {
-+          dotSize,
-+          rowGap,
-+          colGap,
-+          ghostOpacity,
-+        }),
-+      ),
-+    );
-+}
-+
 +function getVisMode(paneId) {
 +  const map = shared("amp.visModes");
 +  const mode =
@@ -4769,7 +4745,7 @@ index ef935c8..1ec6230 100644
 +function lcdTransport(paneId, status, focused, p, t) {
 +  if (status === "working") {
 +    return h_flex()
-+      .w(8)
++      .w(6)
 +      .h(14)
 +      .flex_none()
 +      .items_center()
@@ -4780,7 +4756,7 @@ index ef935c8..1ec6230 100644
 +  if (status === "blocked") {
 +    return h_flex()
 +      .id(`amp-tr-blk-${paneId}`)
-+      .w(8)
++      .w(6)
 +      .h(14)
 +      .flex_none()
 +      .items_center()
@@ -4791,7 +4767,7 @@ index ef935c8..1ec6230 100644
 +  }
 +  if (status === "done") {
 +    return h_flex()
-+      .w(8)
++      .w(6)
 +      .h(14)
 +      .flex_none()
 +      .items_center()
@@ -4801,7 +4777,7 @@ index ef935c8..1ec6230 100644
 +  }
 +  // Idle / Paused: classic warm orange/amber dot-matrix pause glyph
 +  return h_flex()
-+    .w(8)
++    .w(6)
 +    .h(14)
 +    .flex_none()
 +    .items_center()
@@ -4872,13 +4848,46 @@ index ef935c8..1ec6230 100644
 +
 +  return h_flex()
 +    .flex_none()
-+    .w(40)
++    .w(36)
 +    .h(14)
 +    .items_center()
 +    .justify_center()
-+    .gap(2)
++    .gap(1.5)
 +    .tooltip(`Elapsed: ${text}`)
 +    .children(chars.map((ch, idx) => dotGlyph(ch, litColor, p.lcdOff, litOpacity, idx, morph)));
++}
++
++// Recessed smoked-obsidian VFD glass cutout machined into the anodized faceplate.
++// Paints glass background + edge sheens FIRST so children added by `build(bay)` sit cleanly on top.
++function vfdCutout(focused, p, build, { flex = false, h = 25, warn = false } = {}) {
++  let frame = div()
++    .h(h)
++    .rounded(2)
++    .border_r_1()
++    .border_b_1()
++    .border_color(warn ? p.lcdWarningBorder : focused ? p.lcdInsetLight : p.switchBorder);
++  if (flex) frame = frame.flex_1().min_w(0);
++  else frame = frame.flex_none();
++  const bay = h_flex()
++    .relative()
++    .size_full()
++    .overflow_hidden()
++    .rounded(2)
++    .border_t_1()
++    .border_l_1()
++    .border_color(warn ? p.lcdWarningBorder : p.lcdInsetDark)
++    .bg(p.lcdBg)
++    .child(
++      globalThis.window
++        .paint_path(FULL_RECT, Background.linear_gradient(180, p.vfdGlassTop, p.vfdGlassBot))
++        .absolute()
++        .top(0)
++        .left(0)
++        .size_full(),
++    )
++    .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.vfdGlassSheen))
++    .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(p.vfdGlassWarmGlow));
++  return frame.child(build(bay));
 +}
 +
 +function setLayoutPaneHeight(height) {
@@ -4949,7 +4958,7 @@ index ef935c8..1ec6230 100644
  export function taskLinks(task, goal) {
    const links = [];
    for (const match of [task, goal]
-@@ -23,17 +517,15 @@ export function taskLinks(task, goal) {
+@@ -23,17 +526,15 @@ export function taskLinks(task, goal) {
    return links;
  }
  
@@ -4969,7 +4978,7 @@ index ef935c8..1ec6230 100644
  export function terminalUsage(
    telemetry,
    address,
-@@ -87,8 +579,6 @@ export function terminalUsage(
+@@ -87,8 +588,6 @@ export function terminalUsage(
    return paneUsage(telemetry.fuelStrip, harness, model, now);
  }
  
@@ -4978,7 +4987,7 @@ index ef935c8..1ec6230 100644
  export function paneUsage(rows, harness, model, now = Date.now()) {
    if (!Array.isArray(rows)) return null;
    const key = harness.toLowerCase();
-@@ -138,6 +628,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
+@@ -138,6 +637,28 @@ export function paneUsage(rows, harness, model, now = Date.now()) {
    };
  }
  
@@ -5007,7 +5016,7 @@ index ef935c8..1ec6230 100644
  const MARTIAN_COLOR_KEYS = Object.freeze(["ansi6", "ansi2", "ansi3", "ansi4", "ansi5", "ansi1"]);
  
  const EFFORT_LEVELS = Object.freeze({
-@@ -293,7 +805,7 @@ function channels(background) {
+@@ -293,7 +814,7 @@ function channels(background) {
  function programInk(baseTheme, background) {
    const rgb = channels(background);
    const ink = contrastInk(rgb);
@@ -5016,7 +5025,7 @@ index ef935c8..1ec6230 100644
      "#" +
      rgb
        .map((channel) =>
-@@ -302,13 +814,13 @@ function programInk(baseTheme, background) {
+@@ -302,13 +823,13 @@ function programInk(baseTheme, background) {
            .padStart(2, "0"),
        )
        .join("");
@@ -5033,7 +5042,7 @@ index ef935c8..1ec6230 100644
      accent: foreground,
      working: foreground,
      blocked: foreground,
-@@ -316,24 +828,810 @@ function programInk(baseTheme, background) {
+@@ -316,24 +837,810 @@ function programInk(baseTheme, background) {
    };
  }
  
@@ -5847,7 +5856,7 @@ index ef935c8..1ec6230 100644
        .text_color(t.dim)
        .tooltip(label)
        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-@@ -342,103 +1640,162 @@ export default class OrkestPane extends View {
+@@ -342,103 +1649,153 @@ export default class OrkestPane extends View {
          cx.stop_propagation();
          run(command, args);
        })
@@ -5858,7 +5867,7 @@ index ef935c8..1ec6230 100644
 -  usageButton(paneId, reading, t) {
 -    const label = reading?.label || "Usage";
 -    return Button.new("ph-usage-" + paneId)
-+  usageButton(paneId, reading, focused, monoFont, p, t) {
++  usageButton(paneId, reading, focused, monoFont, p, t, { standalone = true } = {}) {
 +    const label = reading?.label || "Unavailable";
 +    const chips = parseUsageChips(reading);
 +    const openUsage = (_e, cx) => {
@@ -5868,7 +5877,7 @@ index ef935c8..1ec6230 100644
 +      run("amp-orkest.usage");
 +    };
 +
-+    const btn = Button.new("ph-usage-" + paneId)
++    const inner = Button.new("ph-usage-" + paneId)
        .tab_stop(true)
        .flex_none()
        .flex()
@@ -5878,14 +5887,10 @@ index ef935c8..1ec6230 100644
 -      .px(6)
 -      .rounded(5)
 -      .bg(t.background)
-+      .h(18)
-+      .pl(8)
-+      .pr(4)
-+      .gap(6)
-+      .rounded(1.5)
-+      .border_l_1()
-+      .border_color(reading?.warning ? p.lcdWarningBorder : p.lcdDivider)
-+      .when(Boolean(reading?.warning), (el) => el.bg(`${t.blocked}16`))
++      .when(standalone, (el) => el.size_full().px(8))
++      .when(!standalone, (el) => el.h(18).pl(7).pr(3).border_l_1().border_color(p.lcdDivider))
++      .gap(7)
++      .when(Boolean(reading?.warning), (el) => el.bg(`${t.blocked}18`))
        .cursor_pointer()
 -      .text_size(PRIMARY)
 -      .font_medium()
@@ -5905,66 +5910,61 @@ index ef935c8..1ec6230 100644
 -      .child(div().max_w(252).truncate().child(label));
 +      .on_click(openUsage);
 +
-+    if (chips) {
-+      return btn.children(
-+        chips.map((chip, idx) => {
-+          // Dot-matrix VFD quota readout matching the timer & transport display language.
-+          const valColor = chip.warn
-+            ? t.blocked
-+            : chip.mid
-+              ? p.lcdPeak
-+              : focused
-+                ? p.lcdPhosphor
-+                : p.lcdPhosphorDim;
-+          const unitColor = focused ? p.lcdUnitFocus : p.lcdUnitDim;
-+          const valEl = h_flex()
-+            .flex_none()
-+            .min_w(24)
-+            .justify_end()
-+            .items_center()
-+            .child(
-+              dotText(chip.val, valColor, p.lcdOff, focused ? 0.96 : 0.8, {
-+                dotSize: 1.05,
-+                rowGap: 0.55,
-+                colGap: 0.38,
-+                charGap: 1.5,
-+                ghostOpacity: 0.14,
-+              }),
-+            );
-+          const unitEl = chip.unit
-+            ? h_flex()
-+                .flex_none()
-+                .items_center()
-+                .child(
-+                  dotText(chip.unit.replace(/\s+/gu, " "), unitColor, p.lcdOff, focused ? 0.82 : 0.62, {
-+                    dotSize: 0.85,
-+                    rowGap: 0.45,
-+                    colGap: 0.3,
-+                    charGap: 1.25,
-+                    ghostOpacity: 0.1,
-+                  }),
-+                )
-+            : null;
-+          return h_flex()
-+            .flex_none()
-+            .items_center()
-+            .gap(4.5)
-+            .when(idx > 0, (el) => el.pl(6).border_l_1().border_color(p.lcdDivider))
-+            .child(valEl)
-+            .when(Boolean(unitEl), (el) => el.child(unitEl));
-+        }),
-+      );
-+    }
++    const populated = chips
++      ? inner.children(
++          chips.map((chip, idx) => {
++            // High-clarity tabular VFD numbers so remaining quota is unmistakable at a glance.
++            const valColor = chip.warn
++              ? t.blocked
++              : chip.mid
++                ? p.lcdPeak
++                : focused
++                  ? p.lcdInkFocus
++                  : p.lcdUnitFocus;
++            const unitColor = focused ? p.lcdUnitFocus : p.lcdUnitIdle;
++            let valEl = div()
++              .flex_none()
++              .text_size(11)
++              .font_bold()
++              .text_color(valColor)
++              .child(chip.val);
++            let unitEl = chip.unit
++              ? div()
++                  .flex_none()
++                  .text_size(9.5)
++                  .font_medium()
++                  .text_color(unitColor)
++                  .child(chip.unit.toUpperCase())
++              : null;
++            if (monoFont) {
++              valEl = valEl.font_family(monoFont);
++              if (unitEl) unitEl = unitEl.font_family(monoFont);
++            }
++            return h_flex()
++              .flex_none()
++              .items_center()
++              .gap(4)
++              .when(idx > 0, (el) => el.pl(7).border_l_1().border_color(p.lcdDivider))
++              .child(valEl)
++              .when(Boolean(unitEl), (el) => el.child(unitEl));
++          }),
++        )
++      : (() => {
++          let fallbackEl = div()
++            .max_w(148)
++            .truncate()
++            .text_size(9.5)
++            .font_semibold()
++            .text_color(reading?.warning ? t.blocked : p.lcdUnitIdle)
++            .child(label.toUpperCase());
++          if (monoFont) fallbackEl = fallbackEl.font_family(monoFont);
++          return inner.child(fallbackEl);
++        })();
 +
-+    let fallbackEl = div()
-+      .max_w(150)
-+      .truncate()
-+      .text_size(9.5)
-+      .font_medium()
-+      .text_color(reading?.warning ? t.blocked : p.lcdUnitIdle)
-+      .child(label.toUpperCase());
-+    if (monoFont) fallbackEl = fallbackEl.font_family(monoFont);
-+    return btn.child(fallbackEl);
++    if (!standalone) return populated;
++    return vfdCutout(focused, p, (bay) => bay.items_center().child(populated), {
++      warn: Boolean(reading?.warning),
++    });
    }
  
 -  renderEffortBadge(level, label, background, t) {
@@ -6450,7 +6450,7 @@ index ef935c8..1ec6230 100644
      const harness = field("harness") || paneInfo.program?.key || sharedAgent?.harness || "";
      const reading = terminalUsage(
        telemetry,
-@@ -640,142 +2299,431 @@ export default class OrkestPane extends View {
+@@ -640,142 +2299,435 @@ export default class OrkestPane extends View {
        model,
        planner && executor,
      );
@@ -6679,7 +6679,11 @@ index ef935c8..1ec6230 100644
 +                    ),
 +                )
 +                .when(isShowUsage, (line) =>
-+                  line.child(this.usageButton(paneId, reading, paneInfo.focused, monoFont, p, t)),
++                  line.child(
++                    this.usageButton(paneId, reading, paneInfo.focused, monoFont, p, t, {
++                      standalone: false,
++                    }),
++                  ),
 +                )
 +                .child(
 +                  ledDot(
@@ -6991,7 +6995,7 @@ index ef935c8..1ec6230 100644
                  ),
              ),
            )
-@@ -786,98 +2734,210 @@ export default class OrkestPane extends View {
+@@ -786,98 +2738,196 @@ export default class OrkestPane extends View {
              el.child(
                h_flex()
                  .flex_none()
@@ -7041,12 +7045,12 @@ index ef935c8..1ec6230 100644
 +          .when(this.isHovered, (el) => this.appendHoverControls(el, paneId, paneInfo, t))
 +          .child(this.renderShadeButton(paneId, false, t, p, false)),
        )
-+      // Row 2: Flush recessed black Winamp LCD well
++      // Row 2: Three physically distinct recessed VFD instrument bays machined into the faceplate
        .child(
--        h_flex()
-+        div()
+         h_flex()
            .w_full()
--          .items_center()
++          .h(25)
+           .items_center()
 -          .gap(8)
 -          .tooltip(details)
 -          .when(Boolean(showStage), (el) =>
@@ -7063,141 +7067,20 @@ index ef935c8..1ec6230 100644
 -          )
 -          .when(Boolean(showGoal), (el) =>
 -            el
-+          .h(25)
-+          .rounded(2)
-+          .border_r_1()
-+          .border_b_1()
-+          .border_color(paneInfo.focused ? p.lcdInsetLight : p.switchBorder)
-+          .child(
-+            h_flex()
-+              .relative()
-+              .size_full()
-+              .overflow_hidden()
-+              .rounded(2)
-+              .border_t_1()
-+              .border_l_1()
-+              .border_color(p.lcdInsetDark)
-+              .bg(p.lcdBg)
-+              .px(8)
-+              .items_center()
-+              .gap(8)
-               .child(
+-              .child(
 -                div()
-+                globalThis.window
-+                  .paint_path(FULL_RECT, Background.linear_gradient(180, p.vfdGlassTop, p.vfdGlassBot))
-+                  .absolute()
-+                  .top(0)
-+                  .left(0)
-+                  .size_full(),
-+              )
-+              .child(div().absolute().top(0).left(0).right(0).h(1).bg(p.vfdGlassSheen))
-+              .child(div().absolute().bottom(0).left(0).right(0).h(1).bg(p.vfdGlassWarmGlow))
-+              .child(
-+                lcdVisualizer(
-+                  paneId,
-+                  visMode,
-+                  st,
-+                  paneInfo.focused,
-+                  this.levels,
-+                  this.peaks,
-+                  this.history,
-+                  this.tick,
-+                  p,
-+                  t,
-+                  (c) => this.cycleVisualizer(c, paneId),
-+                  this.visMorphFrame,
-+                  this.visMorphSeed,
-+                ),
-+              )
-+              .child(lcdTransport(paneId, st, paneInfo.focused, p, t))
-+              .when(showClock, (el) =>
-+                el.child(
-+                  lcdClock(
-+                    clockDisplay,
-+                    st,
-+                    paneInfo.focused,
-+                    p,
-+                    t,
-+                    this.flashLabel,
-+                    this.flashFrame,
-+                    this.flashSeed,
-+                  ),
-+                ),
-+              )
-+              .child(div().w(1).h(12).flex_none().bg(p.lcdDivider))
-+              .when(Boolean(showStage), (el) =>
-+                el.child(
-+                  etched(
-+                    div()
-+                      .flex_none()
-+                      .text_size(10)
-+                      .font_semibold()
-+                      .text_color(p.lcdPeak)
-+                      .max_w(width * 0.2)
-+                      .truncate()
-+                      .child(stage.toUpperCase()),
-+                  ),
-+                ),
-+              )
-+              .when(Boolean(showGoal), (el) =>
-+                el
-+                  .child(
-+                    etched(
-+                      div()
-+                        .min_w(0)
-+                        .max_w(width * 0.24)
-+                        .truncate()
-+                        .text_size(11)
-+                        .text_color(p.lcdUnitFocus)
-+                        .child(goal),
-+                    ),
-+                  )
-+                  .child(etched(div().text_size(11).text_color(p.lcdUnitIdle).child("›"))),
-+              )
-+              .child(
-+                h_flex()
-+                  .id(`amp-ticker-${paneId}`)
-                   .min_w(0)
+-                  .min_w(0)
 -                  .max_w(width * 0.25)
 -                  .truncate()
 -                  .text_size(PRIMARY)
 -                  .text_color(t.muted)
 -                  .child(goal),
-+                  .flex_1()
-+                  .h(18)
-+                  .px(3)
-+                  .items_center()
-+                  .rounded(1.5)
-+                  .overflow_hidden()
-+                  .cursor_pointer()
-+                  .tooltip("Click for full VFD status readout")
-+                  .hover((s) => s.bg(p.lcdSlotHover))
-+                  .on_mouse_down("left", (_e, clickCx) => clickCx.stop_propagation())
-+                  .on_click(openStatusCard)
-+                  .on_hover((isHov, hovCx) => {
-+                    this.isTickerHovered = isHov;
-+                    if (!isHov) {
-+                      this.tickerOffset = 0;
-+                      this.tickerPhase = 0;
-+                    }
-+                    hovCx.notify();
-+                  })
-+                  .child(
-+                    etched(
-+                      div()
-+                        .min_w(0)
-+                        .flex_1()
-+                        .truncate()
-+                        .text_size(11)
-+                        .font_medium()
-+                        .text_color(this.isTickerHovered ? p.lcdPhosphor : lcdInk)
-+                        .child(displayTaskText),
-+                    ),
-+                  ),
-               )
+-              )
 -              .child(div().text_size(PRIMARY).text_color(t.dim).child("›")),
 -          )
--          .child(
++          .gap(5)
++          // Bay 1: Transport & Telemetry VFD (visualizer + dot-matrix play/pause + dot-matrix timer)
+           .child(
 -            div()
 -              .min_w(0)
 -              .flex_1()
@@ -7213,7 +7096,10 @@ index ef935c8..1ec6230 100644
 -                .tab_stop(true)
 -                .flex_none()
 -                .flex()
--                .items_center()
++            vfdCutout(paneInfo.focused, p, (bay) =>
++              bay
++                .px(7)
+                 .items_center()
 -                .h(22)
 -                .max_w(125)
 -                .px(6)
@@ -7232,52 +7118,152 @@ index ef935c8..1ec6230 100644
 -                  cx.stop_propagation();
 -                  cx.open_url(url);
 -                })
--                .child(
++                .gap(6)
+                 .child(
 -                  div()
 -                    .truncate()
 -                    .child(label + " ↗"),
-+              .children(
-+                links.map(({ url, label }) =>
-+                  Button.new("task-link-" + paneId + "-" + url)
-+                    .tab_stop(true)
-+                    .flex_none()
-+                    .flex()
-+                    .items_center()
-+                    .h(18)
-+                    .max_w(125)
-+                    .px(5)
-+                    .rounded(2)
-+                    .bg(p.lcdSlotBg)
-+                    .border_1()
-+                    .border_color(p.lcdSlotBorder)
-+                    .text_size(10.5)
-+                    .font_semibold()
-+                    .text_color(p.lcdPhosphor)
-+                    .cursor_pointer()
-+                    .accessibility_label("Open " + label)
-+                    .tooltip(url)
-+                    .hover((style) => style.text_color(p.lcdPeak).border_color(p.lcdPeak))
-+                    .focus((style) => style.border_1().border_color(p.lcdPeak))
-+                    .on_mouse_down("left", (_ev, linkCx) => linkCx.stop_propagation())
-+                    .on_click((_ev, linkCx) => {
-+                      linkCx.stop_propagation();
-+                      linkCx.open_url(url);
-+                    })
-+                    .child(
++                  lcdVisualizer(
++                    paneId,
++                    visMode,
++                    st,
++                    paneInfo.focused,
++                    this.levels,
++                    this.peaks,
++                    this.history,
++                    this.tick,
++                    p,
++                    t,
++                    (c) => this.cycleVisualizer(c, paneId),
++                    this.visMorphFrame,
++                    this.visMorphSeed,
++                  ),
++                )
++                .child(lcdTransport(paneId, st, paneInfo.focused, p, t))
++                .when(showClock, (el) =>
++                  el.child(
++                    lcdClock(
++                      clockDisplay,
++                      st,
++                      paneInfo.focused,
++                      p,
++                      t,
++                      this.flashLabel,
++                      this.flashFrame,
++                      this.flashSeed,
++                    ),
++                  ),
+                 ),
+             ),
+           )
+-          .when(isShowUsage, (line) => line.child(this.usageButton(paneId, reading, t))),
++          // Bay 2: Dedicated Current Status LCD window (hover illuminates & ticks; click opens VFD Status Inspector)
++          .child(
++            vfdCutout(
++              paneInfo.focused,
++              p,
++              (bay) =>
++                bay
++                  .id(`amp-ticker-${paneId}`)
++                  .px(8)
++                  .items_center()
++                  .gap(6)
++                  .cursor_pointer()
++                  .tooltip("Click for full VFD status readout")
++                  .hover((s) => s.bg(p.lcdSlotHover))
++                  .on_mouse_down("left", (_e, clickCx) => clickCx.stop_propagation())
++                  .on_click(openStatusCard)
++                  .on_hover((isHov, hovCx) => {
++                    this.isTickerHovered = isHov;
++                    if (!isHov) {
++                      this.tickerOffset = 0;
++                      this.tickerPhase = 0;
++                    }
++                    hovCx.notify();
++                  })
++                  .when(Boolean(showStage), (el) =>
++                    el.child(
 +                      etched(
 +                        div()
++                          .flex_none()
++                          .text_size(10)
++                          .font_semibold()
++                          .text_color(p.lcdPeak)
++                          .max_w(width * 0.2)
 +                          .truncate()
-+                          .child(label + " ↗"),
++                          .child(stage.toUpperCase()),
 +                      ),
 +                    ),
-                 ),
--            ),
--          )
--          .when(isShowUsage, (line) => line.child(this.usageButton(paneId, reading, t))),
-+              )
-+              .when(isShowUsage, (line) =>
-+                line.child(this.usageButton(paneId, reading, paneInfo.focused, monoFont, p, t)),
-+              ),
++                  )
++                  .when(Boolean(showGoal), (el) =>
++                    el
++                      .child(
++                        etched(
++                          div()
++                            .min_w(0)
++                            .max_w(width * 0.24)
++                            .truncate()
++                            .text_size(11)
++                            .text_color(p.lcdUnitFocus)
++                            .child(goal),
++                        ),
++                      )
++                      .child(etched(div().text_size(11).text_color(p.lcdUnitIdle).child("›"))),
++                  )
++                  .child(
++                    etched(
++                      div()
++                        .min_w(0)
++                        .flex_1()
++                        .truncate()
++                        .text_size(11)
++                        .font_medium()
++                        .text_color(this.isTickerHovered ? p.lcdPhosphor : lcdInk)
++                        .child(displayTaskText),
++                    ),
++                  )
++                  .children(
++                    links.map(({ url, label }) =>
++                      Button.new("task-link-" + paneId + "-" + url)
++                        .tab_stop(true)
++                        .flex_none()
++                        .flex()
++                        .items_center()
++                        .h(18)
++                        .max_w(125)
++                        .px(5)
++                        .rounded(2)
++                        .bg(p.lcdSlotBg)
++                        .border_1()
++                        .border_color(p.lcdSlotBorder)
++                        .text_size(10.5)
++                        .font_semibold()
++                        .text_color(p.lcdPhosphor)
++                        .cursor_pointer()
++                        .accessibility_label("Open " + label)
++                        .tooltip(url)
++                        .hover((style) => style.text_color(p.lcdPeak).border_color(p.lcdPeak))
++                        .focus((style) => style.border_1().border_color(p.lcdPeak))
++                        .on_mouse_down("left", (_ev, linkCx) => linkCx.stop_propagation())
++                        .on_click((_ev, linkCx) => {
++                          linkCx.stop_propagation();
++                          linkCx.open_url(url);
++                        })
++                        .child(
++                          etched(
++                            div()
++                              .truncate()
++                              .child(label + " ↗"),
++                          ),
++                        ),
++                    ),
++                  ),
++              { flex: true },
++            ),
++          )
++          // Bay 3: Dedicated Quota Readout VFD window (high-clarity tabular % + reset)
++          .when(isShowUsage, (row) =>
++            row.child(this.usageButton(paneId, reading, paneInfo.focused, monoFont, p, t)),
 +          ),
        );
    }
