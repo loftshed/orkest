@@ -69,7 +69,7 @@ finish afterward. Three consultation calls total, including one challenge, and o
 allowed within the task allowance. Exhaustion returns work to the conductor, without automatically
 asking the user. The conductor can investigate or narrow the task within existing authority.
 
-Each executor run also stops at the runner's `--timeout`: 15 minutes unless `dispatch --timeout
+Each executor run also stops at the runner's `--timeout`: 15 minutes (30 for codex) unless `dispatch --timeout
 DURATION` (`25m`, `1h30m`) sets another. The run records it, the runner gets it (agy's
 `--print-timeout` follows it), and a correction inherits it unless the correction passes its own.
 A timeout longer than the task's remaining time is refused, never shortened, so give `init

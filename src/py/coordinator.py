@@ -1626,8 +1626,8 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument(
                 "--timeout",
                 help=(
-                    "Executor runner limit such as 25m (default: the runner's 15m); must fit the task's remaining "
-                    "time. A correction inherits the implementation's value unless given its own"
+                    "Executor runner limit such as 25m (default: the runner's 15m, 30m for codex); must fit the task's "
+                    "remaining time. A correction inherits the implementation's value unless given its own"
                 ),
             )
             sub.add_argument(
