@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.113.0
+
+- feat(herdr): refine AMP layout with bottom usage dock, centralized theme and smooth transitions (#312)
+
 ## 0.112.0
 
 - feat: harden mailbox wakes and rehearse SQLite migrations (#311)
