@@ -1046,6 +1046,83 @@ describe("ork chief", () => {
     });
   });
 
+  it("lists a native helper under the session that runs it", async () => {
+    const repo = makeRepo(tmp, "helper-repo");
+    const accountHome = path.join(tmp, "no-claude-home");
+    writePeer(root, { session: "helper-parent", name: "Parent", cwd: repo, accountHome });
+    writePeer(root, {
+      session: "subagent-abc123",
+      name: "Kid",
+      cwd: repo,
+      accountHome,
+      state: "busy",
+      focus: "native Explore",
+      isSubagent: true,
+      parentSession: "helper-parent",
+    });
+    writePeer(root, {
+      session: "subagent-orphan",
+      name: "Orphan",
+      cwd: repo,
+      isSubagent: true,
+      parentSession: "gone-parent",
+    });
+
+    const status = await chiefStatus({ root, env, quota: false, now: NOW });
+
+    const sessions = status.standalone.map((peer) => peer.session);
+    expect(sessions).toContain("subagent-orphan");
+    expect(sessions).not.toContain("subagent-abc123");
+    expect(status.standalone.find((peer) => peer.session === "helper-parent").helpers).toEqual([
+      expect.objectContaining({
+        session: "subagent-abc123",
+        name: "Kid",
+        kind: "Explore",
+        status: "working",
+      }),
+    ]);
+    expect(status.standalone.find((peer) => peer.session === "subagent-orphan")).not.toHaveProperty(
+      "helpers",
+    );
+  });
+
+  it("prints one helper of a session and rejects one it does not run", async () => {
+    const repo = makeRepo(tmp, "helper-cli-repo");
+    writePeer(root, { session: "cli-parent", name: "Parent", cwd: repo, harness: "gemini" });
+    writePeer(root, {
+      session: "cli-kid",
+      name: "Kid",
+      cwd: repo,
+      harness: "gemini",
+      accountHome: path.join(tmp, "no-gemini-home"),
+      focus: "native research",
+      isSubagent: true,
+      parentSession: "cli-parent",
+    });
+    let output = "";
+    const stdout = { write: (text) => (output += text) };
+
+    await chiefCommand(["helper", "cli-kid", "--of", "cli-parent", "--json"], {
+      root,
+      env,
+      stdout,
+    });
+
+    expect(JSON.parse(output)).toMatchObject({
+      parent: "cli-parent",
+      session: "cli-kid",
+      engine: "agy",
+      kind: "research",
+      status: "working",
+    });
+    await expect(
+      chiefCommand(["helper", "nobody", "--of", "cli-parent"], { root, env, stdout }),
+    ).rejects.toThrow("Parent runs no helper nobody");
+    await expect(chiefCommand(["helper", "cli-kid"], { root, env, stdout })).rejects.toThrow(
+      "Usage: ork chief helper",
+    );
+  });
+
   it("excludes cancelled rooms from status and keeps peers from inactive rooms standalone", async () => {
     const writeRawRooms = (dir, items) => {
       const roomsDir = path.join(dir, "rooms");

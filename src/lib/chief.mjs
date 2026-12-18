@@ -64,6 +64,7 @@ import {
 import { mailboxFileMap } from "./mailbox-projection.mjs";
 import { recordSessionKey } from "./mailbox-records.mjs";
 import { isTerminalDisplayState, memberDisplayState } from "./member-state.mjs";
+import { isNativeHelper, nativeHelper, nativeHelpers } from "./native-helpers.mjs";
 import { orcaPaneContext, orcaTerminalHandle, resolveOrcaCli } from "./orca-context.mjs";
 import {
   CANONICAL_HARNESSES,
@@ -1681,6 +1682,25 @@ function standaloneOf(peer) {
   };
 }
 
+/** One native helper of the session `parent`, with its recent activity. */
+export async function chiefHelper({
+  root = mailboxRoot(),
+  now = Date.now(),
+  parent,
+  session,
+  peers: providedPeers,
+} = {}) {
+  const peers = providedPeers || readPeers(root, { now });
+  const owner = peers.find((peer) => peer.session === parent);
+  if (!owner) throw new Error(`No session ${parent}; run ork chief status`);
+  const children = peers.filter(
+    (peer) => peer.live && isNativeHelper(peer) && peer.parentSession === parent,
+  );
+  const helper = await nativeHelper(owner, children, session, { now });
+  if (!helper) throw new Error(`${owner.name} runs no helper ${session}`);
+  return { parent, ...helper };
+}
+
 export async function chiefStatus({
   root = mailboxRoot(),
   env = process.env,
@@ -1744,7 +1764,7 @@ export async function chiefStatus({
       memberPaths,
     });
   }
-  const standalone = [];
+  const standalonePeers = [];
   for (const peer of peers) {
     if (
       !peer.live ||
@@ -1764,8 +1784,24 @@ export async function chiefStatus({
       else owner.summary.counts.idle++;
       continue;
     }
-    standalone.push(standaloneOf(peer));
+    standalonePeers.push(peer);
   }
+  // A native helper is listed under the session that runs it, not as a session of its own.
+  const standaloneSessions = new Set(standalonePeers.map((peer) => peer.session));
+  const helperPeers = Map.groupBy(
+    standalonePeers.filter(
+      (peer) => isNativeHelper(peer) && standaloneSessions.has(peer.parentSession),
+    ),
+    (peer) => peer.parentSession,
+  );
+  const standalone = await Promise.all(
+    standalonePeers
+      .filter((peer) => !helperPeers.get(peer.parentSession)?.includes(peer))
+      .map(async (peer) => {
+        const helpers = await nativeHelpers(peer, helperPeers.get(peer.session), { now });
+        return helpers.length > 0 ? { ...standaloneOf(peer), helpers } : standaloneOf(peer);
+      }),
+  );
   const unattributed = inbox
     .filter((message) => !message.claimed && !message.linkedDesk)
     .map((message) => ({

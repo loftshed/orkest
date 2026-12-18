@@ -1518,6 +1518,30 @@ export function quotaForHarness(rawHarness, quotaAccounts = []) {
   };
 }
 
+const HELPER_STATUSES = new Set(["working", "done", "stopped", "unknown"]);
+
+/** The native helpers of one Chief status entry, cleaned for display. */
+export function nativeHelpersOf(entry) {
+  if (!Array.isArray(entry?.helpers)) return [];
+  return entry.helpers.slice(0, 12).flatMap((helper) => {
+    const session = cleanText(helper?.session || "", 128);
+    if (!session) return [];
+    const status = cleanText(String(helper.status || ""), 16).toLowerCase();
+    return [
+      {
+        session,
+        name: cleanText(helper.name || "", 120),
+        kind: cleanText(helper.kind || "", 40),
+        task: cleanText(helper.task || "", 160),
+        model: cleanText(helper.model || "", 60),
+        status: HELPER_STATUSES.has(status) ? status : "unknown",
+        startedAt: parseAgentTimestamp(helper.startedAt),
+        updatedAt: parseAgentTimestamp(helper.updatedAt),
+      },
+    ];
+  });
+}
+
 export function buildTelemetrySnapshot(chiefData, quotaAccounts = []) {
   const agentsBySession = {};
   const agentsByShort = {};
@@ -1537,6 +1561,17 @@ export function buildTelemetrySnapshot(chiefData, quotaAccounts = []) {
     };
     if (peer.session) agentsBySession[peer.session] = record;
     if (identity.shortName) agentsByShort[identity.shortName] = record;
+  }
+
+  // A native helper has no terminal, so the sidebar and pane bar find it by its parent's.
+  const helpersByTerminal = {};
+  const standalone = Array.isArray(chiefData?.standalone) ? chiefData.standalone : [];
+  for (const entry of standalone) {
+    const terminal = cleanText(entry?.hcTerminalId || "", 128);
+    const helpers = nativeHelpersOf(entry);
+    if (terminal && helpers.length > 0) {
+      helpersByTerminal[terminal] = { session: cleanText(entry.session || "", 128), helpers };
+    }
   }
 
   const quotaByHarness = {};
@@ -1620,6 +1655,7 @@ export function buildTelemetrySnapshot(chiefData, quotaAccounts = []) {
   return {
     agentsBySession,
     agentsByShort,
+    helpersByTerminal,
     quotaByHarness,
     fuelStrip,
   };
